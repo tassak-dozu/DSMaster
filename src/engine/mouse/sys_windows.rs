@@ -9,6 +9,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use super::MouseEvent;
 
 pub(super) fn send_mouse(ev: &MouseEvent) {
+    send_mouse_batch(std::slice::from_ref(ev));
+}
+
+/// Sends several reports in a single `SendInput` call (atomic with respect to other input).
+pub(super) fn send_mouse_batch(events: &[MouseEvent]) {
+    let inputs: Vec<INPUT> = events.iter().filter_map(to_input).collect();
+    if inputs.is_empty() {
+        return;
+    }
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+fn to_input(ev: &MouseEvent) -> Option<INPUT> {
     let mut flags = MOUSE_EVENT_FLAGS(0);
     if ev.dx != 0 || ev.dy != 0 {
         flags |= MOUSEEVENTF_MOVE;
@@ -29,9 +44,9 @@ pub(super) fn send_mouse(ev: &MouseEvent) {
         flags |= MOUSEEVENTF_RIGHTUP;
     }
     if flags.0 == 0 {
-        return;
+        return None;
     }
-    let input = INPUT {
+    Some(INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
@@ -43,8 +58,5 @@ pub(super) fn send_mouse(ev: &MouseEvent) {
                 dwExtraInfo: 0,
             },
         },
-    };
-    unsafe {
-        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
-    }
+    })
 }

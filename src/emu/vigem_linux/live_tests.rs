@@ -14,7 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::sys::{self, IOC_READ, IOC_WRITE, ioc, ioctl_ptr, read_record, write_record};
-use super::x360::{EV_ABS, EV_FF, EV_KEY, FfEffect, InputEvent, XPAD_NAME, Xbox360Target};
+use super::x360::{
+    EV_ABS, EV_FF, EV_KEY, InputEvent, XPAD_NAME, Xbox360Target, input_event, rumble_effect,
+};
 use super::{VigemClient, ds4::DualShock4Target};
 use crate::emu::VirtualController;
 use crate::emu::audio_device::{SharedAudioBridge, VirtualAudioDevice, VirtualAudioMode};
@@ -115,7 +117,7 @@ fn open_evdev(node: &str) -> OwnedFd {
 fn read_events(fd: &OwnedFd, timeout: Duration) -> Vec<InputEvent> {
     let deadline = Instant::now() + timeout;
     let mut all = Vec::new();
-    let mut evs = [InputEvent::default(); 64];
+    let mut evs = [input_event(0, 0, 0); 64];
     while Instant::now() < deadline {
         // SAFETY: plain-data buffer.
         let buf = unsafe {
@@ -161,13 +163,18 @@ fn evdev_effects_max(fd: &OwnedFd) -> i32 {
 }
 
 fn evdev_upload_rumble(fd: &OwnedFd, id: i16, strong: u16, weak: u16, length_ms: u16) -> i16 {
-    let mut effect = FfEffect::rumble(id, strong, weak, length_ms);
-    ioctl_ptr(fd.as_raw_fd(), ioc(IOC_WRITE, b'E', 0x80, 48), &mut effect).expect("EVIOCSFF");
+    let mut effect = rumble_effect(id, strong, weak, length_ms);
+    ioctl_ptr(
+        fd.as_raw_fd(),
+        ioc(IOC_WRITE, b'E', 0x80, size_of::<libc::ff_effect>()),
+        &mut effect,
+    )
+    .expect("EVIOCSFF");
     effect.id
 }
 
 fn evdev_write(fd: &OwnedFd, kind: u16, code: u16, value: i32) {
-    let ev = InputEvent::new(kind, code, value);
+    let ev = input_event(kind, code, value);
     // SAFETY: plain-data struct viewed as bytes.
     let bytes = unsafe {
         std::slice::from_raw_parts(
@@ -276,24 +283,24 @@ fn live_x360_uinput_device_input_and_rumble() {
     println!(
         "x360: events after submit: {:?}",
         evs.iter()
-            .map(|e| (e.kind, e.code, e.value))
+            .map(|e| (e.type_, e.code, e.value))
             .collect::<Vec<_>>()
     );
     assert!(
         evs.iter()
-            .any(|e| e.kind == EV_KEY && e.code == BTN_SOUTH && e.value == 1)
+            .any(|e| e.type_ == EV_KEY && e.code == BTN_SOUTH && e.value == 1)
     );
     assert!(
         evs.iter()
-            .any(|e| e.kind == EV_ABS && e.code == ABS_Y && e.value == -32768)
+            .any(|e| e.type_ == EV_ABS && e.code == ABS_Y && e.value == -32768)
     );
     assert!(
         evs.iter()
-            .any(|e| e.kind == EV_ABS && e.code == 0x11 && e.value == 1)
+            .any(|e| e.type_ == EV_ABS && e.code == 0x11 && e.value == 1)
     );
     assert!(
         evs.iter()
-            .any(|e| e.kind == EV_ABS && e.code == 0x02 && e.value == 200)
+            .any(|e| e.type_ == EV_ABS && e.code == 0x02 && e.value == 200)
     );
     // Unchanged report: no events at all.
     target
@@ -381,16 +388,16 @@ fn live_ds4_uhid_binds_hid_playstation() {
     println!(
         "ds4: events {:?}",
         evs.iter()
-            .map(|e| (e.kind, e.code, e.value))
+            .map(|e| (e.type_, e.code, e.value))
             .collect::<Vec<_>>()
     );
     assert!(
         evs.iter()
-            .any(|e| e.kind == EV_KEY && e.code == BTN_SOUTH && e.value == 1)
+            .any(|e| e.type_ == EV_KEY && e.code == BTN_SOUTH && e.value == 1)
     );
     assert!(
         evs.iter()
-            .any(|e| e.kind == EV_ABS && e.code == ABS_Y && e.value == 0)
+            .any(|e| e.type_ == EV_ABS && e.code == ABS_Y && e.value == 0)
     );
 
     let probe_fb = target.poll_feedback();
@@ -491,16 +498,16 @@ fn live_dualsense_uhid_binds_hid_playstation() {
     println!(
         "dualsense: events {:?}",
         evs.iter()
-            .map(|e| (e.kind, e.code, e.value))
+            .map(|e| (e.type_, e.code, e.value))
             .collect::<Vec<_>>()
     );
     assert!(
         evs.iter()
-            .any(|e| e.kind == EV_KEY && e.code == BTN_SOUTH && e.value == 1)
+            .any(|e| e.type_ == EV_KEY && e.code == BTN_SOUTH && e.value == 1)
     );
     assert!(
         evs.iter()
-            .any(|e| e.kind == EV_ABS && e.code == ABS_Y && e.value == 0)
+            .any(|e| e.type_ == EV_ABS && e.code == ABS_Y && e.value == 0)
     );
 
     let probe_fb = target.poll_feedback();
@@ -537,6 +544,59 @@ fn pactl_out(args: &[&str]) -> String {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default()
+}
+
+/// Plays a 1 s stereo 440 Hz tone (peak 12000) into `sink` and returns the peak level the
+/// bridge received while the speaker endpoint was open.
+fn play_tone_and_measure(sink: &str, bridge: &SharedAudioBridge) -> f32 {
+    bridge.clear_speaker();
+    let tone: Vec<u8> = (0..48_000)
+        .flat_map(|i| {
+            let v = ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 12_000.0) as i16;
+            [v.to_le_bytes(), v.to_le_bytes()].concat()
+        })
+        .collect();
+    let mut pacat = Command::new("pacat")
+        .args([
+            &format!("--device={sink}"),
+            "--format=s16le",
+            "--rate=48000",
+            "--channels=2",
+            "--raw",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("pacat");
+    let mut stdin = pacat.stdin.take().unwrap();
+    let writer = thread::spawn(move || {
+        use std::io::Write;
+        let _ = stdin.write_all(&tone);
+    });
+    wait_for(Duration::from_secs(2), || {
+        bridge
+            .speaker_endpoint_open
+            .load(Ordering::Acquire)
+            .then_some(())
+    })
+    .expect("speaker endpoint opens while playing");
+    let mut peak = 0.0f32;
+    let mut frames = 0usize;
+    while !writer.is_finished() || matches!(pacat.try_wait(), Ok(None)) {
+        {
+            let mut ring = bridge.speaker_ring.lock();
+            frames += ring.len();
+            peak = ring.iter().map(|(l, _)| l.abs()).fold(peak, f32::max);
+            ring.clear();
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = writer.join();
+    wait_for(Duration::from_secs(3), || {
+        (!bridge.speaker_endpoint_open.load(Ordering::Acquire)).then_some(())
+    })
+    .expect("speaker endpoint closes after playback");
+    assert!(frames > 24_000, "captured {frames} frames");
+    peak
 }
 
 #[test]
@@ -596,57 +656,22 @@ fn live_virtual_audio_endpoints() {
     assert!(!bridge.speaker_endpoint_open.load(Ordering::Acquire));
     assert!(!bridge.mic_endpoint_open.load(Ordering::Acquire));
 
-    // Speaker: play a 1 s 440 Hz tone into the sink.
-    let tone: Vec<u8> = (0..48_000)
-        .flat_map(|i| {
-            let v = ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 12_000.0) as i16;
-            [v.to_le_bytes(), v.to_le_bytes()].concat()
-        })
-        .collect();
-    let mut pacat = Command::new("pacat")
-        .args([
-            &format!("--device={sink}"),
-            "--format=s16le",
-            "--rate=48000",
-            "--channels=2",
-            "--raw",
-        ])
-        .stdin(Stdio::piped())
-        .spawn()
-        .expect("pacat");
-    let mut stdin = pacat.stdin.take().unwrap();
-    let writer = thread::spawn(move || {
-        use std::io::Write;
-        let _ = stdin.write_all(&tone);
-    });
-    let opened = wait_for(Duration::from_secs(2), || {
-        bridge
-            .speaker_endpoint_open
-            .load(Ordering::Acquire)
-            .then_some(())
-    });
-    println!(
-        "audio: speaker_endpoint_open while playing: {}",
-        opened.is_some()
-    );
-    assert!(opened.is_some());
-    let peak = wait_for(Duration::from_secs(2), || {
-        let ring = bridge.speaker_ring.lock();
-        let peak = ring.iter().map(|(l, _)| l.abs()).fold(0.0f32, f32::max);
-        (ring.len() > 4800 && peak > 0.1).then_some((ring.len(), peak))
-    });
-    println!("audio: speaker ring (frames, peak) = {peak:?}");
-    assert!(peak.is_some());
-    let _ = writer.join();
-    let _ = pacat.wait();
-    let closed = wait_for(Duration::from_secs(3), || {
-        (!bridge.speaker_endpoint_open.load(Ordering::Acquire)).then_some(())
-    });
-    println!(
-        "audio: speaker endpoint closed after playback: {}",
-        closed.is_some()
-    );
-    assert!(closed.is_some());
+    // Speaker: a 1 s 440 Hz tone at full scale 12000/32768 = 0.366, at 100 %, 10 % (-60 dB)
+    // and muted. The sink's volume / mute must reach the bridge (Windows applies the UAC
+    // volume itself; here the server applies it to the monitor).
+    let full = play_tone_and_measure(&sink, &bridge);
+    println!("audio: speaker peak at 100% = {full:.5}");
+    assert!((full - 0.366).abs() < 0.01, "unity gain at 100 %");
+    pactl_out(&["set-sink-volume", &sink, "10%"]);
+    let low = play_tone_and_measure(&sink, &bridge);
+    println!("audio: speaker peak at 10% = {low:.6}");
+    pactl_out(&["set-sink-volume", &sink, "100%"]);
+    pactl_out(&["set-sink-mute", &sink, "1"]);
+    let muted = play_tone_and_measure(&sink, &bridge);
+    println!("audio: speaker peak muted = {muted:.6}");
+    pactl_out(&["set-sink-mute", &sink, "0"]);
+    assert!(low > 0.0 && low < 0.001, "10 % volume (-60 dB) applied");
+    assert_eq!(muted, 0.0, "mute applied");
 
     // Microphone: feed a tone through the bridge while parec records the source.
     let mut parec = Command::new("parec")
@@ -710,15 +735,40 @@ fn live_virtual_audio_endpoints() {
     });
     assert!(closed.is_some());
 
+    // Drop is non-blocking; a replacement spawned right away reuses the base names.
+    let t = Instant::now();
     drop(dev);
+    println!("audio: drop() returned after {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_millis(50));
     assert!(!bridge.virtual_audio_attached.load(Ordering::Acquire));
-    let modules = pactl_out(&["list", "short", "modules"]);
+    let dev = VirtualAudioDevice::spawn(Arc::clone(&bridge), VirtualAudioMode::SpeakerOnly)
+        .expect("respawn");
+    wait_for(Duration::from_secs(10), || {
+        bridge
+            .virtual_audio_attached
+            .load(Ordering::Acquire)
+            .then_some(())
+    })
+    .expect("replacement attached");
+    let sinks: Vec<String> = pactl_out(&["list", "short", "sinks"])
+        .lines()
+        .filter(|l| l.contains("dsmaster_"))
+        .map(|l| l.split('\t').nth(1).unwrap_or_default().to_owned())
+        .collect();
+    println!("audio: sinks after immediate respawn: {sinks:?}");
+    assert_eq!(sinks, vec!["dsmaster_dualsense_speaker".to_owned()]);
+    let sources = pactl_out(&["list", "short", "sources"]);
     assert!(
-        !modules.contains("dsmaster.owner_pid"),
-        "modules unloaded on drop"
+        !sources
+            .lines()
+            .any(|l| l.contains("dsmaster_dualsense_mic\t"))
     );
-    assert!(!pactl_out(&["list", "short", "sinks"]).contains("dsmaster_dualsense"));
-    println!("audio: modules unloaded on drop");
+    drop(dev);
+    wait_for(Duration::from_secs(10), || {
+        (!pactl_out(&["list", "short", "modules"]).contains("dsmaster.owner_pid")).then_some(())
+    })
+    .expect("modules unloaded asynchronously after drop");
+    println!("audio: modules unloaded after drop");
 }
 
 #[test]
@@ -747,9 +797,14 @@ fn live_dualsense_composite_audio_is_quad() {
         .to_owned();
     println!("composite audio sink: {line}");
     assert!(line.contains("4ch"));
+    let t = Instant::now();
     drop(target);
+    println!("composite: drop() returned after {:?}", t.elapsed());
     assert!(!bridge.virtual_audio_attached.load(Ordering::Acquire));
-    assert!(!pactl_out(&["list", "short", "modules"]).contains("dsmaster.owner_pid"));
+    wait_for(Duration::from_secs(10), || {
+        (!pactl_out(&["list", "short", "modules"]).contains("dsmaster.owner_pid")).then_some(())
+    })
+    .expect("modules unloaded asynchronously after drop");
 }
 
 /// Records every output report `hid-playstation` sends on its own after binding, to validate
@@ -830,4 +885,71 @@ fn live_probe_output_timing() {
         );
     }
     assert!(log.iter().all(|(t, _)| *t < PROBE_LED_SETTLE / 2));
+}
+
+/// Cross-backend guard: DSMaster must never treat its own virtual DualSense as a physical
+/// controller (that would feed its output back into itself). Checks enumeration, hot-plug
+/// inspection and the cloak's virtual-instance test against the real kernel device, both
+/// with and without the dynamic virtual-serial registry.
+#[test]
+#[ignore = "live: needs writable /dev/uhid and hid-playstation"]
+fn live_virtual_dualsense_is_never_enumerated_as_physical() {
+    use crate::hid::enumerate::{
+        enumerate_dualsense_devices, inspect_hid_path, is_virtual_dualsense_instance,
+        register_virtual_serial, unregister_virtual_serial,
+    };
+
+    let serial = "DSMASTER-VDS-SELFEXCL".to_owned();
+    let mac = [0x02, 0x44, 0x53, 0x4D, 0xEE, 0x07];
+    let mac_str = "02:44:53:4d:ee:07";
+    let target = UsbipDualSenseTarget::spawn(VirtualDualSenseConfig {
+        serial_tag: serial.clone(),
+        virtual_mac: mac,
+        ..Default::default()
+    })
+    .expect("spawn virtual DualSense");
+
+    let (dir, _driver) = wait_for(Duration::from_secs(3), || {
+        find_hid_device(0x054C, 0x0CE6).filter(|(_, d)| d.is_some())
+    })
+    .expect("hid device bound");
+    // Give udev a moment to create the hidraw node and apply its ACL.
+    let hidraw = wait_for(Duration::from_secs(3), || {
+        fs::read_dir(dir.join("hidraw"))
+            .ok()?
+            .flatten()
+            .map(|e| PathBuf::from("/dev").join(e.file_name()))
+            .find(|p| p.exists())
+    })
+    .expect("hidraw node");
+    let canonical = fs::canonicalize(&dir).unwrap_or(dir.clone());
+    let instance = canonical.to_string_lossy().into_owned();
+
+    let check = |label: &str| {
+        let found = enumerate_dualsense_devices().expect("enumerate");
+        assert!(
+            found
+                .iter()
+                .all(|d| !d.instance_id.eq_ignore_ascii_case(&instance)),
+            "{label}: virtual DualSense was enumerated as physical: {found:?}"
+        );
+        assert!(
+            inspect_hid_path(&hidraw.to_string_lossy()).is_none(),
+            "{label}: hot-plug inspection accepted the virtual DualSense"
+        );
+        assert!(
+            is_virtual_dualsense_instance(&instance),
+            "{label}: cloak would treat the virtual DualSense as physical"
+        );
+    };
+
+    check("with registry");
+    // Structural markers alone (phys / UHID non-Bluetooth bus) must suffice.
+    unregister_virtual_serial(&serial);
+    unregister_virtual_serial(mac_str);
+    check("without registry");
+    register_virtual_serial(&serial);
+    register_virtual_serial(mac_str);
+
+    drop(target);
 }

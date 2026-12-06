@@ -44,11 +44,8 @@ fn x11_window(raw: isize) -> Option<u32> {
 /// Whether a system-tray host (StatusNotifierWatcher) is available to bring a hidden window
 /// back. When it is not, hiding falls back to minimizing so the window stays reachable from
 /// the taskbar / dock.
-///
-/// MERGE: temporary shim — replace the body with `crate::tray::tray_host_available()` once
-/// the desktop agent's tray module exposes it.
 pub fn tray_host_available() -> bool {
-    true
+    crate::tray::tray_host_available()
 }
 
 /// Whether the window is withdrawn/unmapped or iconified (`_NET_WM_STATE_HIDDEN`).

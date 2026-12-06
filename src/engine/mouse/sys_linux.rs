@@ -74,6 +74,13 @@ fn mouse_events(ev: &MouseEvent, wheel_rem: &mut i32) -> Vec<RawEvent> {
     out
 }
 
+/// Sends several reports back to back (each followed by its own SYN_REPORT).
+pub(super) fn send_mouse_batch(events: &[MouseEvent]) {
+    for ev in events {
+        send_mouse(ev);
+    }
+}
+
 pub(super) fn send_mouse(ev: &MouseEvent) {
     let events = mouse_events(ev, &mut WHEEL_REMAINDER.lock());
     if !events.is_empty() {

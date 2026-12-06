@@ -1072,6 +1072,8 @@ impl DsMasterView {
     /// it always stays reachable from the taskbar / dock.
     pub fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_ctl.window_hidden.store(true, Ordering::Release);
+        // Make sure the tray exists before deciding whether hiding is recoverable.
+        self.sync_tray_state();
         let hidden =
             native_window::tray_host_available() && native_window::hide(self.window_ctl.raw_hwnd);
         if !hidden {

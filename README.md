@@ -56,6 +56,8 @@ cd DSMaster-*-linux-x86_64
 
 DSMaster needs no extra kernel drivers on Linux, only access to a few device nodes. The udev rules in [`packaging/linux/70-dsmaster.rules`](packaging/linux/70-dsmaster.rules) grant the logged-in user (`uaccess`) access to `/dev/uinput`, `/dev/uhid` and the DualSense `hidraw` / `evdev` nodes (USB and Bluetooth, DualSense and DualSense Edge), and [`dsmaster-modules.conf`](packaging/linux/dsmaster-modules.conf) loads `uinput` and `uhid` at boot. Install them with `./install.sh --system`, or from **Settings → System permissions → Set up permissions** inside the app (one `pkexec` prompt). Reconnect the controller afterwards. If Steam is installed, its own udev rules may already grant some of this access.
 
+> **Security note:** like Steam's input rules, this lets any program running as the logged-in user inject keyboard/mouse input (`/dev/uinput`) and create virtual HID devices (`/dev/uhid`). Only `uhid` is needed for the Virtual DualSense; if you don't use that mode you can delete the `uhid` line from `70-dsmaster.rules`.
+
 #### Linux feature matrix
 
 | Feature | Linux | Notes |
@@ -71,7 +73,7 @@ DSMaster needs no extra kernel drivers on Linux, only access to a few device nod
 | Per-app profile switching | Partial | Reads the focused X11 / XWayland window. Wine / Proton games appear as their `.exe` name (e.g. `eldenring.exe`), native games by process name (e.g. `hl2_linux`). Native Wayland windows cannot be detected |
 | CemuHook DSU & DSX UDP servers | Yes | Same ports as on Windows |
 | Tray icon & desktop notifications | Yes | StatusNotifierItem + freedesktop notifications |
-| Hide to tray / Start minimized | Partial | X11: the window is fully hidden. Wayland does not let apps hide their own window, so DSMaster minimizes instead (it also minimizes when no tray host is running). Run with `WAYLAND_DISPLAY=` (XWayland) for true hide-to-tray |
+| Hide to tray / Start minimized | Partial | X11: the window is fully hidden. Wayland does not let apps hide their own window, so DSMaster minimizes instead (it also minimizes when no tray host is running). Run with `WAYLAND_DISPLAY=` (XWayland) for true hide-to-tray. On Wayland, restoring a minimized window from the tray or by relaunching depends on the compositor honouring focus requests (it may only flash the taskbar entry) |
 | Launch at login | Yes | XDG autostart entry |
 | Bluetooth idle auto-disconnect | Yes | BlueZ |
 | Auto-updater | Yes | Verifies the release tarball against `SHA256SUMS.txt` |
@@ -123,11 +125,11 @@ cargo test
 Platform-independent code (protocol, processing, profiles, UI) is shared; every OS-specific module has a Windows and a Linux implementation with an identical API, selected at compile time with `#[cfg_attr(windows, path = …)]` / `#[cfg_attr(target_os = "linux", path = …)]` (Linux files are named `*_linux.rs`, `linux.rs` or `sys_linux.rs`).
 
 - `src/protocol/` — Zero-allocation DualSense USB/Bluetooth report parser & encoder, output parser/encoder, IMU calibration, adaptive trigger payloads, synthetic feature reports (`0x05`, `0x09`, `0x20`), and clean-room USB/HID descriptors.
-- `src/hid/` — HID transport (`device.rs`: overlapped Win32 HID · `device_linux.rs`: `hidraw`), enumeration (`enumerate/sys_*.rs`), device arrival/removal monitor (`hotplug.rs` PnP · `hotplug_linux.rs` udev/sysfs), virtual-device self-exclusion, and Bluetooth power disconnect (`bt_power.rs` `IOCTL_BTH_DISCONNECT_DEVICE` · `bt_power_linux.rs` BlueZ).
+- `src/hid/` — HID transport (`device.rs`: overlapped Win32 HID · `device_linux.rs`: `hidraw`), enumeration (`enumerate/sys_*.rs`), device arrival/removal monitor (`hotplug.rs` PnP · `hotplug_linux.rs` inotify on `/dev` + sysfs), virtual-device self-exclusion, and Bluetooth power disconnect (`bt_power.rs` `IOCTL_BTH_DISCONNECT_DEVICE` · `bt_power_linux.rs` BlueZ).
 - `src/emu/` — DualSense-to-XUSB/DS4 mapping; Xbox 360 / DS4 backends (`vigem/` pure-Rust `ViGEmBus` IOCTL client · `vigem_linux/` `uinput`); Virtual DualSense (`dualsense/` clean-room USB/IP v1.1.1 for `usbip-win2` · `dualsense_linux/` `UHID`); virtual speaker/mic (`audio_device.rs` UAC over USB/IP · `audio_device_linux.rs` PipeWire / PulseAudio).
 - `src/cloak/` — Physical-controller cloaking (`mod.rs`: direct `HidHide` IOCTL client with NT path translation · `linux.rs`: `EVIOCGRAB` on the controller's evdev nodes), with virtual-device safety guards.
 - `src/engine/` — Per-controller I/O loop (MMCSS `"Games"` on Windows), input processing, mouse/Flick Stick & keyboard/macro injection (`mouse/`, `keyboard/`: `SendInput` · `uinput`), Bluetooth audio (`bt_audio/`: WASAPI · PipeWire/PulseAudio), system mic mute (`win_mic*.rs`), foreground app watcher (`app_watcher*.rs`), CemuHook DSU & DSX UDP servers, `ArcSwap` profiles, and wait-free `SeqLock` telemetry.
-- `src/tray/`, `src/startup*.rs`, `src/drivers*.rs`, `src/updater*.rs` — System tray & notifications (Shell notify icon · StatusNotifierItem + freedesktop notifications), single-instance guard, launch at startup (registry · XDG autostart), driver installers (official installers · udev permission rules via `pkexec`), and GitHub Releases updater.
+- `src/tray/`, `src/startup*.rs`, `src/drivers*.rs`, `src/updater/` — System tray & notifications (Shell notify icon · StatusNotifierItem + freedesktop notifications), single-instance guard, launch at startup (registry · XDG autostart), driver installers (official installers · udev permission rules via `pkexec`), and GitHub Releases updater.
 - `src/ui/` — GPUI interface (`theme`, `widgets`, `icons`, `controller_view`, `sidebar`, `DsMasterView`), plus `platform_text.rs` (per-platform wording), `window_chrome.rs` (Linux client-side decorations: shadow, resize edges, window buttons), `native_window_*.rs` (hide-to-tray: `ShowWindow` · X11 withdraw / Wayland minimize), and `vk_map.rs` (GPUI key names → Windows virtual-key codes for hotkey recording on Linux).
 - `packaging/linux/` — udev rules, modules-load.d entry, desktop entry, icon, and `install.sh`.
 

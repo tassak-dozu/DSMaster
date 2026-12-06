@@ -27,6 +27,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -292,6 +293,141 @@ fn grab_node(path: &Path, expected_rdev: libc::dev_t) -> Result<OwnedFd, (&'stat
     Ok(fd)
 }
 
+/// `dev_t`s of touchpad evdev nodes currently held by a [`TouchpadGrab`]; the cloak treats
+/// them as already grabbed instead of failing with `EBUSY`.
+static TOUCHPAD_HELD: Mutex<Vec<libc::dev_t>> = Mutex::new(Vec::new());
+static TOUCHPAD_ACCESS_HINT_LOGGED: AtomicBool = AtomicBool::new(false);
+/// How long a new controller session keeps retrying (udev may create the touchpad node or
+/// apply its ACL slightly after the hidraw node).
+const TOUCHPAD_GRAB_RETRY_FOR: Duration = Duration::from_secs(5);
+const TOUCHPAD_GRAB_RETRY_EVERY: Duration = Duration::from_millis(250);
+
+/// Exclusive hold on a physical controller's touchpad evdev node(s) for the lifetime of its
+/// controller session.
+///
+/// Linux's `hid-playstation` exposes the DualSense touchpad as a regular touchpad, so the
+/// desktop (libinput) moves the cursor with it. On Windows the touchpad does nothing unless
+/// DSMaster's own *Touchpad Mouse* is enabled; grabbing the node restores that behaviour
+/// (DSMaster still reads the touchpad from the HID reports).
+pub struct TouchpadGrab {
+    held: Arc<Mutex<Vec<(libc::dev_t, OwnedFd)>>>,
+    stop: Arc<AtomicBool>,
+    retry: Option<JoinHandle<()>>,
+}
+
+impl TouchpadGrab {
+    /// Grabs the touchpad node(s) of the HID device at sysfs path `instance_id`, retrying in
+    /// the background for a few seconds if the node or its permissions aren't there yet.
+    pub fn acquire(instance_id: &str) -> Self {
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut this = Self {
+            held: Arc::clone(&held),
+            stop: Arc::clone(&stop),
+            retry: None,
+        };
+        let hid_dir = PathBuf::from(instance_id);
+        if instance_id.is_empty() || is_virtual_device_instance_in(Path::new(SYSFS_ROOT), instance_id)
+        {
+            return this;
+        }
+        if try_grab_touchpads(&hid_dir, &held) {
+            return this;
+        }
+        this.retry = thread::Builder::new()
+            .name("ds-touchpad-grab".to_owned())
+            .spawn(move || {
+                let deadline = Instant::now() + TOUCHPAD_GRAB_RETRY_FOR;
+                while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(TOUCHPAD_GRAB_RETRY_EVERY);
+                    if stop.load(Ordering::Acquire) || try_grab_touchpads(&hid_dir, &held) {
+                        return;
+                    }
+                }
+            })
+            .ok();
+        this
+    }
+}
+
+impl Drop for TouchpadGrab {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.retry.take() {
+            let _ = t.join();
+        }
+        let held = std::mem::take(&mut *self.held.lock());
+        if held.is_empty() {
+            return;
+        }
+        TOUCHPAD_HELD
+            .lock()
+            .retain(|d| !held.iter().any(|(h, _)| h == d));
+        // Closing the fds releases the grabs.
+        drop(held);
+    }
+}
+
+/// `(eventN, dev_t)` of the evdev children whose input device is the touchpad.
+fn list_touchpad_nodes(hid_dir: &Path) -> Vec<(String, libc::dev_t)> {
+    let mut out = Vec::new();
+    let Ok(inputs) = fs::read_dir(hid_dir.join("input")) else {
+        return out;
+    };
+    for input in inputs.filter_map(|e| e.ok()) {
+        let is_touchpad = fs::read_to_string(input.path().join("name"))
+            .is_ok_and(|n| n.trim_end().ends_with("Touchpad"));
+        if !is_touchpad {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(input.path()) else {
+            continue;
+        };
+        for child in children.filter_map(|e| e.ok()) {
+            let Ok(name) = child.file_name().into_string() else {
+                continue;
+            };
+            if let Some(rdev) = is_event_node_name(&name)
+                .then(|| fs::read_to_string(child.path().join("dev")).ok())
+                .flatten()
+                .as_deref()
+                .and_then(parse_dev_attr)
+            {
+                out.push((name, rdev));
+            }
+        }
+    }
+    out
+}
+
+/// Grabs every not-yet-held touchpad node; returns `true` once at least one is held.
+fn try_grab_touchpads(hid_dir: &Path, held: &Mutex<Vec<(libc::dev_t, OwnedFd)>>) -> bool {
+    for (name, rdev) in list_touchpad_nodes(hid_dir) {
+        if held.lock().iter().any(|(d, _)| *d == rdev) {
+            continue;
+        }
+        let path = Path::new(INPUT_DEV_ROOT).join(&name);
+        match grab_node(&path, rdev) {
+            Ok(fd) => {
+                debug!(node = %path.display(), "Grabbed controller touchpad (desktop pointer disabled)");
+                TOUCHPAD_HELD.lock().push(rdev);
+                held.lock().push((rdev, fd));
+            }
+            Err((_, code)) if code == libc::EACCES || code == libc::EPERM => {
+                if !TOUCHPAD_ACCESS_HINT_LOGGED.swap(true, Ordering::AcqRel) {
+                    info!(
+                        node = %path.display(),
+                        "No access to the controller touchpad device, so the desktop keeps using \
+                         it as a mouse; run Settings > System permissions > Set up permissions"
+                    );
+                }
+            }
+            Err((op, code)) => debug!(node = %path.display(), op, code, "Touchpad grab failed"),
+        }
+    }
+    !held.lock().is_empty()
+}
+
 /// Brings held grabs in line with `st.desired` (no-op when disabled).
 fn rescan(roots: &Roots, st: &mut CloakState) -> ScanResult {
     let mut res = ScanResult::default();
@@ -303,6 +439,10 @@ fn rescan(roots: &Roots, st: &mut CloakState) -> ScanResult {
     for id in &desired {
         for (name, rdev) in list_event_nodes(Path::new(id)) {
             present.insert(name.clone());
+            if TOUCHPAD_HELD.lock().contains(&rdev) {
+                // Already exclusively held by this process via the session's TouchpadGrab.
+                continue;
+            }
             if let Some(g) = st.grabs.get(&name) {
                 if g.rdev == rdev && g.instance_id == *id {
                     continue;

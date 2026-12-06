@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
 use ksni::blocking::{Handle as KsniHandle, TrayMethods};
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use tracing::{debug, info, warn};
 use zbus::zvariant::{Structure, Value};
 
@@ -290,6 +290,9 @@ fn unregister_action_sender(tx: &Sender<TrayAction>) {
 struct InstancePaths {
     lock: PathBuf,
     socket: PathBuf,
+    /// Private fallback directory that must be created/validated before use (no
+    /// `XDG_RUNTIME_DIR`); `None` when the paths live in the runtime dir.
+    private_dir: Option<PathBuf>,
 }
 
 impl InstancePaths {
@@ -308,13 +311,41 @@ impl InstancePaths {
             Some(dir) => Self {
                 lock: dir.join(LOCK_FILE_NAME),
                 socket: dir.join(SOCKET_FILE_NAME),
+                private_dir: None,
             },
-            None => Self {
-                lock: PathBuf::from(format!("/tmp/dsmaster-{uid}.lock")),
-                socket: PathBuf::from(format!("/tmp/dsmaster-{uid}.sock")),
-            },
+            // A per-user 0700 directory instead of predictable files directly in /tmp, so
+            // another local user can't pre-create (and hold) the lock or plant the socket.
+            None => {
+                let dir = PathBuf::from(format!("/tmp/dsmaster-{uid}"));
+                Self {
+                    lock: dir.join(LOCK_FILE_NAME),
+                    socket: dir.join(SOCKET_FILE_NAME),
+                    private_dir: Some(dir),
+                }
+            }
         }
     }
+}
+
+/// Creates `dir` with mode 0700 if missing and verifies it is a real directory (not a
+/// symlink) owned by us and inaccessible to others.
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    // SAFETY: getuid never fails.
+    let uid = unsafe { libc::getuid() };
+    if !meta.file_type().is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "not a private directory owned by the current user",
+        ));
+    }
+    Ok(())
 }
 
 /// Holds the instance lock and serves `show` requests from later launches.
@@ -350,6 +381,18 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
 }
 
 fn acquire_single_instance_at(paths: &InstancePaths) -> Option<SingleInstanceGuard> {
+    if let Some(dir) = &paths.private_dir
+        && let Err(err) = ensure_private_dir(dir)
+    {
+        warn!(
+            "Unsafe or unusable instance directory {}: {err}; single-instance detection disabled",
+            dir.display()
+        );
+        return Some(SingleInstanceGuard {
+            _lock: None,
+            _listener: None,
+        });
+    }
     let lock = match OpenOptions::new()
         .read(true)
         .write(true)
@@ -383,6 +426,12 @@ fn acquire_single_instance_at(paths: &InstancePaths) -> Option<SingleInstanceGua
             "flock({}) failed: {err}; single-instance detection disabled",
             paths.lock.display()
         );
+        // Without the lock we can't know the socket is stale — never replace another
+        // instance's listener.
+        return Some(SingleInstanceGuard {
+            _lock: None,
+            _listener: None,
+        });
     }
 
     let listener = start_instance_listener(&paths.socket);
@@ -727,11 +776,15 @@ impl ksni::Tray for DsTray {
 
     fn watcher_online(&self) {
         if self.role == TrayRole::Main {
+            TRAY_HOST_ONLINE.store(true, Ordering::Release);
             info!("StatusNotifierWatcher is online; DSMaster tray icon registered");
         }
     }
 
     fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+        if self.role == TrayRole::Main {
+            TRAY_HOST_ONLINE.store(false, Ordering::Release);
+        }
         if self.role == TrayRole::Main && !WATCHER_OFFLINE_LOGGED.swap(true, Ordering::AcqRel) {
             warn!(
                 "No StatusNotifierWatcher ({reason:?}): the DSMaster tray icon is unavailable until \
@@ -742,6 +795,39 @@ impl ksni::Tray for DsTray {
         // Keep the service alive so the item registers once a watcher shows up.
         true
     }
+}
+
+/// Set while the main tray item is registered with a StatusNotifierWatcher.
+static TRAY_HOST_ONLINE: AtomicBool = AtomicBool::new(false);
+/// Set once a `SystemTray` has been started in this process.
+static TRAY_STARTED: AtomicBool = AtomicBool::new(false);
+/// Signalled after the first registration attempt of the main item finished (either way).
+static FIRST_REGISTRATION: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+/// Upper bound on how long `tray_host_available` waits for that first attempt.
+const FIRST_REGISTRATION_WAIT: Duration = Duration::from_secs(2);
+
+fn mark_first_registration_done() {
+    let (done, cv) = &FIRST_REGISTRATION;
+    *done.lock() = true;
+    cv.notify_all();
+}
+
+/// Whether a system-tray host currently shows DSMaster's icon, i.e. whether a window hidden to
+/// the tray can be brought back from it.
+///
+/// Right after start-up the first registration may still be in flight (e.g. "start minimized"
+/// hides on the first frame); in that case this waits briefly for its outcome. Returns `false`
+/// if no tray was started.
+pub fn tray_host_available() -> bool {
+    if !TRAY_STARTED.load(Ordering::Acquire) {
+        return false;
+    }
+    let (done, cv) = &FIRST_REGISTRATION;
+    let mut guard = done.lock();
+    if !*guard {
+        let _ = cv.wait_while_for(&mut guard, |d| !*d, FIRST_REGISTRATION_WAIT);
+    }
+    TRAY_HOST_ONLINE.load(Ordering::Acquire)
 }
 
 /// Builds the context menu, identical in items, order, check and enabled states to the
@@ -855,6 +941,7 @@ impl SystemTray {
         };
 
         register_action_sender(&tx);
+        TRAY_STARTED.store(true, Ordering::Release);
         Some(Self {
             tx,
             state,
@@ -983,7 +1070,15 @@ fn run_tray_worker(tx: Sender<TrayAction>, state: Arc<Mutex<TrayState>>, rx: Rec
         // Spawning only fails without a usable session bus; retry (rate-limited) on changes.
         if main.is_none() && last_spawn_attempt.is_none_or(|t| t.elapsed() >= TRAY_RETRY_INTERVAL) {
             last_spawn_attempt = Some(Instant::now());
+            // ksni registers with the watcher synchronously inside `spawn()` and reports a
+            // missing watcher through `watcher_offline` (which clears the flag); `watcher_online`
+            // only fires on a later reconnect, so assume success up front.
+            TRAY_HOST_ONLINE.store(true, Ordering::Release);
             main = LiveItem::spawn(TrayRole::Main, &tx, &snapshot, plan.main);
+            if main.is_none() {
+                TRAY_HOST_ONLINE.store(false, Ordering::Release);
+            }
+            mark_first_registration_done();
         }
         if let Some(item) = main.as_mut() {
             item.sync(&snapshot, plan.main);
@@ -1005,9 +1100,19 @@ fn run_tray_worker(tx: Sender<TrayAction>, state: Arc<Mutex<TrayState>>, rx: Rec
             (None, None) => {}
         }
 
-        match rx.recv() {
+        // Without a registered item (e.g. no session bus yet during early autostart), wake up
+        // on our own to retry instead of waiting for the next state change.
+        let msg = if main.is_none() {
+            match rx.recv_timeout(TRAY_RETRY_INTERVAL) {
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                other => other.map_err(|_| ()),
+            }
+        } else {
+            rx.recv().map_err(|_| ())
+        };
+        match msg {
             Ok(TrayMsg::Refresh) => {}
-            Ok(TrayMsg::Shutdown) | Err(_) => break,
+            Ok(TrayMsg::Shutdown) | Err(()) => break,
         }
     }
 
@@ -1157,8 +1262,9 @@ mod tests {
         assert_eq!(p.lock, PathBuf::from("/run/user/1000/dsmaster.lock"));
         assert_eq!(p.socket, PathBuf::from("/run/user/1000/dsmaster.sock"));
         let p = InstancePaths::for_runtime_dir(None, 42);
-        assert_eq!(p.lock, PathBuf::from("/tmp/dsmaster-42.lock"));
-        assert_eq!(p.socket, PathBuf::from("/tmp/dsmaster-42.sock"));
+        assert_eq!(p.lock, PathBuf::from("/tmp/dsmaster-42/dsmaster.lock"));
+        assert_eq!(p.socket, PathBuf::from("/tmp/dsmaster-42/dsmaster.sock"));
+        assert_eq!(p.private_dir, Some(PathBuf::from("/tmp/dsmaster-42")));
     }
 
     #[test]

@@ -220,14 +220,17 @@ impl MouseInjector {
         }
 
         if send_tap_click {
-            sys::send_mouse(&MouseEvent {
-                left_down: true,
-                ..Default::default()
-            });
-            sys::send_mouse(&MouseEvent {
-                left_up: true,
-                ..Default::default()
-            });
+            // Down + up in one batch so no other input can interleave with the tap.
+            sys::send_mouse_batch(&[
+                MouseEvent {
+                    left_down: true,
+                    ..Default::default()
+                },
+                MouseEvent {
+                    left_up: true,
+                    ..Default::default()
+                },
+            ]);
         }
     }
 

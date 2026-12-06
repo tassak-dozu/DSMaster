@@ -110,7 +110,7 @@ jobs:
 
   release-linux:
     name: Release (Linux x86_64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout repository

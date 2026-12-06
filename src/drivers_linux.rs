@@ -102,7 +102,19 @@ fn heredoc_write(path: &str, contents: &str) -> String {
 /// The root shell script run through `pkexec`: stage both files in a private temp dir,
 /// `install -m 0644` them, load the modules and re-apply udev rules to existing devices.
 fn build_install_script() -> String {
-    build_install_script_to(UDEV_RULES_DEST, MODULES_LOAD_DEST)
+    wrap_exit_codes(&build_install_script_to(UDEV_RULES_DEST, MODULES_LOAD_DEST))
+}
+
+/// pkexec itself reports a canceled / denied authorization as exit 126 / 127; run the body
+/// in a subshell and remap those codes (e.g. "command not found" = 127) so a failure inside
+/// the script is never mistaken for an authorization problem.
+fn wrap_exit_codes(body: &str) -> String {
+    format!(
+        "(\n{body})\n\
+         rc=$?\n\
+         if [ \"$rc\" -eq 126 ] || [ \"$rc\" -eq 127 ]; then exit 3; fi\n\
+         exit \"$rc\"\n"
+    )
 }
 
 fn build_install_script_to(rules_dest: &str, modules_dest: &str) -> String {
@@ -257,6 +269,22 @@ mod tests {
         assert!(log.contains("modprobe uinput") && log.contains("modprobe uhid"));
         assert!(log.contains("udevadm control --reload-rules"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn script_failures_never_look_like_pkexec_auth_errors() {
+        let run = |body: &str| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(wrap_exit_codes(body))
+                .status()
+                .unwrap()
+                .code()
+        };
+        assert_eq!(run("set -e\ntrue\n"), Some(0));
+        assert_eq!(run("set -e\nexit 1\n"), Some(1));
+        assert_eq!(run("set -e\ndsmaster-no-such-command-xyz\n"), Some(3));
+        assert_eq!(run("exit 126\n"), Some(3));
     }
 
     #[test]

@@ -90,152 +90,110 @@ pub(crate) const FF_MAX_EFFECTS: usize = 16;
 
 const EINVAL: i32 = 22;
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-struct InputId {
-    bustype: u16,
-    vendor: u16,
-    product: u16,
-    version: u16,
+/// `struct input_event` (libc's definition tracks the per-architecture `timeval` layout).
+pub(crate) type InputEvent = libc::input_event;
+
+/// Builds an `input_event` with a zero timestamp (the kernel stamps injected events).
+#[inline]
+pub(crate) fn input_event(kind: u16, code: u16, value: i32) -> InputEvent {
+    // SAFETY: `input_event` is plain old data; all-zero is a valid value.
+    let mut ev: InputEvent = unsafe { std::mem::zeroed() };
+    ev.type_ = kind;
+    ev.code = code;
+    ev.value = value;
+    ev
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct UinputSetup {
-    id: InputId,
-    name: [u8; 80],
-    ff_effects_max: u32,
+/// `struct ff_effect` (libc's definition sizes the effect union per pointer width).
+pub(crate) type FfEffect = libc::ff_effect;
+
+/// Raw bytes of the effect union (`ff_rumble_effect`, `ff_periodic_effect`, ...).
+#[inline]
+fn ff_union(effect: &FfEffect) -> &[u8] {
+    // SAFETY: the union storage is plain integer data; viewing it as bytes is sound.
+    unsafe { std::slice::from_raw_parts(effect.u.as_ptr().cast::<u8>(), size_of_val(&effect.u)) }
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-struct InputAbsinfo {
-    value: i32,
-    minimum: i32,
-    maximum: i32,
-    fuzz: i32,
-    flat: i32,
-    resolution: i32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-struct UinputAbsSetup {
-    code: u16,
-    _pad: u16,
-    absinfo: InputAbsinfo,
-}
-
-/// `struct input_event` on 64-bit Linux (`struct timeval` = two `long`s).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct InputEvent {
-    pub(crate) tv_sec: i64,
-    pub(crate) tv_usec: i64,
-    pub(crate) kind: u16,
-    pub(crate) code: u16,
-    pub(crate) value: i32,
-}
-
-impl InputEvent {
-    #[inline]
-    pub(crate) const fn new(kind: u16, code: u16, value: i32) -> Self {
-        Self {
-            tv_sec: 0,
-            tv_usec: 0,
-            kind,
-            code,
-            value,
-        }
+#[inline]
+fn ff_union_mut(effect: &mut FfEffect) -> &mut [u8] {
+    // SAFETY: as above; any byte pattern is valid for the integer storage.
+    unsafe {
+        std::slice::from_raw_parts_mut(effect.u.as_mut_ptr().cast::<u8>(), size_of_val(&effect.u))
     }
 }
 
-/// `struct ff_effect` (48 bytes on 64-bit: the effect union holds a pointer, hence 8-byte
-/// alignment and the 2-byte hole before it).
-#[repr(C, align(8))]
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct FfEffect {
-    pub(crate) kind: u16,
-    pub(crate) id: i16,
-    pub(crate) direction: u16,
-    pub(crate) trigger_button: u16,
-    pub(crate) trigger_interval: u16,
-    pub(crate) replay_length: u16,
-    pub(crate) replay_delay: u16,
-    _hole: u16,
-    /// Effect-specific union (`ff_rumble_effect`, `ff_periodic_effect`, ...).
-    pub(crate) u: [u8; 32],
+/// A zeroed effect of the given type (`id = -1` asks the kernel to allocate a slot).
+pub(crate) fn ff_effect(kind: u16, id: i16) -> FfEffect {
+    // SAFETY: `ff_effect` is plain old data; all-zero is a valid value.
+    let mut e: FfEffect = unsafe { std::mem::zeroed() };
+    e.type_ = kind;
+    e.id = id;
+    e
 }
 
-impl FfEffect {
-    /// Builds an `FF_RUMBLE` effect (`id = -1` asks the kernel to allocate a slot).
-    #[allow(dead_code)]
-    pub(crate) fn rumble(id: i16, strong: u16, weak: u16, length_ms: u16) -> Self {
-        let mut e = Self {
-            kind: FF_RUMBLE,
-            id,
-            replay_length: length_ms,
-            ..Default::default()
-        };
-        e.u[0..2].copy_from_slice(&strong.to_ne_bytes());
-        e.u[2..4].copy_from_slice(&weak.to_ne_bytes());
-        e
-    }
-
-    #[inline]
-    fn rumble_magnitudes(&self) -> (u16, u16) {
-        (
-            u16::from_ne_bytes([self.u[0], self.u[1]]),
-            u16::from_ne_bytes([self.u[2], self.u[3]]),
-        )
-    }
-
-    /// `ff_periodic_effect.magnitude` (`waveform`, `period` precede it).
-    #[inline]
-    fn periodic_magnitude(&self) -> i16 {
-        i16::from_ne_bytes([self.u[4], self.u[5]])
-    }
+/// Builds an `FF_RUMBLE` effect.
+#[allow(dead_code)]
+pub(crate) fn rumble_effect(id: i16, strong: u16, weak: u16, length_ms: u16) -> FfEffect {
+    let mut e = ff_effect(FF_RUMBLE, id);
+    e.replay.length = length_ms;
+    let u = ff_union_mut(&mut e);
+    u[0..2].copy_from_slice(&strong.to_ne_bytes());
+    u[2..4].copy_from_slice(&weak.to_ne_bytes());
+    e
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-struct UinputFfUpload {
-    request_id: u32,
-    retval: i32,
-    effect: FfEffect,
-    old: FfEffect,
+/// `ff_rumble_effect.{strong,weak}_magnitude`.
+#[inline]
+fn rumble_magnitudes(effect: &FfEffect) -> (u16, u16) {
+    let u = ff_union(effect);
+    (
+        u16::from_ne_bytes([u[0], u[1]]),
+        u16::from_ne_bytes([u[2], u[3]]),
+    )
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-struct UinputFfErase {
-    request_id: u32,
-    retval: i32,
-    effect_id: u32,
+/// `ff_periodic_effect.magnitude` (`waveform`, `period` precede it).
+#[inline]
+fn periodic_magnitude(effect: &FfEffect) -> i16 {
+    let u = ff_union(effect);
+    i16::from_ne_bytes([u[4], u[5]])
 }
 
 const _: () = {
-    assert!(size_of::<UinputSetup>() == 92);
-    assert!(size_of::<UinputAbsSetup>() == 28);
+    assert!(size_of::<libc::uinput_setup>() == 92);
+    assert!(size_of::<libc::uinput_abs_setup>() == 28);
+    assert!(size_of::<libc::uinput_ff_erase>() == 12);
+};
+#[cfg(target_pointer_width = "64")]
+const _: () = {
     assert!(size_of::<InputEvent>() == 24);
     assert!(size_of::<FfEffect>() == 48);
-    assert!(size_of::<UinputFfUpload>() == 104);
-    assert!(size_of::<UinputFfErase>() == 12);
+    assert!(size_of::<libc::uinput_ff_upload>() == 104);
 };
 
 const UI_DEV_CREATE: u32 = ioc(IOC_NONE, b'U', 1, 0);
 const UI_DEV_DESTROY: u32 = ioc(IOC_NONE, b'U', 2, 0);
-const UI_DEV_SETUP: u32 = ioc(IOC_WRITE, b'U', 3, size_of::<UinputSetup>());
-const UI_ABS_SETUP: u32 = ioc(IOC_WRITE, b'U', 4, size_of::<UinputAbsSetup>());
+const UI_DEV_SETUP: u32 = ioc(IOC_WRITE, b'U', 3, size_of::<libc::uinput_setup>());
+const UI_ABS_SETUP: u32 = ioc(IOC_WRITE, b'U', 4, size_of::<libc::uinput_abs_setup>());
 const UI_SET_EVBIT: u32 = ioc(IOC_WRITE, b'U', 100, size_of::<libc::c_int>());
 const UI_SET_KEYBIT: u32 = ioc(IOC_WRITE, b'U', 101, size_of::<libc::c_int>());
 const UI_SET_ABSBIT: u32 = ioc(IOC_WRITE, b'U', 103, size_of::<libc::c_int>());
 const UI_SET_FFBIT: u32 = ioc(IOC_WRITE, b'U', 107, size_of::<libc::c_int>());
 const UI_SET_PHYS: u32 = ioc(IOC_WRITE, b'U', 108, size_of::<*const libc::c_char>());
-const UI_BEGIN_FF_UPLOAD: u32 = ioc(IOC_READ | IOC_WRITE, b'U', 200, size_of::<UinputFfUpload>());
-const UI_END_FF_UPLOAD: u32 = ioc(IOC_WRITE, b'U', 201, size_of::<UinputFfUpload>());
-const UI_BEGIN_FF_ERASE: u32 = ioc(IOC_READ | IOC_WRITE, b'U', 202, size_of::<UinputFfErase>());
-const UI_END_FF_ERASE: u32 = ioc(IOC_WRITE, b'U', 203, size_of::<UinputFfErase>());
+const UI_BEGIN_FF_UPLOAD: u32 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'U',
+    200,
+    size_of::<libc::uinput_ff_upload>(),
+);
+const UI_END_FF_UPLOAD: u32 = ioc(IOC_WRITE, b'U', 201, size_of::<libc::uinput_ff_upload>());
+const UI_BEGIN_FF_ERASE: u32 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'U',
+    202,
+    size_of::<libc::uinput_ff_erase>(),
+);
+const UI_END_FF_ERASE: u32 = ioc(IOC_WRITE, b'U', 203, size_of::<libc::uinput_ff_erase>());
 const UI_GET_SYSNAME_LEN: usize = 64;
 const UI_GET_SYSNAME: u32 = ioc(IOC_READ, b'U', 44, UI_GET_SYSNAME_LEN);
 
@@ -378,21 +336,21 @@ impl FfEngine {
         if idx >= FF_MAX_EFFECTS {
             return -EINVAL;
         }
-        let kind = match effect.kind {
+        let kind = match effect.type_ {
             FF_RUMBLE => {
-                let (strong, weak) = effect.rumble_magnitudes();
+                let (strong, weak) = rumble_magnitudes(effect);
                 FfKind::Rumble { strong, weak }
             }
             FF_PERIODIC => FfKind::Periodic {
-                magnitude: effect.periodic_magnitude().unsigned_abs(),
+                magnitude: periodic_magnitude(effect).unsigned_abs(),
             },
             _ => return -EINVAL,
         };
         let previous = self.slots[idx].and_then(|s| s.playback);
         let mut slot = FfSlot {
             kind,
-            length: Duration::from_millis(effect.replay_length as u64),
-            delay: Duration::from_millis(effect.replay_delay as u64),
+            length: Duration::from_millis(effect.replay.length as u64),
+            delay: Duration::from_millis(effect.replay.delay as u64),
             playback: None,
         };
         if let Some(p) = previous {
@@ -525,10 +483,9 @@ fn create_uinput_device(fd: RawFd) -> std::io::Result<()> {
         ioctl_int(fd, UI_SET_FFBIT, code as i32)?;
     }
     for &(code, minimum, maximum, fuzz, flat) in &XPAD_ABS {
-        let mut abs = UinputAbsSetup {
+        let mut abs = libc::uinput_abs_setup {
             code,
-            _pad: 0,
-            absinfo: InputAbsinfo {
+            absinfo: libc::input_absinfo {
                 value: 0,
                 minimum,
                 maximum,
@@ -539,17 +496,19 @@ fn create_uinput_device(fd: RawFd) -> std::io::Result<()> {
         };
         ioctl_ptr(fd, UI_ABS_SETUP, &mut abs)?;
     }
-    let mut setup = UinputSetup {
-        id: InputId {
+    let mut setup = libc::uinput_setup {
+        id: libc::input_id {
             bustype: BUS_USB,
             vendor: XPAD_VENDOR,
             product: XPAD_PRODUCT,
             version: XPAD_VERSION,
         },
-        name: [0; 80],
+        name: [0; libc::UINPUT_MAX_NAME_SIZE],
         ff_effects_max: FF_MAX_EFFECTS as u32,
     };
-    setup.name[..XPAD_NAME.len()].copy_from_slice(XPAD_NAME.as_bytes());
+    for (dst, &src) in setup.name.iter_mut().zip(XPAD_NAME.as_bytes()) {
+        *dst = src as libc::c_char;
+    }
     ioctl_ptr(fd, UI_DEV_SETUP, &mut setup)?;
     if let Ok(phys) = CString::new(VIRTUAL_PHYS) {
         // Best effort: only used to tell DSMaster's own virtual devices apart.
@@ -617,20 +576,20 @@ impl Xbox360Target {
     /// followed by a single `SYN_REPORT` (nothing is written when nothing changed).
     pub fn submit_raw(&mut self, report: XusbReport) -> Result<(), EmuError> {
         let values = xusb_to_evdev(&report);
-        let mut events = [InputEvent::default(); XPAD_VALUE_COUNT + 1];
+        let mut events = [input_event(0, 0, 0); XPAD_VALUE_COUNT + 1];
         let mut n = 0;
         for (new, old) in values.iter().zip(self.last_values.iter()) {
             if new.2 != old.2 {
-                events[n] = InputEvent::new(new.0, new.1, new.2);
+                events[n] = input_event(new.0, new.1, new.2);
                 n += 1;
             }
         }
         if n == 0 {
             return Ok(());
         }
-        events[n] = InputEvent::new(EV_SYN, SYN_REPORT, 0);
+        events[n] = input_event(EV_SYN, SYN_REPORT, 0);
         n += 1;
-        // SAFETY: `InputEvent` is `repr(C)` plain data without padding; view as bytes.
+        // SAFETY: `input_event` is `repr(C)` plain data; viewing the used prefix as bytes is sound.
         let bytes = unsafe {
             std::slice::from_raw_parts(events.as_ptr().cast::<u8>(), n * size_of::<InputEvent>())
         };
@@ -679,10 +638,9 @@ impl Drop for Xbox360Target {
 }
 
 fn handle_ff_upload(fd: RawFd, request_id: u32, ff: &mut FfEngine) {
-    let mut req = UinputFfUpload {
-        request_id,
-        ..Default::default()
-    };
+    // SAFETY: plain old data; all-zero is a valid value.
+    let mut req: libc::uinput_ff_upload = unsafe { std::mem::zeroed() };
+    req.request_id = request_id;
     if let Err(e) = ioctl_ptr(fd, UI_BEGIN_FF_UPLOAD, &mut req) {
         trace!(error = %e, "UI_BEGIN_FF_UPLOAD failed");
         return;
@@ -694,9 +652,10 @@ fn handle_ff_upload(fd: RawFd, request_id: u32, ff: &mut FfEngine) {
 }
 
 fn handle_ff_erase(fd: RawFd, request_id: u32, ff: &mut FfEngine) {
-    let mut req = UinputFfErase {
+    let mut req = libc::uinput_ff_erase {
         request_id,
-        ..Default::default()
+        retval: 0,
+        effect_id: 0,
     };
     if let Err(e) = ioctl_ptr(fd, UI_BEGIN_FF_ERASE, &mut req) {
         trace!(error = %e, "UI_BEGIN_FF_ERASE failed");
@@ -713,7 +672,7 @@ fn ff_loop(fd: &OwnedFd, stop: &StopSignal, mailbox: &AtomicU32) {
     let raw = fd.as_raw_fd();
     let mut ff = FfEngine::default();
     let mut last_motors = (0u8, 0u8);
-    let mut events = [InputEvent::default(); 32];
+    let mut events = [input_event(0, 0, 0); 32];
     loop {
         let now = Instant::now();
         let timeout = ff
@@ -739,7 +698,7 @@ fn ff_loop(fd: &OwnedFd, stop: &StopSignal, mailbox: &AtomicU32) {
                     }
                 };
                 for ev in &events[..n] {
-                    match (ev.kind, ev.code) {
+                    match (ev.type_, ev.code) {
                         (EV_UINPUT, UI_FF_UPLOAD) => {
                             handle_ff_upload(raw, ev.value as u32, &mut ff)
                         }
@@ -817,7 +776,7 @@ mod tests {
     fn ff_engine_play_expire_and_erase() {
         let t0 = Instant::now();
         let mut ff = FfEngine::default();
-        assert_eq!(ff.upload(&FfEffect::rumble(0, 0xC000, 0x4000, 100), t0), 0);
+        assert_eq!(ff.upload(&rumble_effect(0, 0xC000, 0x4000, 100), t0), 0);
         assert_eq!(ff.magnitudes(t0), (0, 0)); // uploaded, not playing
         ff.playback(0, 1, t0);
         assert_eq!(ff.magnitudes(t0), (0xC000, 0x4000));
@@ -830,7 +789,7 @@ mod tests {
         assert_eq!(ff.next_deadline(t0 + Duration::from_millis(100)), None);
 
         // Infinite effect (length 0) plays until stopped.
-        ff.upload(&FfEffect::rumble(1, 0x1000, 0xFFFF, 0), t0);
+        ff.upload(&rumble_effect(1, 0x1000, 0xFFFF, 0), t0);
         ff.playback(1, 1, t0);
         assert_eq!(
             ff.magnitudes(t0 + Duration::from_secs(600)),
@@ -851,8 +810,8 @@ mod tests {
     fn ff_engine_combines_gain_delay_repeat_and_reupload() {
         let t0 = Instant::now();
         let mut ff = FfEngine::default();
-        ff.upload(&FfEffect::rumble(0, 0xA000, 0x1000, 0), t0);
-        ff.upload(&FfEffect::rumble(1, 0xA000, 0x2000, 0), t0);
+        ff.upload(&rumble_effect(0, 0xA000, 0x1000, 0), t0);
+        ff.upload(&rumble_effect(1, 0xA000, 0x2000, 0), t0);
         ff.playback(0, 1, t0);
         ff.playback(1, 1, t0);
         // Sum saturates at 0xFFFF like ml_combine_effects.
@@ -864,8 +823,8 @@ mod tests {
         ff.playback(1, 0, t0);
 
         // Re-upload of a started effect updates magnitudes and restarts its timing.
-        let mut e = FfEffect::rumble(0, 0x2000, 0x3000, 50);
-        e.replay_delay = 10;
+        let mut e = rumble_effect(0, 0x2000, 0x3000, 50);
+        e.replay.delay = 10;
         ff.upload(&e, t0 + Duration::from_millis(5));
         assert_eq!(ff.magnitudes(t0 + Duration::from_millis(14)), (0, 0));
         assert_eq!(
@@ -875,7 +834,7 @@ mod tests {
         assert_eq!(ff.magnitudes(t0 + Duration::from_millis(65)), (0, 0));
 
         // Repeat count: two back-to-back plays of 20 ms (no delay).
-        ff.upload(&FfEffect::rumble(2, 0x0100, 0x0100, 20), t0);
+        ff.upload(&rumble_effect(2, 0x0100, 0x0100, 20), t0);
         ff.playback(2, 2, t0);
         assert_eq!(
             ff.magnitudes(t0 + Duration::from_millis(25)),
@@ -884,24 +843,16 @@ mod tests {
         assert_eq!(ff.magnitudes(t0 + Duration::from_millis(41)), (0, 0));
 
         // Periodic effects are emulated as rumble (|magnitude| scaled 0x7FFF -> 0xFFFF).
-        let mut p = FfEffect {
-            kind: FF_PERIODIC,
-            id: 3,
-            ..Default::default()
-        };
-        p.u[4..6].copy_from_slice(&(-0x4000i16).to_ne_bytes());
+        let mut p = ff_effect(FF_PERIODIC, 3);
+        ff_union_mut(&mut p)[4..6].copy_from_slice(&(-0x4000i16).to_ne_bytes());
         assert_eq!(ff.upload(&p, t0), 0);
         ff.playback(3, 1, t0);
         assert_eq!(ff.magnitudes(t0), (0x8000, 0x8000));
 
-        let bad = FfEffect {
-            kind: 0x52, // FF_CONSTANT
-            id: 4,
-            ..Default::default()
-        };
+        let bad = ff_effect(0x52, 4); // FF_CONSTANT
         assert_eq!(ff.upload(&bad, t0), -EINVAL);
-        assert_eq!(ff.upload(&FfEffect::rumble(16, 1, 1, 0), t0), -EINVAL);
-        assert_eq!(ff.upload(&FfEffect::rumble(-1, 1, 1, 0), t0), -EINVAL);
+        assert_eq!(ff.upload(&rumble_effect(16, 1, 1, 0), t0), -EINVAL);
+        assert_eq!(ff.upload(&rumble_effect(-1, 1, 1, 0), t0), -EINVAL);
     }
 
     #[test]

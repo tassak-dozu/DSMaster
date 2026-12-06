@@ -14,23 +14,25 @@
 //!
 //! `speaker_endpoint_open` / `mic_endpoint_open` follow whether a non-corked client stream is
 //! attached (tracked with `pactl subscribe` plus a slow periodic resync). Everything that talks
-//! to the sound server runs on a worker thread, so [`VirtualAudioDevice::spawn`] never blocks
-//! the session thread. Modules are unloaded on [`Drop`]; modules left behind by a crashed
+//! to the sound server runs on a worker thread, so neither [`VirtualAudioDevice::spawn`] nor
+//! [`Drop`] blocks the session thread: dropping releases the bridge flags at once and the
+//! worker unloads the modules on its own. Modules left behind by a crashed (or exiting)
 //! DSMaster (tagged with `dsmaster.owner_pid`) are removed on the next spawn.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use tracing::{debug, info, trace, warn};
 
 #[allow(unused_imports)]
@@ -91,8 +93,13 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
 }
 
 /// Runs `pactl <args>` (C locale) with a timeout; returns stdout on success.
+///
+/// The `Child` stays owned here and is only reaped by this function, so killing it on timeout
+/// can never hit a recycled PID. Output pipes are drained on a helper thread (a full pipe
+/// would otherwise stall pactl); that thread ends at EOF, i.e. when pactl exits or is killed.
 fn pactl(args: &[&str]) -> Result<String, String> {
-    let child = Command::new("pactl")
+    let cmd = args.first().copied().unwrap_or_default();
+    let mut child = Command::new("pactl")
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
@@ -100,33 +107,40 @@ fn pactl(args: &[&str]) -> Result<String, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to run pactl: {e}"))?;
-    let pid = child.id() as libc::pid_t;
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("pactl pipes unavailable".to_owned());
+    };
     let (tx, rx) = bounded(1);
-    thread::Builder::new()
-        .name("pactl-wait".to_owned())
+    let reader = thread::Builder::new()
+        .name("pactl-read".to_owned())
         .spawn(move || {
-            let _ = tx.send(child.wait_with_output());
-        })
-        .map_err(|e| format!("failed to spawn pactl waiter: {e}"))?;
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let _ = stdout.read_to_end(&mut out);
+            let _ = stderr.read_to_end(&mut err);
+            let _ = tx.send((out, err));
+        });
+    if let Err(e) = reader {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("failed to spawn pactl reader: {e}"));
+    }
     match rx.recv_timeout(PACTL_TIMEOUT) {
-        Ok(Ok(out)) if out.status.success() => {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-        }
-        Ok(Ok(out)) => Err(format!(
-            "pactl {} failed: {}",
-            args.first().copied().unwrap_or_default(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
-        Ok(Err(e)) => Err(format!("pactl failed: {e}")),
+        Ok((out, err)) => match child.wait() {
+            Ok(status) if status.success() => Ok(String::from_utf8_lossy(&out).into_owned()),
+            Ok(_) => Err(format!(
+                "pactl {cmd} failed: {}",
+                String::from_utf8_lossy(&err).trim()
+            )),
+            Err(e) => Err(format!("pactl {cmd} failed: {e}")),
+        },
         Err(_) => {
-            // The child has not been reaped yet (its waiter is still blocked), so the pid is
-            // still ours to signal.
-            // SAFETY: plain syscall on our own unreaped child process.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-            Err(format!(
-                "pactl {} timed out",
-                args.first().copied().unwrap_or_default()
-            ))
+            // Still unreaped (only we wait on it), so this signals our own child.
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("pactl {cmd} timed out"))
         }
     }
 }
@@ -244,8 +258,8 @@ fn remove_stale_modules() {
     }
 }
 
-/// Picks `base`, `base_2`, ... not present in `listing`.
-fn unique_name(listing: &str, base: &str) -> String {
+/// Picks `base`, `base_2`, ... not present in `listing` and not rejected by `taken`.
+fn unique_name(listing: &str, base: &str, taken: impl Fn(&str) -> bool) -> String {
     (1..)
         .map(|n| {
             if n == 1 {
@@ -254,8 +268,93 @@ fn unique_name(listing: &str, base: &str) -> String {
                 format!("{base}_{n}")
             }
         })
-        .find(|candidate| !listing_has_name(listing, candidate))
+        .find(|candidate| !listing_has_name(listing, candidate) && !taken(candidate))
         .unwrap_or_else(|| base.to_owned())
+}
+
+/// Per-instance stop state. Teardown of the sound-server modules happens asynchronously on
+/// the worker, so the shared bridge flags are owned by the instance only until it is stopped:
+/// every flag write goes through [`Lifecycle::update`], which is a no-op once [`Lifecycle::stop`]
+/// ran. A replacement instance sharing the same bridge can therefore never be clobbered by a
+/// still-exiting predecessor.
+struct Lifecycle {
+    bridge: Arc<SharedAudioBridge>,
+    stopped: AtomicBool,
+    flag_lock: Mutex<()>,
+}
+
+impl Lifecycle {
+    fn new(bridge: Arc<SharedAudioBridge>) -> Self {
+        Self {
+            bridge,
+            stopped: AtomicBool::new(false),
+            flag_lock: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Runs `f` on the bridge unless the instance has been stopped.
+    fn update(&self, f: impl FnOnce(&SharedAudioBridge)) {
+        let _guard = self.flag_lock.lock();
+        if !self.is_stopped() {
+            f(&self.bridge);
+        }
+    }
+
+    /// Marks the instance stopped and releases its bridge flags (non-blocking).
+    fn stop(&self) {
+        let _guard = self.flag_lock.lock();
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let br = &self.bridge;
+        br.speaker_endpoint_open.store(false, Ordering::Release);
+        br.mic_endpoint_open.store(false, Ordering::Release);
+        br.clear_speaker();
+        br.virtual_audio_attached.store(false, Ordering::Release);
+    }
+}
+
+/// Process-wide registry of sink/source names held by live or still-exiting instances.
+///
+/// Prevents two instances from choosing the same name concurrently, and lets a replacement
+/// wait briefly for its predecessor's teardown so it reuses the base name (and with it the
+/// sound server's remembered volume) instead of falling back to `_2`.
+fn name_registry() -> &'static (Mutex<HashMap<String, Arc<Lifecycle>>>, Condvar) {
+    static REG: OnceLock<(Mutex<HashMap<String, Arc<Lifecycle>>>, Condvar)> = OnceLock::new();
+    REG.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()))
+}
+
+/// How long a new instance waits for a stopping predecessor to release the base name.
+const NAME_HANDOVER_WAIT: Duration = Duration::from_secs(8);
+
+/// Reserves a unique sink (`is_sink`) or source name starting with `base` for `owner`.
+fn reserve_name(base: &str, is_sink: bool, owner: &Arc<Lifecycle>) -> Result<String, String> {
+    let (lock, cv) = name_registry();
+    {
+        let deadline = Instant::now() + NAME_HANDOVER_WAIT;
+        let mut names = lock.lock();
+        while names.get(base).is_some_and(|o| o.is_stopped()) && !owner.is_stopped() {
+            if cv.wait_until(&mut names, deadline).timed_out() {
+                break;
+            }
+        }
+    }
+    let listing = pactl(&["list", "short", if is_sink { "sinks" } else { "sources" }])?;
+    let mut names = lock.lock();
+    let name = unique_name(&listing, base, |n| names.contains_key(n));
+    names.insert(name.clone(), Arc::clone(owner));
+    Ok(name)
+}
+
+fn release_name(name: &str) {
+    let (lock, cv) = name_registry();
+    lock.lock().remove(name);
+    cv.notify_all();
 }
 
 const fn channel_map(channels: u8) -> &'static str {
@@ -266,13 +365,21 @@ const fn channel_map(channels: u8) -> &'static str {
     }
 }
 
-fn properties_arg(key: &str) -> String {
+/// `extra` is appended verbatim inside the property list.
+fn properties_arg(key: &str, extra: &str) -> String {
     format!(
         "{key}='device.description=\"{ENDPOINT_DESCRIPTION}\" device.icon_name=input-gaming \
-         {OWNER_PID_PROP}={}'",
+         {OWNER_PID_PROP}={}{extra}'",
         std::process::id()
     )
 }
+
+/// PipeWire only applies a sink's volume / mute to its monitor ports when
+/// `monitor.channel-volumes` is set (its built-in default is `false`; some pipewire-pulse
+/// configurations enable it). Force it so the user's volume and mute on the virtual speaker
+/// reach the controller like the UAC volume does on Windows. PulseAudio monitors are always
+/// post-volume and ignore the unknown property.
+const SINK_EXTRA_PROPS: &str = " monitor.channel-volumes=true";
 
 fn load_module(args: &[String]) -> Result<u32, String> {
     let argv: Vec<&str> = std::iter::once("load-module")
@@ -306,27 +413,30 @@ struct LoadedModules {
 }
 
 impl LoadedModules {
-    fn load(cfg: PulseEndpointsConfig) -> Result<Self, String> {
+    fn load(cfg: PulseEndpointsConfig, owner: &Arc<Lifecycle>) -> Result<Self, String> {
         let mut loaded = Self::default();
         if cfg.speaker_channels > 0 {
-            let sinks = pactl(&["list", "short", "sinks"])?;
-            let name = unique_name(&sinks, SPEAKER_NAME_BASE);
+            let name = reserve_name(SPEAKER_NAME_BASE, true, owner)?;
             let args = vec![
                 "module-null-sink".to_owned(),
                 format!("sink_name={name}"),
-                properties_arg("sink_properties"),
+                properties_arg("sink_properties", SINK_EXTRA_PROPS),
                 "format=s16le".to_owned(),
                 format!("rate={SAMPLE_RATE}"),
                 format!("channels={}", cfg.speaker_channels),
                 format!("channel_map={}", channel_map(cfg.speaker_channels)),
             ];
-            let idx = load_module(&args)?;
-            loaded.speaker = Some((idx, name));
+            match load_module(&args) {
+                Ok(idx) => loaded.speaker = Some((idx, name)),
+                Err(e) => {
+                    release_name(&name);
+                    return Err(e);
+                }
+            }
         }
         if cfg.mic_channels > 0 {
             let result = (|| {
-                let sources = pactl(&["list", "short", "sources"])?;
-                let name = unique_name(&sources, MIC_NAME_BASE);
+                let name = reserve_name(MIC_NAME_BASE, false, owner)?;
                 let fifo = mic_fifo_path(&name);
                 if fs::symlink_metadata(&fifo).is_ok_and(|m| m.file_type().is_fifo()) {
                     let _ = fs::remove_file(&fifo);
@@ -341,13 +451,17 @@ impl LoadedModules {
                     "module-pipe-source".to_owned(),
                     format!("source_name={name}"),
                     file_arg,
-                    properties_arg("source_properties"),
+                    properties_arg("source_properties", ""),
                     "format=s16le".to_owned(),
                     format!("rate={SAMPLE_RATE}"),
                     format!("channels={}", cfg.mic_channels),
                     format!("channel_map={}", channel_map(cfg.mic_channels)),
                 ];
-                load_module(&args).map(|idx| (idx, name, fifo))
+                load_module(&args)
+                    .map(|idx| (idx, name.clone(), fifo))
+                    .inspect_err(|_| {
+                        release_name(&name);
+                    })
             })();
             match result {
                 Ok(mic) => loaded.mic = Some(mic),
@@ -361,14 +475,16 @@ impl LoadedModules {
     }
 
     fn unload(&mut self) {
-        if let Some((idx, _)) = self.speaker.take() {
+        if let Some((idx, name)) = self.speaker.take() {
             unload_module(idx);
+            release_name(&name);
         }
-        if let Some((idx, _, fifo)) = self.mic.take() {
+        if let Some((idx, name, fifo)) = self.mic.take() {
             unload_module(idx);
             if fs::symlink_metadata(&fifo).is_ok_and(|m| m.file_type().is_fifo()) {
                 let _ = fs::remove_file(&fifo);
             }
+            release_name(&name);
         }
     }
 
@@ -412,11 +528,7 @@ struct SpeakerCapture {
 }
 
 impl SpeakerCapture {
-    fn start(
-        sink_name: &str,
-        channels: u8,
-        bridge: Arc<SharedAudioBridge>,
-    ) -> Result<Self, String> {
+    fn start(sink_name: &str, channels: u8, life: Arc<Lifecycle>) -> Result<Self, String> {
         let mut child = Command::new("parec")
             .arg(format!("--device={sink_name}.monitor"))
             .arg("--format=s16le")
@@ -445,14 +557,16 @@ impl SpeakerCapture {
                 // 10 ms of 4-channel audio; partial frames are carried over.
                 let mut buf = vec![0u8; 3840];
                 let mut filled = 0usize;
-                loop {
+                // Exits (closing the pipe, which ends parec) as soon as the instance stops, even
+                // if the worker is still busy talking to the sound server.
+                while !life.is_stopped() {
                     match stdout.read(&mut buf[filled..]) {
                         Ok(0) => break,
                         Ok(n) => {
                             filled += n;
                             let usable = filled - filled % frame;
                             if usable > 0 {
-                                push_speaker_frames(&bridge, channels, &buf[..usable]);
+                                life.update(|br| push_speaker_frames(br, channels, &buf[..usable]));
                                 buf.copy_within(usable..filled, 0);
                                 filled -= usable;
                             }
@@ -520,7 +634,7 @@ struct MicFeeder {
 }
 
 impl MicFeeder {
-    fn start(fifo: &Path, channels: u8, bridge: Arc<SharedAudioBridge>) -> Result<Self, String> {
+    fn start(fifo: &Path, channels: u8, life: Arc<Lifecycle>) -> Result<Self, String> {
         let fd = open_fifo_writer(fifo).map_err(|e| format!("cannot open mic FIFO: {e}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -530,7 +644,8 @@ impl MicFeeder {
                 let mut pcm = Vec::with_capacity(MIC_TICK_FRAMES * 4);
                 let mut next = Instant::now();
                 let mut dropped = 0u64;
-                while !thread_stop.load(Ordering::Acquire) {
+                while !thread_stop.load(Ordering::Acquire) && !life.is_stopped() {
+                    let bridge = &life.bridge;
                     if channels >= 2 {
                         bridge.pull_mic_i16_stereo_gains(
                             MIC_TICK_FRAMES,
@@ -640,7 +755,7 @@ fn is_relevant_event(line: &str) -> bool {
 // ---- Worker ----
 
 struct EndpointState {
-    bridge: Arc<SharedAudioBridge>,
+    life: Arc<Lifecycle>,
     cfg: PulseEndpointsConfig,
     modules: LoadedModules,
     speaker: Option<SpeakerCapture>,
@@ -655,35 +770,29 @@ impl EndpointState {
         }
         match (&self.modules.speaker, speaker_open, self.speaker.is_some()) {
             (Some((_, name)), true, false) => {
-                match SpeakerCapture::start(
-                    name,
-                    self.cfg.speaker_channels,
-                    Arc::clone(&self.bridge),
-                ) {
+                match SpeakerCapture::start(name, self.cfg.speaker_channels, Arc::clone(&self.life))
+                {
                     Ok(c) => self.speaker = Some(c),
                     Err(e) => warn!(error = %e, "virtual speaker capture failed"),
                 }
             }
             (_, false, true) => {
                 self.speaker = None;
-                self.bridge.clear_speaker();
+                self.life.update(|br| br.clear_speaker());
             }
             _ => {}
         }
         let spk = self.speaker.is_some();
-        if self
-            .bridge
-            .speaker_endpoint_open
-            .swap(spk, Ordering::AcqRel)
-            != spk
-        {
-            debug!(open = spk, "virtual speaker endpoint");
-        }
+        self.life.update(|br| {
+            if br.speaker_endpoint_open.swap(spk, Ordering::AcqRel) != spk {
+                debug!(open = spk, "virtual speaker endpoint");
+            }
+        });
 
         // Microphone: feed the FIFO at real-time pace while a client records.
         match (&self.modules.mic, mic_open, self.mic.is_some()) {
             (Some((_, _, fifo)), true, false) => {
-                match MicFeeder::start(fifo, self.cfg.mic_channels, Arc::clone(&self.bridge)) {
+                match MicFeeder::start(fifo, self.cfg.mic_channels, Arc::clone(&self.life)) {
                     Ok(f) => self.mic = Some(f),
                     Err(e) => warn!(error = %e, "virtual microphone feeder failed"),
                 }
@@ -692,54 +801,54 @@ impl EndpointState {
             _ => {}
         }
         let mic = self.mic.is_some();
-        if self.bridge.mic_endpoint_open.swap(mic, Ordering::AcqRel) != mic {
-            debug!(open = mic, "virtual microphone endpoint");
-        }
+        self.life.update(|br| {
+            if br.mic_endpoint_open.swap(mic, Ordering::AcqRel) != mic {
+                debug!(open = mic, "virtual microphone endpoint");
+            }
+        });
     }
 
+    /// Runs on the worker after the owner was dropped (flags were already released then).
     fn teardown(&mut self) {
+        self.life.stop();
         self.speaker = None;
         self.mic = None;
-        self.bridge
-            .speaker_endpoint_open
-            .store(false, Ordering::Release);
-        self.bridge.clear_speaker();
-        self.bridge
-            .mic_endpoint_open
-            .store(false, Ordering::Release);
         self.modules.unload();
-        self.bridge
-            .virtual_audio_attached
-            .store(false, Ordering::Release);
+        debug!("virtual audio endpoints removed");
     }
 }
 
 fn worker(
-    bridge: Arc<SharedAudioBridge>,
+    life: Arc<Lifecycle>,
     cfg: PulseEndpointsConfig,
     ctl_rx: Receiver<Ctl>,
     ctl_tx: Sender<Ctl>,
     sub_slot: ChildSlot,
 ) {
-    if matches!(ctl_rx.try_recv(), Ok(Ctl::Stop)) {
+    if life.is_stopped() {
         return;
     }
     remove_stale_modules();
-    let modules = match LoadedModules::load(cfg) {
+    let mut modules = match LoadedModules::load(cfg, &life) {
         Ok(m) => m,
         Err(e) => {
             warn!(error = %e, "failed to create virtual DualSense audio endpoints");
             return;
         }
     };
+    if life.is_stopped() {
+        // Dropped while loading: undo right away.
+        modules.unload();
+        return;
+    }
     info!(
         speaker = ?modules.speaker.as_ref().map(|s| &s.1),
         mic = ?modules.mic.as_ref().map(|m| &m.1),
         "virtual DualSense audio endpoints created"
     );
-    bridge.virtual_audio_attached.store(true, Ordering::Release);
+    life.update(|br| br.virtual_audio_attached.store(true, Ordering::Release));
     let mut state = EndpointState {
-        bridge,
+        life,
         cfg,
         modules,
         speaker: None,
@@ -749,7 +858,7 @@ fn worker(
     let mut subscriber = start_subscriber(ctl_tx.clone(), &sub_slot);
     let mut stop = false;
     let mut missing_logged = false;
-    while !stop {
+    while !stop && !state.life.is_stopped() {
         match state.modules.query_open() {
             Some((spk, mic)) => {
                 missing_logged = false;
@@ -795,10 +904,14 @@ fn worker(
 ///
 /// Used by [`VirtualAudioDevice`] and by the Linux virtual DualSense (composite audio).
 pub(crate) struct PulseEndpoints {
+    life: Arc<Lifecycle>,
     ctl_tx: Sender<Ctl>,
     sub_slot: ChildSlot,
     worker: Option<JoinHandle<()>>,
 }
+
+/// Longest time [`PulseEndpoints`]' `Drop` waits for the worker before detaching it.
+const DROP_JOIN_GRACE: Duration = Duration::from_millis(5);
 
 impl PulseEndpoints {
     /// Starts the endpoint worker; module loading happens asynchronously.
@@ -816,13 +929,16 @@ impl PulseEndpoints {
         }
         let (ctl_tx, ctl_rx) = unbounded();
         let sub_slot: ChildSlot = Arc::new(Mutex::new(None));
+        let life = Arc::new(Lifecycle::new(bridge));
+        let worker_life = Arc::clone(&life);
         let worker_tx = ctl_tx.clone();
         let worker_slot = Arc::clone(&sub_slot);
         let worker = thread::Builder::new()
             .name("vaudio-worker".to_owned())
-            .spawn(move || worker(bridge, cfg, ctl_rx, worker_tx, worker_slot))
+            .spawn(move || worker(worker_life, cfg, ctl_rx, worker_tx, worker_slot))
             .map_err(|e| format!("failed to spawn virtual audio worker: {e}"))?;
         Ok(Self {
+            life,
             ctl_tx,
             sub_slot,
             worker: Some(worker),
@@ -831,11 +947,22 @@ impl PulseEndpoints {
 }
 
 impl Drop for PulseEndpoints {
+    /// Non-blocking: releases the bridge flags immediately and leaves module unloading to the
+    /// worker, which exits on its own (a slow sound server must never stall the session
+    /// thread). Modules of a worker cut short by process exit are removed as stale on the next
+    /// spawn.
     fn drop(&mut self) {
+        self.life.stop();
         let _ = self.ctl_tx.send(Ctl::Stop);
         kill_child_slot(&self.sub_slot);
         if let Some(t) = self.worker.take() {
-            let _ = t.join();
+            let deadline = Instant::now() + DROP_JOIN_GRACE;
+            while !t.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -926,10 +1053,10 @@ Sink Input #7750
         );
         assert_eq!(parse_short_index(sinks, "dsmaster_dualsense"), None);
         assert_eq!(
-            unique_name(sinks, SPEAKER_NAME_BASE),
+            unique_name(sinks, SPEAKER_NAME_BASE, |_| false),
             "dsmaster_dualsense_speaker_2"
         );
-        assert_eq!(unique_name("", MIC_NAME_BASE), MIC_NAME_BASE);
+        assert_eq!(unique_name("", MIC_NAME_BASE, |_| false), MIC_NAME_BASE);
     }
 
     #[test]
@@ -971,13 +1098,38 @@ Sink Input #7750
             channel_map(4),
             "front-left,front-right,rear-left,rear-right"
         );
-        let arg = properties_arg("sink_properties");
+        let arg = properties_arg("sink_properties", SINK_EXTRA_PROPS);
         assert!(
             arg.starts_with(
                 "sink_properties='device.description=\"DualSense Wireless Controller\""
             )
         );
-        assert!(arg.contains(&format!("dsmaster.owner_pid={}'", std::process::id())));
+        assert!(arg.contains(&format!("dsmaster.owner_pid={}", std::process::id())));
+        assert!(arg.ends_with(" monitor.channel-volumes=true'"));
+    }
+
+    #[test]
+    fn lifecycle_stop_releases_flags_and_blocks_later_writes() {
+        let bridge = Arc::new(SharedAudioBridge::new());
+        let life = Lifecycle::new(Arc::clone(&bridge));
+        life.update(|br| {
+            br.virtual_audio_attached.store(true, Ordering::Release);
+            br.speaker_endpoint_open.store(true, Ordering::Release);
+            br.mic_endpoint_open.store(true, Ordering::Release);
+        });
+        assert!(bridge.virtual_audio_attached.load(Ordering::Acquire));
+        life.stop();
+        assert!(life.is_stopped());
+        assert!(!bridge.virtual_audio_attached.load(Ordering::Acquire));
+        assert!(!bridge.speaker_endpoint_open.load(Ordering::Acquire));
+        assert!(!bridge.mic_endpoint_open.load(Ordering::Acquire));
+
+        // A successor on the same bridge owns the flags now; the stopped one cannot touch them.
+        let successor = Lifecycle::new(Arc::clone(&bridge));
+        successor.update(|br| br.virtual_audio_attached.store(true, Ordering::Release));
+        life.update(|br| br.virtual_audio_attached.store(false, Ordering::Release));
+        life.stop();
+        assert!(bridge.virtual_audio_attached.load(Ordering::Acquire));
     }
 
     #[test]

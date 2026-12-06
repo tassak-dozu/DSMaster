@@ -139,12 +139,18 @@ impl FakeDualSense {
 
     /// Injects a CRC-valid Bluetooth `0x31` input report.
     fn send_input_0x31(&self, counter: u8) -> [u8; 78] {
+        self.send_input_0x31_with(counter, 0)
+    }
+
+    /// Injects a CRC-valid Bluetooth `0x31` input report with the given L2 analog value.
+    fn send_input_0x31_with(&self, counter: u8, l2: u8) -> [u8; 78] {
         let mut report = [0u8; 78];
         report[0] = 0x31;
         report[1] = 0x00;
         for b in &mut report[2..6] {
             *b = 0x80; // sticks centred
         }
+        report[6] = l2;
         report[9] = 0x08; // d-pad neutral
         report[8] = counter;
         let crc = crc32_with_seed(PS_INPUT_CRC32_SEED, &report[..74]);
@@ -178,6 +184,12 @@ impl FakeDualSense {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // UHID teardown is asynchronous; wait until the kernel has really removed the device
+        // so a following test can reuse TEST_MAC (hid-playstation rejects duplicate MACs).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while fake_still_present() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -185,6 +197,19 @@ impl Drop for FakeDualSense {
     fn drop(&mut self) {
         self.destroy();
     }
+}
+
+/// `true` while any HID device with our test MAC as `HID_UNIQ` is still registered.
+fn fake_still_present() -> bool {
+    let needle = format!("HID_UNIQ={TEST_UNIQ}");
+    std::fs::read_dir("/sys/bus/hid/devices")
+        .map(|entries| {
+            entries.flatten().any(|e| {
+                std::fs::read_to_string(e.path().join("uevent"))
+                    .is_ok_and(|u| u.lines().any(|l| l.eq_ignore_ascii_case(&needle)))
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn responder(fd: &OwnedFd, stop: &AtomicBool, outputs: &Sender<Vec<u8>>) {
@@ -246,9 +271,14 @@ fn grab_probe(path: &Path) -> Result<(), i32> {
     Ok(())
 }
 
+/// Live tests share `TEST_MAC` (hid-playstation rejects duplicate controller MACs) and
+/// system-wide hot-plug events, so they must not run concurrently.
+static LIVE_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[test]
 #[ignore = "creates a system-visible UHID DualSense; run manually"]
 fn live_uhid_dualsense_end_to_end() {
+    let _serial = LIVE_TEST_LOCK.lock();
     let monitor = HotPlugMonitor::new().unwrap();
     let Some(mut fake) = FakeDualSense::create() else {
         return;
@@ -411,10 +441,17 @@ fn live_uhid_dualsense_end_to_end() {
         }
         _ => panic!("expected Disconnected after UHID destroy"),
     }
-    assert!(
-        dev.write_report(50).is_err(),
-        "writes to a removed device must fail"
-    );
+    // Writes are asynchronous: the failure of a queued write surfaces on a later call.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut write_failed = false;
+    while Instant::now() < deadline {
+        if dev.write_report(50).is_err() {
+            write_failed = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(write_failed, "writes to a removed device must fail");
     let removed = loop {
         match monitor.receiver().recv_timeout(Duration::from_secs(3)) {
             Ok(HotPlugEvent::Removed(p)) if p == path => break true,
@@ -423,4 +460,164 @@ fn live_uhid_dualsense_end_to_end() {
         }
     };
     assert!(removed, "no Removed event for {path}");
+}
+
+/// Full pipeline on the real kernel stack: a fake *physical* Bluetooth DualSense (UHID +
+/// hid-playstation) is picked up by the real [`crate::engine::Engine`], its input flows through
+/// processing into a uinput virtual Xbox 360 pad, and output reports (lightbar etc.) come back
+/// at the declared 78-byte `0x31` length. Only the L2 trigger is driven, so nothing that a
+/// desktop or Steam would act on is ever pressed.
+#[test]
+#[ignore = "live: needs writable /dev/uhid + /dev/uinput and hid-playstation"]
+fn live_engine_bt_dualsense_to_virtual_xbox360() {
+    let _serial = LIVE_TEST_LOCK.lock();
+    use crate::emu::EmulationMode;
+    use crate::engine::{AppConfig, Engine};
+
+    fn x360_event_node() -> Option<std::path::PathBuf> {
+        let devices = std::fs::read_to_string("/proc/bus/input/devices").ok()?;
+        devices.split("\n\n").find_map(|block| {
+            if !block.contains("Name=\"Microsoft X-Box 360 pad\"")
+                || !block.contains("Vendor=045e Product=028e")
+            {
+                return None;
+            }
+            let handlers = block.lines().find_map(|l| l.strip_prefix("H: Handlers="))?;
+            let ev = handlers
+                .split_whitespace()
+                .find(|h| h.starts_with("event"))?;
+            Some(Path::new("/dev/input").join(ev))
+        })
+    }
+
+    /// `EVIOCGABS(abs)`: reads the current value of one absolute axis.
+    fn abs_value(node: &Path, abs: u8) -> Option<i32> {
+        let fd = open_raw(node, libc::O_RDONLY | libc::O_NONBLOCK).ok()?;
+        let mut info = [0i32; 6];
+        let req = (2u64 << 30) | (24u64 << 16) | ((b'E' as u64) << 8) | (0x40 + abs as u64);
+        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), req as _, info.as_mut_ptr()) };
+        (rc == 0).then_some(info[0])
+    }
+
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_env_filter("dsmaster=debug")
+        .try_init();
+    let before = x360_event_node();
+    let Some(fake) = FakeDualSense::create() else {
+        return;
+    };
+    // Wait until the fake controller is enumerable (driver bound, ACL applied).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !super::enumerate_dualsense_devices()
+        .unwrap()
+        .iter()
+        .any(|d| d.mac_address == Some(TEST_MAC))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "fake DualSense never became enumerable"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut cfg = AppConfig::default();
+    cfg.cloak_physical = false;
+    cfg.active_settings_mut().emulation = EmulationMode::Xbox360;
+    let mut engine = Engine::start(cfg).expect("engine starts");
+
+    // Stream input at ~250 Hz with L2 at 200 while we observe.
+    let stop = Arc::new(AtomicBool::new(false));
+    let feeder = {
+        let stop = Arc::clone(&stop);
+        let fake_fd = Arc::clone(&fake.fd);
+        thread::spawn(move || {
+            let shim = FakeDualSense {
+                fd: fake_fd,
+                stop: Arc::new(AtomicBool::new(true)),
+                thread: None,
+                outputs: unbounded().1,
+            };
+            let mut counter = 0u8;
+            while !stop.load(Ordering::Acquire) {
+                shim.send_input_0x31_with(counter, 200);
+                counter = counter.wrapping_add(1);
+                thread::sleep(Duration::from_millis(4));
+            }
+            // `shim` must not send UHID_DESTROY for the shared fd.
+            std::mem::forget(shim);
+        })
+    };
+
+    // 1. The engine opened the controller and parses its input.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let snap = loop {
+        if let Some(t) = engine.telemetry_handles().first() {
+            let s = t.read();
+            if s.active && s.l2_analog >= 150 {
+                break s;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "engine never reported live L2 input"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    eprintln!(
+        "telemetry: transport={:?} emulation={:?} l2={} polling={:.0} Hz mac={:02x?}",
+        snap.transport, snap.emulation, snap.l2_analog, snap.polling_hz, snap.mac_address
+    );
+    assert_eq!(snap.transport, Transport::Bluetooth);
+    assert_eq!(snap.mac_address, TEST_MAC);
+
+    // 2. A virtual Xbox 360 pad exists and mirrors L2 on ABS_Z.
+    let node = (|| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(n) = x360_event_node().filter(|n| Some(n) != before.as_ref()) {
+                return n;
+            }
+            if Instant::now() >= deadline {
+                let devices =
+                    std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
+                let blocks: Vec<&str> = devices
+                    .split("\n\n")
+                    .filter(|b| b.contains("360"))
+                    .collect();
+                panic!("no virtual Xbox 360 pad appeared; matching blocks: {blocks:#?}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    })();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let z = loop {
+        match abs_value(&node, 0x02) {
+            Some(z) if z >= 150 => break z,
+            _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            other => panic!("virtual pad ABS_Z never followed L2 (last {other:?})"),
+        }
+    };
+    eprintln!("virtual Xbox 360 pad {} ABS_Z={z}", node.display());
+
+    // 3. Output reports reach the controller at the declared Bluetooth length.
+    let out = fake
+        .wait_output(0x31, Duration::from_secs(3))
+        .expect("engine sent no 0x31 output report");
+    assert_eq!(out.len(), 78, "BT output report must be exactly 78 bytes");
+
+    stop.store(true, Ordering::Release);
+    let _ = feeder.join();
+    engine.shutdown();
+    drop(fake);
+
+    // 4. Shutdown removes the virtual pad.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while x360_event_node().is_some_and(|n| Some(&n) != before.as_ref()) {
+        assert!(
+            Instant::now() < deadline,
+            "virtual Xbox 360 pad survived shutdown"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
 }

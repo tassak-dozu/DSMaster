@@ -13,6 +13,8 @@ use std::os::fd::AsRawFd;
 #[cfg(test)]
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -29,9 +31,26 @@ const CAPTURE_LATENCY_MS: u32 = 10;
 /// How long a freshly spawned helper is watched for an immediate failure.
 const STARTUP_GRACE: Duration = Duration::from_millis(30);
 
+/// Hand-off slot between [`LoopbackCapture`] and its helper-starter thread. All transitions
+/// happen under the mutex, so a helper is always owned (and eventually killed) by exactly one
+/// side, even when the capture is dropped while the helper is still starting.
+enum StartSlot {
+    Pending,
+    Ready(Child, ChildStdout),
+    Failed(String),
+    /// The capture was dropped; the starter must kill whatever it spawned.
+    Cancelled,
+}
+
+type SharedSlot = Arc<Mutex<StartSlot>>;
+
+enum Stream {
+    Starting(SharedSlot),
+    Running { child: Child, stdout: ChildStdout },
+}
+
 pub(super) struct LoopbackCapture {
-    child: Child,
-    stdout: ChildStdout,
+    stream: Stream,
     pub(super) src_rate: u32,
     pub(super) channels: usize,
     buf: Vec<u8>,
@@ -78,17 +97,24 @@ fn helper_commands(device: &str) -> [(&'static str, Vec<String>); 2] {
     ]
 }
 
-/// Spawns the first helper that starts and survives [`STARTUP_GRACE`] (e.g. `parec` is
-/// installed but no PulseAudio-compatible server runs: fall through to `pw-record`).
-fn spawn_capture_helper(device: &str) -> Result<(Child, ChildStdout), String> {
-    spawn_first(helper_commands(device))
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
+/// Spawns the first helper that starts and survives [`STARTUP_GRACE`] (e.g. `parec` is
+/// installed but no PulseAudio-compatible server runs: fall through to `pw-record`).
+/// Blocking; runs on the starter thread. Gives up early once `slot` is cancelled.
 fn spawn_first(
     commands: impl IntoIterator<Item = (&'static str, Vec<String>)>,
+    slot: &Mutex<StartSlot>,
 ) -> Result<(Child, ChildStdout), String> {
+    let cancelled = || matches!(*slot.lock(), StartSlot::Cancelled);
     let mut errors = Vec::new();
     for (program, args) in commands {
+        if cancelled() {
+            return Err("capture cancelled".to_owned());
+        }
         let mut child = match Command::new(program)
             .args(&args)
             .stdin(Stdio::null())
@@ -103,8 +129,7 @@ fn spawn_first(
             }
         };
         let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_reap(&mut child);
             errors.push(format!("{program}: no stdout pipe"));
             continue;
         };
@@ -112,8 +137,12 @@ fn spawn_first(
         let exited = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
+                Ok(None) if cancelled() => {
+                    kill_and_reap(&mut child);
+                    return Err("capture cancelled".to_owned());
+                }
                 Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5));
+                    thread::sleep(Duration::from_millis(5));
                 }
                 _ => break None,
             }
@@ -132,36 +161,77 @@ fn spawn_first(
 }
 
 impl LoopbackCapture {
+    /// Starts capturing the default sink's monitor. Returns immediately: the helper is spawned
+    /// and vetted on a background thread (this runs on the ~10.7 ms audio tick), frames flow
+    /// once it is up, and a start-up failure surfaces as an `Err` from
+    /// [`Self::drain_to_48k_stereo`] so the worker's retry logic applies.
     pub(super) fn open() -> Result<Self, String> {
-        Self::open_device(DEFAULT_MONITOR)
+        Self::open_with(Vec::from(helper_commands(DEFAULT_MONITOR)))
     }
 
-    fn open_device(device: &str) -> Result<Self, String> {
-        let (child, stdout) = spawn_capture_helper(device)?;
-        // Non-blocking reads so a tick only drains what has already been captured.
-        let fd = stdout.as_raw_fd();
-        // SAFETY: `fd` is the pipe we own; only file status flags are changed.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-        }
-        Ok(Self {
-            child,
-            stdout,
+    fn open_with(commands: Vec<(&'static str, Vec<String>)>) -> Result<Self, String> {
+        let slot: SharedSlot = Arc::new(Mutex::new(StartSlot::Pending));
+        let starter_slot = Arc::clone(&slot);
+        thread::Builder::new()
+            .name("ds-capture-start".to_owned())
+            .spawn(move || {
+                let result = spawn_first(commands, &starter_slot);
+                let mut slot = starter_slot.lock();
+                match (&*slot, result) {
+                    (StartSlot::Cancelled, Ok((mut child, _))) => kill_and_reap(&mut child),
+                    (StartSlot::Cancelled, Err(_)) => {}
+                    (_, Ok((child, stdout))) => *slot = StartSlot::Ready(child, stdout),
+                    (_, Err(e)) => *slot = StartSlot::Failed(e),
+                }
+            })
+            .map_err(|e| format!("could not spawn capture starter thread: {e}"))?;
+        Ok(Self::with_stream(Stream::Starting(slot)))
+    }
+
+    fn with_stream(stream: Stream) -> Self {
+        Self {
+            stream,
             src_rate: TARGET_RATE,
             channels: CAPTURE_CHANNELS,
             buf: vec![0u8; 16 * 1024],
             pending: Vec::with_capacity(BYTES_PER_FRAME),
-        })
+        }
+    }
+
+    /// Promotes a started helper to `Running`. `Ok(false)` while it is still starting.
+    fn poll_started(&mut self) -> Result<bool, String> {
+        let Stream::Starting(slot) = &self.stream else {
+            return Ok(true);
+        };
+        let mut guard = slot.lock();
+        match std::mem::replace(&mut *guard, StartSlot::Pending) {
+            StartSlot::Pending => Ok(false),
+            StartSlot::Ready(child, stdout) => {
+                drop(guard);
+                set_nonblocking(&stdout);
+                self.stream = Stream::Running { child, stdout };
+                Ok(true)
+            }
+            StartSlot::Failed(e) => {
+                *guard = StartSlot::Failed(e.clone());
+                Err(e)
+            }
+            StartSlot::Cancelled => Err("audio capture cancelled".to_owned()),
+        }
     }
 
     /// Drains every captured frame currently buffered in the pipe into `ring` (48 kHz stereo),
     /// then trims the ring if it lags (e.g. after a stall or the helper's start-up burst).
+    /// Delivers nothing while the helper is still starting.
     pub(super) fn drain_to_48k_stereo(&mut self, ring: &mut StereoRing) -> Result<(), String> {
+        if !self.poll_started()? {
+            return Ok(());
+        }
+        let Stream::Running { child, stdout } = &mut self.stream else {
+            return Ok(());
+        };
         loop {
-            match self.stdout.read(&mut self.buf) {
+            match stdout.read(&mut self.buf) {
                 Ok(0) => return Err("audio capture helper closed its output".to_owned()),
                 Ok(n) => push_bytes(&mut self.pending, &self.buf[..n], ring),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -170,10 +240,22 @@ impl LoopbackCapture {
             }
         }
         ring.trim_if_lagging();
-        if let Ok(Some(status)) = self.child.try_wait() {
+        if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("audio capture helper exited ({status})"));
         }
         Ok(())
+    }
+}
+
+/// Non-blocking reads so a tick only drains what has already been captured.
+fn set_nonblocking(stdout: &ChildStdout) {
+    let fd = stdout.as_raw_fd();
+    // SAFETY: `fd` is the pipe we own; only file status flags are changed.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
     }
 }
 
@@ -215,8 +297,17 @@ fn decode_frame(frame: &[u8]) -> (f32, f32) {
 
 impl Drop for LoopbackCapture {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match &mut self.stream {
+            Stream::Running { child, .. } => kill_and_reap(child),
+            Stream::Starting(slot) => {
+                // A helper still being vetted is killed by the starter thread on seeing
+                // `Cancelled`; one already handed over is killed here.
+                let prev = std::mem::replace(&mut *slot.lock(), StartSlot::Cancelled);
+                if let StartSlot::Ready(mut child, _) = prev {
+                    kill_and_reap(&mut child);
+                }
+            }
+        }
     }
 }
 
@@ -224,9 +315,10 @@ pub(super) struct HighResTimer;
 
 impl HighResTimer {
     pub(super) fn new() -> Option<Self> {
-        // Default timer slack is 50 µs; tighten it for the ~10.67 ms audio tick.
+        // Default timer slack is 50 µs; tighten it to 1 µs (the value is in nanoseconds) for
+        // the ~10.67 ms audio tick.
         unsafe {
-            libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong, 0, 0, 0);
+            libc::prctl(libc::PR_SET_TIMERSLACK, 1_000 as libc::c_ulong, 0, 0, 0);
         }
         Some(Self)
     }
@@ -335,30 +427,138 @@ mod tests {
         assert_eq!(pending.len(), 1);
     }
 
+    fn no_slot() -> Mutex<StartSlot> {
+        Mutex::new(StartSlot::Pending)
+    }
+
     #[test]
     fn missing_or_failing_helpers_error_cleanly() {
-        let err = spawn_first([
-            ("dsmaster-no-such-helper-a", vec![]),
-            ("dsmaster-no-such-helper-b", vec![]),
-        ])
+        let slot = no_slot();
+        let err = spawn_first(
+            [
+                ("dsmaster-no-such-helper-a", vec![]),
+                ("dsmaster-no-such-helper-b", vec![]),
+            ],
+            &slot,
+        )
         .err()
         .expect("must fail");
         assert!(err.contains("dsmaster-no-such-helper-a"), "{err}");
         assert!(err.contains("dsmaster-no-such-helper-b"), "{err}");
 
         // A helper that exits immediately is skipped in favour of the next one.
-        let err = spawn_first([("false", vec![])]).err().expect("must fail");
+        let err = spawn_first([("false", vec![])], &slot)
+            .err()
+            .expect("must fail");
         assert!(err.contains("exited early"), "{err}");
         let (mut child, _out) =
-            spawn_first([("false", vec![]), ("sleep", vec!["5".into()])]).expect("falls through");
-        let _ = child.kill();
-        let _ = child.wait();
+            spawn_first([("false", vec![]), ("sleep", vec!["5".into()])], &slot)
+                .expect("falls through");
+        kill_and_reap(&mut child);
+    }
+
+    /// PIDs of our child processes whose argv matches exactly.
+    fn children_with_args(args: &[&str]) -> Vec<u32> {
+        let me = std::process::id().to_string();
+        let want: Vec<u8> = args
+            .iter()
+            .flat_map(|a| [a.as_bytes(), b"\0"].concat())
+            .collect();
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                let ppid = stat
+                    .rsplit(')')
+                    .next()
+                    .and_then(|r| r.split_whitespace().nth(1));
+                ppid == Some(me.as_str())
+                    && std::fs::read(format!("/proc/{pid}/cmdline")).ok() == Some(want.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn open_returns_immediately_and_surfaces_failure_later() {
+        let t = Instant::now();
+        let mut cap = LoopbackCapture::open_with(vec![
+            ("dsmaster-no-such-helper", vec![]),
+            ("false", vec![]),
+        ])
+        .expect("open never fails synchronously");
+        assert!(t.elapsed() < Duration::from_millis(10), "{:?}", t.elapsed());
+        let mut ring = StereoRing::new(64);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let err = loop {
+            let t = Instant::now();
+            let res = cap.drain_to_48k_stereo(&mut ring);
+            assert!(t.elapsed() < Duration::from_millis(5));
+            match res {
+                Ok(()) => assert!(Instant::now() < deadline, "failure never surfaced"),
+                Err(e) => break e,
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(err.contains("exited early"), "{err}");
+        assert!(ring.buf.is_empty());
+        // Stays failed on further drains.
+        assert!(cap.drain_to_48k_stereo(&mut ring).is_err());
+    }
+
+    #[test]
+    fn drop_while_starting_kills_helper() {
+        let args = ["sleep", "7.031"];
+        let cap = LoopbackCapture::open_with(vec![("sleep", vec![args[1].into()])]).unwrap();
+        // Let the starter spawn the helper, then drop inside the start-up grace period.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while children_with_args(&args).is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(children_with_args(&args).len(), 1, "helper spawned");
+        drop(cap);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !children_with_args(&args).is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(children_with_args(&args).is_empty(), "helper still running");
+    }
+
+    #[test]
+    fn drop_after_start_before_drain_kills_helper() {
+        let args = ["sleep", "7.032"];
+        let cap = LoopbackCapture::open_with(vec![("sleep", vec![args[1].into()])]).unwrap();
+        // Wait until the starter has handed the helper over (past the grace period).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let Stream::Starting(slot) = &cap.stream else {
+                unreachable!()
+            };
+            if matches!(*slot.lock(), StartSlot::Ready(..)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "helper never became ready");
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(cap);
+        assert!(children_with_args(&args).is_empty(), "helper still running");
     }
 
     fn pid_alive(pid: u32) -> bool {
         Path::new(&format!("/proc/{pid}")).exists()
     }
 
+    fn helper_pid(cap: &mut LoopbackCapture) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cap.poll_started().expect("helper starts") {
+            assert!(Instant::now() < deadline, "helper never started");
+            thread::sleep(Duration::from_millis(5));
+        }
+        match &cap.stream {
+            Stream::Running { child, .. } => child.id(),
+            Stream::Starting(_) => unreachable!(),
+        }
+    }
     fn drain_for(cap: &mut LoopbackCapture, dur: Duration) -> (usize, f32) {
         let mut ring = StereoRing::new(super::super::RING_CAP_FRAMES);
         let mut frames = 0;
@@ -382,8 +582,10 @@ mod tests {
     #[test]
     #[ignore = "needs a running PulseAudio/PipeWire server"]
     fn live_default_monitor_streams_and_drop_kills_helper() {
+        let t = Instant::now();
         let mut cap = LoopbackCapture::open().expect("open default monitor");
-        let pid = cap.child.id();
+        assert!(t.elapsed() < Duration::from_millis(10));
+        let pid = helper_pid(&mut cap);
         let (frames, _) = drain_for(&mut cap, Duration::from_millis(600));
         // ~28800 frames in 600 ms; allow start-up slack.
         assert!(frames > 14_000, "only {frames} frames captured");
@@ -441,7 +643,8 @@ mod tests {
             let _ = stdin.write_all(&bytes);
         });
 
-        let mut cap = LoopbackCapture::open_device(&format!("{SINK}.monitor")).expect("open");
+        let commands = Vec::from(helper_commands(&format!("{SINK}.monitor")));
+        let mut cap = LoopbackCapture::open_with(commands).expect("open");
         let (frames, peak) = drain_for(&mut cap, Duration::from_millis(800));
         drop(cap);
         let _ = player.kill();
@@ -455,23 +658,8 @@ mod tests {
     #[ignore = "needs PipeWire"]
     fn live_pw_record_fallback_streams() {
         let [_, pw] = helper_commands(DEFAULT_MONITOR);
-        let (mut child, stdout) = spawn_first([pw]).expect("pw-record");
-        let pid = child.id();
-        let fd = stdout.as_raw_fd();
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-        child.stdout = Some(stdout);
-        let stdout = child.stdout.take().unwrap();
-        let mut cap = LoopbackCapture {
-            child,
-            stdout,
-            src_rate: TARGET_RATE,
-            channels: CAPTURE_CHANNELS,
-            buf: vec![0u8; 16 * 1024],
-            pending: Vec::new(),
-        };
+        let mut cap = LoopbackCapture::open_with(vec![pw]).expect("open");
+        let pid = helper_pid(&mut cap);
         let (frames, _) = drain_for(&mut cap, Duration::from_millis(600));
         assert!(frames > 14_000, "only {frames} frames captured");
         drop(cap);

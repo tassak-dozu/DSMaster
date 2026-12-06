@@ -19,6 +19,17 @@
 //! buffer for unknown IDs. For USB report `0x02` this is 48 bytes; for Bluetooth
 //! `0x31`/`0x32`/`0x35`/`0x39` it is 78/142/334/547 bytes even though the shared write buffer
 //! is sized for the largest report (547).
+//!
+//! ## Asynchronous writes
+//!
+//! hidraw ignores `O_NONBLOCK` for writes: on USB, `write(2)` blocks inside `usbhid` until
+//! the interrupt-OUT transfer completes (1–4 ms, up to 5 s on a stalled endpoint). Windows
+//! used overlapped I/O with a real timeout, so to keep the session read loop responsive each
+//! [`DualSenseDevice`] owns a writer thread fed by a small bounded FIFO of fixed-size slots.
+//! [`DualSenseDevice::write_report`] copies the report into a free slot (no allocation),
+//! waiting at most `timeout_ms` for space, and returns. Reports are never coalesced, because
+//! consecutive output reports may carry different valid-flag fields. Errors of asynchronous
+//! writes are reported by the next `write_report`; disconnect errors stay sticky.
 
 use std::cell::Cell;
 use std::fs;
@@ -26,9 +37,12 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
-use tracing::debug;
+use parking_lot::{Condvar, Mutex};
+use tracing::{debug, warn};
 
 use super::HidError;
 use super::enumerate::DeviceInfo;
@@ -45,6 +59,10 @@ use crate::protocol::{
 };
 
 const MAX_REPORT_LEN: usize = 4096;
+/// Depth of the per-device output FIFO (≈ 4 ms of USB backlog at most).
+const WRITE_QUEUE_DEPTH: usize = 4;
+/// How long the writer thread waits for POLLOUT when a write reports `EAGAIN`.
+const WRITER_EAGAIN_TIMEOUT_MS: u32 = 1000;
 
 struct CancelInner {
     flag: AtomicBool,
@@ -131,7 +149,51 @@ fn open_error(op: &'static str, err: io::Error) -> HidError {
     HidError::Os(op, err.raw_os_error().unwrap_or(libc::EIO) as u32)
 }
 
-/// Writes one report from `buf` (declared length of `buf[0]`) with a POLLOUT wait on EAGAIN.
+/// Writes `data` as one report, waiting for POLLOUT on `EAGAIN` until `deadline` or until
+/// `stop` (if given) is signalled. Returns the errno on failure.
+fn write_raw(
+    fd: &OwnedFd,
+    data: &[u8],
+    deadline: Option<Instant>,
+    stop: Option<&EventFd>,
+) -> Result<(), i32> {
+    loop {
+        let n = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                data.as_ptr().cast::<libc::c_void>(),
+                data.len(),
+            )
+        };
+        if n >= 0 {
+            return Ok(());
+        }
+        match errno() {
+            libc::EINTR => continue,
+            libc::EAGAIN => {
+                let mut fds = [
+                    pollfd(fd.as_raw_fd(), libc::POLLOUT),
+                    pollfd(stop.map_or(-1, EventFd::raw), libc::POLLIN),
+                ];
+                match poll_fds(&mut fds, deadline) {
+                    Ok(0) => return Err(libc::ETIMEDOUT),
+                    Ok(_) => {
+                        if fds[1].revents != 0 {
+                            return Err(libc::ECANCELED);
+                        }
+                        if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                            return Err(libc::ENODEV);
+                        }
+                    }
+                    Err(err) => return Err(err.raw_os_error().unwrap_or(libc::EIO)),
+                }
+            }
+            e => return Err(e),
+        }
+    }
+}
+
+/// Synchronous write of the declared length of `buf[0]` (used by [`DualSenseWriteHandle`]).
 #[inline]
 fn write_with_timeout(
     fd: &OwnedFd,
@@ -141,40 +203,168 @@ fn write_with_timeout(
     op: &'static str,
 ) -> Result<(), HidError> {
     let len = lengths.write_len(buf);
-    let deadline = deadline_after(timeout_ms);
-    loop {
-        let n = unsafe { libc::write(fd.as_raw_fd(), buf.as_ptr().cast::<libc::c_void>(), len) };
-        if n >= 0 {
-            return Ok(());
+    write_raw(fd, &buf[..len], deadline_after(timeout_ms), None)
+        .map_err(|e| HidError::Os(op, e as u32))
+}
+
+/// Fixed-size ring of pending output reports.
+struct WriteQueue {
+    slots: Box<[Box<[u8]>]>,
+    lens: [usize; WRITE_QUEUE_DEPTH],
+    head: usize,
+    count: usize,
+    shutdown: bool,
+}
+
+struct WriterShared {
+    queue: Mutex<WriteQueue>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    /// errno of the last failed asynchronous write (0 = none).
+    error: AtomicI32,
+    /// Interrupts a POLLOUT wait of the writer thread on shutdown.
+    stop: EventFd,
+}
+
+/// Per-device writer thread draining a bounded FIFO of output reports.
+struct AsyncWriter {
+    shared: Arc<WriterShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AsyncWriter {
+    fn spawn(fd: Arc<OwnedFd>, slot_len: usize) -> io::Result<Self> {
+        let shared = Arc::new(WriterShared {
+            queue: Mutex::new(WriteQueue {
+                slots: (0..WRITE_QUEUE_DEPTH)
+                    .map(|_| vec![0u8; slot_len].into_boxed_slice())
+                    .collect(),
+                lens: [0; WRITE_QUEUE_DEPTH],
+                head: 0,
+                count: 0,
+                shutdown: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+            error: AtomicI32::new(0),
+            stop: EventFd::new()?,
+        });
+        let shared_c = Arc::clone(&shared);
+        let thread = thread::Builder::new()
+            .name("ds-hid-writer".to_owned())
+            .spawn(move || writer_loop(&fd, &shared_c, slot_len))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    /// Copies `data` into the FIFO, waiting up to `timeout_ms` for a free slot.
+    fn submit(&self, data: &[u8], timeout_ms: u32) -> Result<(), HidError> {
+        const OP: &str = "write(hidraw)";
+        let prev = self.shared.error.load(Ordering::Acquire);
+        if prev != 0 && is_disconnect_errno(prev) {
+            return Err(HidError::Os(OP, prev as u32));
         }
-        let e = errno();
-        match e {
-            libc::EINTR => continue,
-            libc::EAGAIN => {
-                let mut fds = [pollfd(fd.as_raw_fd(), libc::POLLOUT)];
-                match poll_fds(&mut fds, deadline) {
-                    Ok(0) => return Err(HidError::Os(op, libc::ETIMEDOUT as u32)),
-                    Ok(_) => {
-                        if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                            return Err(HidError::Os(op, libc::ENODEV as u32));
+        let deadline = deadline_after(timeout_ms);
+        {
+            let mut q = self.shared.queue.lock();
+            while q.count == WRITE_QUEUE_DEPTH {
+                match deadline {
+                    None => self.shared.not_full.wait(&mut q),
+                    Some(d) => {
+                        if self.shared.not_full.wait_until(&mut q, d).timed_out()
+                            && q.count == WRITE_QUEUE_DEPTH
+                        {
+                            return Err(HidError::Os(OP, libc::ETIMEDOUT as u32));
                         }
                     }
-                    Err(err) => return Err(open_error(op, err)),
                 }
             }
-            _ => return Err(HidError::Os(op, e as u32)),
+            let idx = (q.head + q.count) % WRITE_QUEUE_DEPTH;
+            let len = data.len().min(q.slots[idx].len());
+            q.slots[idx][..len].copy_from_slice(&data[..len]);
+            q.lens[idx] = len;
+            q.count += 1;
+        }
+        self.shared.not_empty.notify_one();
+        // Report a non-fatal error of an earlier asynchronous write once.
+        if prev != 0 {
+            let _ =
+                self.shared
+                    .error
+                    .compare_exchange(prev, 0, Ordering::AcqRel, Ordering::Relaxed);
+            return Err(HidError::Os(OP, prev as u32));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AsyncWriter {
+    fn drop(&mut self) {
+        self.shared.queue.lock().shutdown = true;
+        self.shared.not_empty.notify_all();
+        self.shared.stop.signal();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Drains the FIFO in order. On shutdown, already-queued reports are still flushed (e.g. a
+/// final "stop rumble" report) unless a write would have to wait for POLLOUT.
+fn writer_loop(fd: &OwnedFd, shared: &WriterShared, slot_len: usize) {
+    let mut local = vec![0u8; slot_len];
+    let mut logged = false;
+    loop {
+        let len = {
+            let mut q = shared.queue.lock();
+            while q.count == 0 && !q.shutdown {
+                shared.not_empty.wait(&mut q);
+            }
+            if q.count == 0 {
+                return;
+            }
+            let idx = q.head;
+            let len = q.lens[idx];
+            local[..len].copy_from_slice(&q.slots[idx][..len]);
+            q.head = (q.head + 1) % WRITE_QUEUE_DEPTH;
+            q.count -= 1;
+            len
+        };
+        shared.not_full.notify_one();
+
+        let sticky = shared.error.load(Ordering::Acquire);
+        if sticky != 0 && is_disconnect_errno(sticky) {
+            continue; // device gone: discard the backlog quickly
+        }
+        let deadline = deadline_after(WRITER_EAGAIN_TIMEOUT_MS);
+        match write_raw(fd, &local[..len], deadline, Some(&shared.stop)) {
+            Ok(()) => logged = false,
+            Err(libc::ECANCELED) => return,
+            Err(e) => {
+                if !logged && !is_disconnect_errno(e) {
+                    warn!(errno = e, "Asynchronous hidraw output report write failed");
+                    logged = true;
+                }
+                shared.error.store(e, Ordering::Release);
+            }
         }
     }
 }
 
 pub struct DualSenseDevice {
     info: DeviceInfo,
-    fd: OwnedFd,
+    fd: Arc<OwnedFd>,
     cancel: Arc<CancelInner>,
     out_lengths: OutputLengths,
     read_buf: Box<[u8]>,
     write_buf: Box<[u8]>,
+    writer: AsyncWriter,
     raw_calibration_05: Cell<Option<[u8; DS_FEATURE_REPORT_CALIBRATION_SIZE]>>,
+    /// Keeps the desktop from using the controller touchpad as a pointer while DSMaster owns
+    /// the controller (matches Windows, where the touchpad is inert without Touchpad Mouse).
+    _touchpad: crate::cloak::TouchpadGrab,
 }
 
 impl DualSenseDevice {
@@ -199,10 +389,15 @@ impl DualSenseDevice {
         let out_lengths = OutputLengths::load(&fd, Some(info.instance_id.as_str()));
         let read_buf = vec![0u8; info.input_report_len].into_boxed_slice();
         let write_buf = vec![0u8; info.output_report_len].into_boxed_slice();
+        let fd = Arc::new(fd);
+        let writer = AsyncWriter::spawn(Arc::clone(&fd), info.output_report_len)
+            .map_err(|e| open_error("spawn(hidraw writer)", e))?;
+        let touchpad = crate::cloak::TouchpadGrab::acquire(&info.instance_id);
 
         Ok(Self {
             info,
             fd,
+            writer,
             cancel: Arc::new(CancelInner {
                 flag: AtomicBool::new(false),
                 event,
@@ -211,6 +406,7 @@ impl DualSenseDevice {
             read_buf,
             write_buf,
             raw_calibration_05: Cell::new(None),
+            _touchpad: touchpad,
         })
     }
 
@@ -352,15 +548,13 @@ impl DualSenseDevice {
     }
 
     /// Writes the report in `write_buf` (declared length of its report ID; zero alloc).
+    ///
+    /// The report is queued for the device's writer thread; this waits at most `timeout_ms`
+    /// for queue space and reports errors of earlier asynchronous writes.
     #[inline]
     pub fn write_report(&mut self, timeout_ms: u32) -> Result<(), HidError> {
-        write_with_timeout(
-            &self.fd,
-            &self.out_lengths,
-            &self.write_buf,
-            timeout_ms,
-            "write(hidraw)",
-        )
+        let len = self.out_lengths.write_len(&self.write_buf);
+        self.writer.submit(&self.write_buf[..len], timeout_ms)
     }
 }
 
@@ -498,19 +692,95 @@ mod tests {
             output_report_len: 547,
             feature_report_len: 64,
         };
+        let fd = Arc::new(a);
         let dev = DualSenseDevice {
             read_buf: vec![0u8; info.input_report_len].into_boxed_slice(),
             write_buf: vec![0u8; info.output_report_len].into_boxed_slice(),
+            writer: AsyncWriter::spawn(Arc::clone(&fd), info.output_report_len).unwrap(),
             info,
-            fd: a,
+            fd,
             cancel: Arc::new(CancelInner {
                 flag: AtomicBool::new(false),
                 event: EventFd::new().unwrap(),
             }),
             out_lengths: OutputLengths(Some(table(DUALSENSE_BT_DESCRIPTOR))),
             raw_calibration_05: Cell::new(None),
+            _touchpad: crate::cloak::TouchpadGrab::acquire(""),
         };
         (dev, b)
+    }
+
+    /// Reads one datagram from `peer`, waiting up to `ms`.
+    fn read_peer(peer: &OwnedFd, buf: &mut [u8], ms: i32) -> isize {
+        let mut fds = [pollfd(peer.as_raw_fd(), libc::POLLIN)];
+        if unsafe { libc::poll(fds.as_mut_ptr(), 1, ms) } <= 0 {
+            return -1;
+        }
+        unsafe { libc::read(peer.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) }
+    }
+
+    #[test]
+    fn async_writes_keep_order_time_out_when_full_and_surface_errors() {
+        let (mut dev, peer) = device_on_socketpair();
+
+        // FIFO order, no coalescing, declared lengths (0x31 -> 78, 0x32 -> 142).
+        for i in 0..3u8 {
+            let buf = dev.write_buf_mut();
+            buf.fill(0);
+            buf[0] = if i == 1 { 0x32 } else { 0x31 };
+            buf[1] = i;
+            dev.write_report(50).unwrap();
+        }
+        let mut got = [0u8; 600];
+        for (i, len) in [(0u8, 78), (1, 142), (2, 78)] {
+            assert_eq!(read_peer(&peer, &mut got, 1000), len);
+            assert_eq!(got[1], i);
+        }
+
+        // Peer stops reading: the socket buffer fills, the writer waits for POLLOUT, the FIFO
+        // fills and write_report must give up after its timeout instead of blocking.
+        dev.write_buf_mut()[0] = 0x39;
+        let mut timed_out = false;
+        for _ in 0..10_000 {
+            let t0 = Instant::now();
+            match dev.write_report(20) {
+                Ok(()) => {}
+                Err(HidError::Os(_, code)) if code == libc::ETIMEDOUT as u32 => {
+                    assert!(t0.elapsed() >= Duration::from_millis(15));
+                    assert!(t0.elapsed() < Duration::from_millis(500));
+                    timed_out = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected error {e}"),
+            }
+        }
+        assert!(timed_out, "full queue must time out");
+
+        // Drop while the writer is parked in a POLLOUT wait must not hang.
+        let t0 = Instant::now();
+        drop(dev);
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        drop(peer);
+
+        // Disconnect errors of asynchronous writes are sticky on later write_report calls.
+        let (mut dev, peer) = device_on_socketpair();
+        drop(peer);
+        dev.write_buf_mut()[0] = 0x31;
+        let _ = dev.write_report(50);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut failed = false;
+        while Instant::now() < deadline {
+            if dev.write_report(50).is_err() {
+                failed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(failed, "write error must surface on a later write_report");
+        assert!(
+            dev.write_report(50).is_err(),
+            "disconnect errors are sticky"
+        );
     }
 
     #[test]
@@ -543,8 +813,7 @@ mod tests {
         .unwrap();
         dev.write_report(50).unwrap();
         let mut got = [0u8; 600];
-        let n = unsafe { libc::read(peer.as_raw_fd(), got.as_mut_ptr().cast(), got.len()) };
-        assert_eq!(n, 78);
+        assert_eq!(read_peer(&peer, &mut got, 1000), 78);
         assert_eq!(got[0], 0x31);
 
         // Cancel from another thread wakes a blocked infinite read and sticks.

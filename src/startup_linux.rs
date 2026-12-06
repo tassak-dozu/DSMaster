@@ -178,7 +178,22 @@ fn startup_target() -> Result<PathBuf, String> {
     {
         return Ok(appimage);
     }
-    std::env::current_exe().map_err(|e| e.to_string())
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(live_exe_path(exe))
+}
+
+/// When the running binary was replaced on disk (e.g. `install.sh` re-run or an update while
+/// DSMaster is open), `/proc/self/exe` resolves to `"<path> (deleted)"`. The replacement lives
+/// at the original path, so autostart should point there.
+fn live_exe_path(exe: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    const SUFFIX: &[u8] = b" (deleted)";
+    let bytes = exe.as_os_str().as_bytes();
+    if exe.exists() || !bytes.ends_with(SUFFIX) {
+        return exe;
+    }
+    let original = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..bytes.len() - SUFFIX.len()]));
+    if original.is_file() { original } else { exe }
 }
 
 pub fn is_run_at_startup_enabled() -> bool {
@@ -197,6 +212,20 @@ pub fn set_run_at_startup(enabled: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleted_exe_path_falls_back_to_the_replacement() {
+        let dir = std::env::temp_dir().join(format!("dsm-live-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("dsmaster");
+        std::fs::write(&bin, b"x").unwrap();
+        let deleted = PathBuf::from(format!("{} (deleted)", bin.display()));
+        assert_eq!(live_exe_path(deleted.clone()), bin);
+        assert_eq!(live_exe_path(bin.clone()), bin);
+        std::fs::remove_file(&bin).unwrap();
+        assert_eq!(live_exe_path(deleted.clone()), deleted);
+        let _ = std::fs::remove_dir(&dir);
+    }
 
     struct TempDirs {
         root: PathBuf,

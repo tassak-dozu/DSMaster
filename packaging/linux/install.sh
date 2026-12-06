@@ -2,7 +2,7 @@
 # DSMaster Linux installer.
 #
 #   ./install.sh                  install for the current user (binary, launcher, icon)
-#   ./install.sh --system         ... and install the device permission rules (needs sudo)
+#   ./install.sh --system         ... and install the device permission rules (prompts for sudo)
 #   ./install.sh --uninstall      remove the per-user install
 #   ./install.sh --uninstall --system   ... and remove the device permission rules
 #
@@ -19,6 +19,12 @@
 # checkout (binary taken from target/release/dsmaster). Override with DSMASTER_BIN=/path.
 
 set -eu
+
+if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ]; then
+    printf '%s\n' "Run install.sh as your normal user (without sudo); it asks for sudo itself" \
+        "when --system needs it. Under sudo the per-user files would land in /root." >&2
+    exit 1
+fi
 
 APP_ID=dsmaster
 UDEV_RULES_DEST=/etc/udev/rules.d/70-dsmaster.rules
@@ -114,9 +120,16 @@ install_user() {
     mv -f "$BIN_DIR/.$APP_ID.new" "$BIN_DIR/$APP_ID"
 
     # Launchers do not always have ~/.local/bin on PATH: point Exec/TryExec at the binary.
-    sed -e "s|^Exec=dsmaster|Exec=$BIN_DIR/$APP_ID|" \
-        -e "s|^TryExec=dsmaster|TryExec=$BIN_DIR/$APP_ID|" \
-        "$desktop" >"$APPS_DIR/$APP_ID.desktop"
+    # Exec takes a quoted argument (Desktop Entry spec: escape " ` $ \ inside quotes, then
+    # backslashes again at the string level); TryExec is a plain string value.
+    target="$BIN_DIR/$APP_ID"
+    exec_quoted=$(printf '%s' "$target" | sed -e 's/[\\"`$]/\\&/g' -e 's/\\/\\\\/g')
+    tryexec_escaped=$(printf '%s' "$target" | sed -e 's/\\/\\\\/g')
+    EXEC_LINE="Exec=\"$exec_quoted\"" TRYEXEC_LINE="TryExec=$tryexec_escaped" awk '
+        /^Exec=dsmaster$/    { print ENVIRON["EXEC_LINE"]; next }
+        /^TryExec=dsmaster$/ { print ENVIRON["TRYEXEC_LINE"]; next }
+        { print }
+    ' "$desktop" >"$APPS_DIR/$APP_ID.desktop"
     chmod 0644 "$APPS_DIR/$APP_ID.desktop"
     install -m 0644 "$icon" "$ICON_DIR/$APP_ID.svg"
     refresh_desktop_caches
