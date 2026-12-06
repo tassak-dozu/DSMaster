@@ -25,6 +25,7 @@ use windows::Win32::System::WindowsProgramming::QueryInterruptTime;
 
 use super::driver::DEFAULT_USBIP_PORT;
 use crate::emu::audio_device::{SharedAudioBridge, db_q8_to_linear};
+use crate::emu::mapping::merge_parsed_output;
 use crate::protocol::constants::{
     DS_FEATURE_REPORT_CALIBRATION, DS_INPUT_REPORT_USB_SIZE, DS_OUTPUT_REPORT_USB,
     DS_OUTPUT_REPORT_USB_MIN_SIZE, DUALSENSE_PID, FEATURE_REPORT_FIRMWARE_ID,
@@ -232,45 +233,6 @@ fn neutral_usb_input_report() -> [u8; DS_INPUT_REPORT_USB_SIZE] {
     let mut buf = [0u8; DS_INPUT_REPORT_USB_SIZE];
     encode_usb_input_report(&neutral, &mut buf);
     buf
-}
-
-/// Merges non-`None` feedback fields into a coalescing mailbox so rapid rumble packets
-/// never overwrite pending adaptive trigger or LED updates before the session polls them.
-pub(crate) fn merge_parsed_output(
-    mailbox: &mut Option<ParsedOutputReport>,
-    incoming: ParsedOutputReport,
-) {
-    if incoming.rumble.is_none()
-        && incoming.lightbar_rgb.is_none()
-        && incoming.player_leds.is_none()
-        && incoming.left_trigger_raw.is_none()
-        && incoming.right_trigger_raw.is_none()
-    {
-        return;
-    }
-
-    match mailbox {
-        Some(existing) => {
-            if incoming.rumble.is_some() {
-                existing.rumble = incoming.rumble;
-            }
-            if incoming.lightbar_rgb.is_some() {
-                existing.lightbar_rgb = incoming.lightbar_rgb;
-            }
-            if incoming.player_leds.is_some() {
-                existing.player_leds = incoming.player_leds;
-            }
-            if incoming.left_trigger_raw.is_some() {
-                existing.left_trigger_raw = incoming.left_trigger_raw;
-            }
-            if incoming.right_trigger_raw.is_some() {
-                existing.right_trigger_raw = incoming.right_trigger_raw;
-            }
-        }
-        None => {
-            *mailbox = Some(incoming);
-        }
-    }
 }
 
 enum TxFrame {

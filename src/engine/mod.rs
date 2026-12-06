@@ -12,6 +12,8 @@ pub mod rt;
 pub mod seqlock;
 pub mod session;
 pub mod telemetry;
+#[cfg(target_os = "linux")]
+mod uinput;
 #[cfg_attr(target_os = "linux", path = "win_mic_linux.rs")]
 pub mod win_mic;
 
@@ -252,7 +254,10 @@ impl Engine {
                         }
                         recv(fg_rx) -> msg => {
                             let Ok(exe) = msg else { continue; };
-                            if exe.eq_ignore_ascii_case("dsmaster.exe") {
+                            // Ignore our own window (Windows exe / Linux binary name).
+                            if exe.eq_ignore_ascii_case("dsmaster.exe")
+                                || exe.eq_ignore_ascii_case("dsmaster")
+                            {
                                 continue;
                             }
                             *fg_c.lock() = Some(exe.clone());
