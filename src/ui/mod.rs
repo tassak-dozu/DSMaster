@@ -1,11 +1,13 @@
 mod controller_view;
 mod dualsense_paths;
+mod gyro_view;
 mod icons;
 #[cfg_attr(windows, path = "native_window_windows.rs")]
 #[cfg_attr(target_os = "linux", path = "native_window_linux.rs")]
 pub(crate) mod native_window;
 mod platform_text;
 mod sidebar;
+mod stage_transition;
 pub mod theme;
 mod toast;
 mod vk_map;
@@ -32,6 +34,10 @@ use self::controller_view::{ControllerPreviewState, HighlightZone, virtual_duals
 use self::icons::{
     check_icon, gamepad_icon, link_icon, plus_icon, swap_icon, trash_icon, win_close_icon,
     win_max_icon, win_min_icon,
+};
+use self::stage_transition::{
+    FLAT_CAPTION_GAP, FLAT_CAPTION_H, FLAT_STAGE_COMPACT_H, FLAT_STAGE_H, StageFrame, StageKind,
+    page_content_frame, stage_frame, transition_ms,
 };
 use self::theme::{
     ACCENT, ACCENT_FG, ACCENT_SOLID, ACCENT_SOLID_HOVER, BORDER, BORDER_STRONG, CANVAS_BG,
@@ -109,6 +115,17 @@ impl ActivePage {
             Self::Lighting => HighlightZone::Lighting,
             Self::MotionRemap => HighlightZone::Buttons,
             _ => HighlightZone::None,
+        }
+    }
+
+    /// Which controller stage the page shows at the top of the canvas: the live 3D model on
+    /// the Motion page, the flat 2D drawing on the other controller pages.
+    fn stage_kind(self) -> StageKind {
+        match self {
+            Self::MotionRemap => StageKind::Orbit,
+            Self::QuickSettings => StageKind::Flat(FLAT_STAGE_H),
+            p if p.shows_controller_stage() => StageKind::Flat(FLAT_STAGE_COMPACT_H),
+            _ => StageKind::None,
         }
     }
 
@@ -328,6 +345,10 @@ pub struct DsMasterView {
     update_status_text: Option<String>,
     config: AppConfig,
     page: ActivePage,
+    /// Page the last frame showed; differs from `page` right after a page switch.
+    shown_page: ActivePage,
+    /// Page switched away from and when, while its transition animates.
+    page_transition: Option<(ActivePage, Instant)>,
     show_raw_sticks: bool,
     selected_remap_src: Option<RemappableButton>,
     recording_hotkey: Option<HotkeyRecordTarget>,
@@ -426,6 +447,8 @@ impl DsMasterView {
             update_status_text: None,
             config,
             page: ActivePage::QuickSettings,
+            shown_page: ActivePage::QuickSettings,
+            page_transition: None,
             show_raw_sticks: false,
             selected_remap_src: None,
             recording_hotkey: None,
@@ -1117,6 +1140,10 @@ impl DsMasterView {
         if let Some(mut engine) = self.engine.take() {
             engine.shutdown();
         }
+        // Virtual audio endpoints are unloaded on detached workers; let them finish before
+        // the process exits so no PipeWire/PulseAudio modules are left behind.
+        #[cfg(target_os = "linux")]
+        crate::emu::audio_device::wait_for_teardown(std::time::Duration::from_secs(3));
     }
 
     fn quit_app(&mut self, cx: &mut Context<Self>) {
@@ -2289,11 +2316,17 @@ impl DsMasterView {
     }
 
     /// Open Centerpiece Interactive Two-Tone DualSense Stage floating directly on `#171A1C`
-    fn render_controller_stage(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+    /// `page` picks the highlight zone (it is the outgoing page while morphing into the 3D
+    /// stage); `stage_h` is the drawing height (animated during page transitions).
+    fn render_controller_stage(
+        &self,
+        page: ActivePage,
+        stage_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let profile = self.config.active_settings();
         let snap = self.selected_snapshot().copied().unwrap_or_default();
         let connected = !self.handles.is_empty();
-        let stage_h = if compact { 164.0 } else { 288.0 };
         // Lock overlay width to the exact 430:228 canvas aspect ratio so hit zones align at every height
         let stage_w = stage_h * (430.0 / 228.0);
 
@@ -2303,11 +2336,11 @@ impl DsMasterView {
             lightbar_rgb: profile.lightbar_rgb,
             player_leds: profile.player_leds,
             show_raw_sticks: self.show_raw_sticks,
-            highlight: self.page.highlight_zone(),
+            highlight: page.highlight_zone(),
             connected,
         };
 
-        let hl_trig = self.page == ActivePage::Triggers;
+        let hl_trig = page == ActivePage::Triggers;
         let gauge_lbl_col = if hl_trig { ACCENT } else { TEXT_MUTED };
 
         let stage_interactive = div()
@@ -2491,9 +2524,56 @@ impl DsMasterView {
             .flex()
             .flex_col()
             .items_center()
-            .gap_2()
+            .gap(px(FLAT_CAPTION_GAP))
             .child(stage_interactive)
-            .child(caption_row)
+            .child(caption_row.h(px(FLAT_CAPTION_H)).flex_shrink_0())
+    }
+
+    /// The controller stage slot at the top of the canvas, for one (possibly mid-transition)
+    /// frame: the flat 2D stage, the 3D stage, or both cross-fading on top of each other.
+    fn render_stage_slot(
+        &self,
+        frame: StageFrame,
+        flat_page: ActivePage,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let flat = frame.flat.filter(|l| l.opacity > 0.001).map(|l| {
+            div()
+                .absolute()
+                .left(px(l.dx))
+                .w_full()
+                .top(px(l.top))
+                .opacity(l.opacity)
+                .child(self.render_controller_stage(flat_page, l.stage_h, cx))
+        });
+        let orbit = frame.orbit.filter(|l| l.opacity > 0.001).map(|l| {
+            let snap = self.selected_snapshot().copied().unwrap_or_default();
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top_0()
+                .child(gyro_view::orbit_stage(
+                    &snap,
+                    !self.handles.is_empty(),
+                    self.show_raw_sticks,
+                    l,
+                ))
+        });
+        // The incoming layer paints (and takes clicks) on top.
+        let (below, above) = if frame.orbit_on_top {
+            (flat, orbit)
+        } else {
+            (orbit, flat)
+        };
+        div()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .h(px(frame.slot_h))
+            .overflow_hidden()
+            .children(below)
+            .children(above)
     }
 
     /// Page 1: Quick settings (Centerpiece DualSense + Asymmetric 3-card deck)
@@ -4433,6 +4513,14 @@ impl DsMasterView {
                         )
                         .child(mic_gain_row)
                         .child(meter_row("Microphone input", snap.bt_mic_level, SUCCESS))
+                        .when(snap.transport == Transport::Usb, |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(color(TEXT_MUTED))
+                                    .child(platform_text::USB_MIC_NOTE),
+                            )
+                        })
                         .child(
                             div()
                                 .min_h(px(32.0))
@@ -7866,11 +7954,27 @@ impl Render for DsMasterView {
         self.sync_from_engine();
         self.read_snapshots();
 
-        let should_animate = !self.is_window_minimized_or_hidden()
+        // Page-switch transition: remember where we came from and when; every frame derives
+        // its animation state from the elapsed time.
+        if self.page != self.shown_page {
+            self.page_transition = Some((self.shown_page, Instant::now()));
+            self.shown_page = self.page;
+        }
+        let transition = self.page_transition.and_then(|(from, at)| {
+            let elapsed_ms = at.elapsed().as_secs_f32() * 1000.0;
+            let total = transition_ms(from.stage_kind(), self.page.stage_kind());
+            (elapsed_ms < total).then_some((from, elapsed_ms))
+        });
+        if transition.is_none() {
+            self.page_transition = None;
+        }
+        let hidden = self.is_window_minimized_or_hidden();
+
+        let should_animate = !hidden
             && window.is_window_active()
             && !self.handles.is_empty()
             && (self.page.shows_controller_stage() || self.page == ActivePage::DeviceInfo);
-        if should_animate {
+        if should_animate || (transition.is_some() && !hidden) {
             window.request_animation_frame();
         }
 
@@ -7909,11 +8013,26 @@ impl Render for DsMasterView {
             canvas_inner = canvas_inner.child(banner);
         }
 
-        if self.page.shows_controller_stage() {
-            let compact = self.page != ActivePage::QuickSettings;
-            canvas_inner = canvas_inner.child(self.render_controller_stage(compact, cx));
+        let to_stage = self.page.stage_kind();
+        if to_stage != StageKind::None {
+            let (from_page, elapsed_ms) = transition.unwrap_or((self.page, 0.0));
+            let frame = stage_frame(from_page.stage_kind(), to_stage, elapsed_ms);
+            // While morphing into the 3D stage the 2D layer is the outgoing page's drawing.
+            let flat_page = if to_stage == StageKind::Orbit {
+                from_page
+            } else {
+                self.page
+            };
+            canvas_inner = canvas_inner.child(self.render_stage_slot(frame, flat_page, cx));
         }
 
+        let page_content = match transition {
+            Some((_, elapsed_ms)) => {
+                let (opacity, dy) = page_content_frame(elapsed_ms);
+                page_content.relative().top(px(dy)).opacity(opacity)
+            }
+            None => page_content,
+        };
         canvas_inner = canvas_inner.child(page_content);
 
         // Subtle palette-themed vertical scrollbar overlay (visible only when content overflows viewport)

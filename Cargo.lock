@@ -1405,6 +1405,7 @@ dependencies = [
  "crossbeam-channel",
  "embed-resource",
  "gpui",
+ "image",
  "ksni",
  "libc",
  "parking_lot",

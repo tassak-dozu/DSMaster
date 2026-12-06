@@ -41,6 +41,18 @@ pub enum DriverKind {
     UsbipWin2,
 }
 
+/// Whether DSMaster's udev rules are installed (by the in-app setup, `install.sh --system`,
+/// or a distro package).
+pub fn device_rules_installed() -> bool {
+    [
+        UDEV_RULES_DEST,
+        "/usr/lib/udev/rules.d/70-dsmaster.rules",
+        "/lib/udev/rules.d/70-dsmaster.rules",
+    ]
+    .iter()
+    .any(|p| std::path::Path::new(p).is_file())
+}
+
 impl DriverKind {
     pub fn display_name(self) -> &'static str {
         match self {

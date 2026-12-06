@@ -112,12 +112,11 @@ impl HidHideManager {
 
     /// Cloaking needs only a usable `/dev/input` (evdev); per-node access is checked at grab
     /// time and reported through [`HidHideManager::sync_cloaked`].
+    /// Full controller access (cloaking every evdev node, touchpad takeover) needs DSMaster's
+    /// udev rules: without them only the joystick node is usually accessible, so the UI keeps
+    /// offering the permission setup until the rules are installed.
     pub fn is_available() -> bool {
-        let p = Path::new(INPUT_DEV_ROOT);
-        p.is_dir()
-            && crate::hid::linux_sys::path_cstring(p)
-                .map(|c| unsafe { libc::access(c.as_ptr(), libc::R_OK | libc::X_OK) } == 0)
-                .unwrap_or(false)
+        input_dir_usable() && crate::drivers::device_rules_installed()
     }
 
     /// Grabs (enabled) or releases (disabled) the evdev nodes of `physical_instance_ids`.
@@ -293,14 +292,24 @@ fn grab_node(path: &Path, expected_rdev: libc::dev_t) -> Result<OwnedFd, (&'stat
     Ok(fd)
 }
 
+fn input_dir_usable() -> bool {
+    let p = Path::new(INPUT_DEV_ROOT);
+    p.is_dir()
+        && crate::hid::linux_sys::path_cstring(p)
+            .map(|c| unsafe { libc::access(c.as_ptr(), libc::R_OK | libc::X_OK) } == 0)
+            .unwrap_or(false)
+}
+
 /// `dev_t`s of touchpad evdev nodes currently held by a [`TouchpadGrab`]; the cloak treats
 /// them as already grabbed instead of failing with `EBUSY`.
 static TOUCHPAD_HELD: Mutex<Vec<libc::dev_t>> = Mutex::new(Vec::new());
 static TOUCHPAD_ACCESS_HINT_LOGGED: AtomicBool = AtomicBool::new(false);
-/// How long a new controller session keeps retrying (udev may create the touchpad node or
-/// apply its ACL slightly after the hidraw node).
-const TOUCHPAD_GRAB_RETRY_FOR: Duration = Duration::from_secs(5);
-const TOUCHPAD_GRAB_RETRY_EVERY: Duration = Duration::from_millis(250);
+/// Retry cadence while the touchpad isn't held: fast at first (udev may create the node or
+/// apply its ACL slightly after the hidraw node), then slowly for the rest of the session so
+/// permissions installed later (in-app setup) take effect without reconnecting.
+const TOUCHPAD_GRAB_FAST_FOR: Duration = Duration::from_secs(5);
+const TOUCHPAD_GRAB_FAST_EVERY: Duration = Duration::from_millis(250);
+const TOUCHPAD_GRAB_SLOW_EVERY: Duration = Duration::from_secs(2);
 
 /// Exclusive hold on a physical controller's touchpad evdev node(s) for the lifetime of its
 /// controller session.
@@ -337,10 +346,22 @@ impl TouchpadGrab {
         this.retry = thread::Builder::new()
             .name("ds-touchpad-grab".to_owned())
             .spawn(move || {
-                let deadline = Instant::now() + TOUCHPAD_GRAB_RETRY_FOR;
-                while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
-                    thread::sleep(TOUCHPAD_GRAB_RETRY_EVERY);
-                    if stop.load(Ordering::Acquire) || try_grab_touchpads(&hid_dir, &held) {
+                let fast_until = Instant::now() + TOUCHPAD_GRAB_FAST_FOR;
+                while !stop.load(Ordering::Acquire) {
+                    let step = if Instant::now() < fast_until {
+                        TOUCHPAD_GRAB_FAST_EVERY
+                    } else {
+                        TOUCHPAD_GRAB_SLOW_EVERY
+                    };
+                    // Sleep in short slices so Drop (session end) never waits long.
+                    let wake = Instant::now() + step;
+                    while Instant::now() < wake {
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    if try_grab_touchpads(&hid_dir, &held) || !hid_dir.exists() {
                         return;
                     }
                 }
@@ -706,10 +727,11 @@ mod tests {
     }
 
     #[test]
-    fn is_available_reflects_dev_input() {
+    fn is_available_needs_dev_input_and_rules() {
+        assert_eq!(input_dir_usable(), Path::new("/dev/input").is_dir());
         assert_eq!(
             HidHideManager::is_available(),
-            Path::new("/dev/input").is_dir()
+            input_dir_usable() && crate::drivers::device_rules_installed()
         );
     }
 }

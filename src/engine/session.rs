@@ -10,6 +10,7 @@ use tracing::{debug, info, warn};
 
 use super::bt_audio::{BtAudioTestSignal, BtAudioWorkerHandle};
 use super::dsx_udp::DsxOverrideState;
+use super::imu::{self, ImuClock, OrientationFilter, RecenterWatch};
 use super::keyboard::KeyboardInjector;
 use super::mouse::MouseInjector;
 use super::processing::{ProcessedInput, TurboState, apply_turbo_state, process_input};
@@ -27,9 +28,9 @@ use crate::hid::{
 };
 use crate::protocol::{
     AdaptiveTriggerEffect, BatteryStatus, BtAudioRoute, BtMicRoute,
-    DS_FEATURE_REPORT_CALIBRATION_SIZE, DS_GYRO_RES_PER_DEG_S, DualSenseButtons, ImuCalibration,
+    DS_FEATURE_REPORT_CALIBRATION_SIZE, DualSenseButtons, ImuCalibration,
     LedBrightness, MicMuteLed, OutputState, ProtocolError, Transport, VIRTUAL_SERIAL_PREFIX,
-    constants::{DS_ACC_RES_PER_G, DS_BT_MIC_VOLUME_MAX, DS_INPUT_REPORT_BT},
+    constants::{DS_BT_MIC_VOLUME_MAX, DS_INPUT_REPORT_BT},
     encode_output_report, extract_bt_mic_opus, parse_input_report,
 };
 
@@ -301,6 +302,10 @@ fn session_loop(
     let mut clear_win_mic_led = false;
     let mut turbo_state = TurboState::default();
     let mut last_base_proc: Option<ProcessedInput> = None;
+    let mut imu_clock = ImuClock::default();
+    let mut imu_filter = OrientationFilter::new();
+    let mut imu_recenter = RecenterWatch::new();
+    let mut imu_accel_g = [0.0f32; 3];
     let mut bt_seq: u8 = 0;
     let session_start = Instant::now();
     let mut last_activity = Instant::now();
@@ -375,6 +380,22 @@ fn session_loop(
                 left_trigger: last_left_trigger,
                 update_right_trigger: initial_prof.override_triggers,
                 right_trigger: last_right_trigger,
+                ..Default::default()
+            },
+            &mut bt_seq,
+        );
+    }
+    // Linux: the kernel's USB audio stack never sets the DualSense's internal microphone gain
+    // (Windows/PS5 do), leaving the USB mic ~-45 dB quiet. Set it once per USB session; the
+    // user's level is then controlled through PipeWire/PulseAudio as usual.
+    #[cfg(target_os = "linux")]
+    if info.transport == Transport::Usb {
+        flush_output(
+            &mut device,
+            None,
+            &OutputState {
+                update_mic_volume: true,
+                mic_volume: DS_BT_MIC_VOLUME_MAX,
                 ..Default::default()
             },
             &mut bt_seq,
@@ -494,6 +515,16 @@ fn session_loop(
                 let prof = profile_swap.load();
                 let mut proc_in = process_input(&raw, &calibration, &prof);
                 last_base_proc = Some(proc_in);
+
+                imu_accel_g = imu::accel_g(&calibration, raw.accel);
+                if imu_recenter.poll(session_id) {
+                    imu_filter.recenter(imu_accel_g);
+                }
+                imu_filter.update(
+                    imu::gyro_dps(proc_in.calibrated_gyro),
+                    imu_accel_g,
+                    imu_clock.step(raw.sensor_timestamp, now),
+                );
                 apply_turbo_state(&mut proc_in, &prof.turbo, &mut turbo_state, now);
                 mouse.update(&proc_in, &prof);
                 keyboard.update(&raw, &prof, now);
@@ -1362,16 +1393,9 @@ fn session_loop(
             headphone_connected: processed.headphone_connected,
             mic_connected: processed.mic_connected,
             mic_muted_hw: processed.mic_muted_hw,
-            gyro_dps: [
-                processed.calibrated_gyro[0] as f32 / (DS_GYRO_RES_PER_DEG_S as f32),
-                processed.calibrated_gyro[1] as f32 / (DS_GYRO_RES_PER_DEG_S as f32),
-                processed.calibrated_gyro[2] as f32 / (DS_GYRO_RES_PER_DEG_S as f32),
-            ],
-            accel_g: [
-                processed.accel[0] as f32 / (DS_ACC_RES_PER_G as f32),
-                processed.accel[1] as f32 / (DS_ACC_RES_PER_G as f32),
-                processed.accel[2] as f32 / (DS_ACC_RES_PER_G as f32),
-            ],
+            gyro_dps: imu::gyro_dps(processed.calibrated_gyro),
+            accel_g: imu_accel_g,
+            orientation: imu_filter.quat().to_array(),
             bt_audio_streaming,
             bt_haptics_streaming,
             bt_speaker_level,

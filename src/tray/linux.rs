@@ -267,6 +267,13 @@ fn deliver_show_request() {
     }
 }
 
+/// Asks the UI to quit through the same path as the tray's Quit item (used for SIGTERM /
+/// SIGINT). Returns `false` when no UI has registered yet.
+pub fn request_quit() -> bool {
+    let tx = ACTION_SINK.lock().tx.clone();
+    tx.is_some_and(|tx| tx.send_timeout(TrayAction::Quit, Duration::from_secs(1)).is_ok())
+}
+
 fn register_action_sender(tx: &Sender<TrayAction>) {
     let mut sink = ACTION_SINK.lock();
     sink.tx = Some(tx.clone());

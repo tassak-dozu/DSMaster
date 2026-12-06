@@ -403,3 +403,11 @@ mod tests {
         }
     }
 }
+
+/// Shown under the Bluetooth microphone meter while the controller is on USB, where its mic
+/// is a standard USB audio device the meter doesn't see.
+pub const USB_MIC_NOTE: &str = if cfg!(windows) {
+    "Connected over USB: the controller's microphone is a regular USB microphone. Select \"DualSense Wireless Controller\" as the input in Windows Sound settings or your app. The meter above shows the Bluetooth microphone."
+} else {
+    "Connected over USB: the controller's microphone is a regular USB microphone. Select \"DualSense Wireless Controller\" as the input in your sound settings or app. The meter above shows the Bluetooth microphone."
+};

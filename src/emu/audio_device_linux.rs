@@ -234,6 +234,25 @@ fn process_comm(pid: u32) -> Option<String> {
         .map(|s| s.trim().to_owned())
 }
 
+/// Startup sweep: unloads virtual audio modules left behind by a DSMaster process that was
+/// killed before it could clean up. Spawns `pactl`, so call it off the UI thread.
+pub fn cleanup_stale_endpoints() {
+    remove_stale_modules();
+}
+
+/// Blocks for at most `timeout` until every virtual audio instance has unloaded its modules
+/// (teardown runs on detached workers so the controller loop never waits). Call at exit.
+pub fn wait_for_teardown(timeout: Duration) {
+    let (lock, cv) = name_registry();
+    let deadline = Instant::now() + timeout;
+    let mut names = lock.lock();
+    while !names.is_empty() {
+        if cv.wait_until(&mut names, deadline).timed_out() {
+            break;
+        }
+    }
+}
+
 /// Unloads DSMaster modules whose owning process no longer exists.
 fn remove_stale_modules() {
     let Ok(listing) = pactl(&["list", "short", "modules"]) else {

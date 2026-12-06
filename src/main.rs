@@ -98,6 +98,10 @@ fn native_window_id(_window: &gpui::Window, cx: &App) -> isize {
 }
 
 fn main() {
+    // Must run before any other thread exists so every thread inherits the blocked mask.
+    #[cfg(target_os = "linux")]
+    install_termination_handler();
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(default_log_filter())
         .try_init();
@@ -110,6 +114,10 @@ fn main() {
 
     tray::init_app_user_model_id();
     updater::cleanup_old_binary();
+    #[cfg(target_os = "linux")]
+    let _ = std::thread::Builder::new()
+        .name("ds-stale-audio".to_owned())
+        .spawn(emu::audio_device::cleanup_stale_endpoints);
 
     let vigem_available = is_vigem_installed();
     let hidhide_available = HidHideManager::is_available();
@@ -189,4 +197,38 @@ fn main() {
             cx.activate(true);
         }
     });
+}
+
+/// Turns SIGTERM / SIGINT / SIGHUP into a clean quit (same path as the tray's Quit item) so
+/// virtual controllers, evdev grabs and PipeWire endpoints are torn down instead of leaking.
+/// The signals are blocked process-wide and consumed by a dedicated `sigwait` thread; child
+/// processes get a reset signal mask from `std::process::Command`.
+#[cfg(target_os = "linux")]
+fn install_termination_handler() {
+    // SAFETY: plain libc signal-set manipulation on locals; called before other threads exist.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        if libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+            return;
+        }
+        set
+    };
+    let _ = std::thread::Builder::new()
+        .name("ds-signals".to_owned())
+        .spawn(move || {
+            let mut sig: libc::c_int = 0;
+            // SAFETY: `set` is a valid, initialised signal set.
+            while unsafe { libc::sigwait(&set, &mut sig) } != 0 {}
+            tracing::info!(signal = sig, "Termination signal received; shutting down");
+            if tray::request_quit() {
+                // Safety net if the UI is wedged: give the clean shutdown a few seconds.
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                tracing::warn!("Clean shutdown timed out; exiting");
+            }
+            std::process::exit(0);
+        });
 }
