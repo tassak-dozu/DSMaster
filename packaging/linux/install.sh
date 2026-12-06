@@ -115,7 +115,7 @@ install_user() {
     install -m 0644 "$icon" "$ICON_DIR/$APP_ID.svg"
     refresh_desktop_caches
 
-    echo "DSMaster is installed. Open it from your app menu (or run $target)."
+    echo "DSMaster for Linux (experimental) is installed. Open it from your app menu (or run $target)."
 }
 
 install_system() {

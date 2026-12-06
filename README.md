@@ -4,8 +4,10 @@
 </h1>
 
 <p align="center">
-  Fast, lightweight Windows &amp; Linux app for PlayStation 5 DualSense and DualSense Edge controllers, built in Rust with a GPU-accelerated <a href="https://gpui.rs/">GPUI</a> interface.
+  Fast, lightweight Windows app for PlayStation 5 DualSense and DualSense Edge controllers, with experimental Linux support. Built in Rust with a GPU-accelerated <a href="https://gpui.rs/">GPUI</a> interface.
 </p>
+
+**Linux support is experimental.** The x86_64 port runs on Wayland and X11. [Install on Linux](#install-on-linux) · [Linux feature matrix](#linux-feature-matrix)
 
 ![DSMaster Overview](assets/screenshot.jpg)
 
@@ -31,16 +33,23 @@
 - [Nefarius HidHide](https://github.com/nefarius/HidHide/releases) driver (optional) for hiding the physical controller
 - [vadimgrn/usbip-win2](https://github.com/vadimgrn/usbip-win2/releases) (BSD-2-Clause, optional) for Virtual DualSense emulation. *Anti-cheat note:* Virtual USB/IP emulation is intended for single-player and native-DualSense PC titles; switch DSMaster to **Passthrough** mode (and avoid running `usbip-win2`) when playing competitive titles with strict kernel anti-cheat (e.g., FACEIT, Vanguard, Ricochet).
 
-### Linux
+### Linux requirements
 
-- x86_64, Wayland or X11, with a Vulkan driver (Mesa or the NVIDIA driver)
+- x86_64, Wayland or X11, with a working Vulkan driver (Mesa or the NVIDIA driver). The prebuilt archive targets Ubuntu 22.04 (glibc 2.35) and newer compatible systems.
+- Install the xkbcommon and XCB runtime libraries. On Ubuntu or Debian the packages are `libxkbcommon0`, `libxkbcommon-x11-0` and `libxcb1`.
 - Kernel 5.12 or newer (in-tree `hid-playstation`; the DualSense Edge needs a recent kernel)
 - PipeWire or PulseAudio with the `pactl` / `parec` tools (Fedora/Debian/Ubuntu: `pulseaudio-utils`, Arch: `libpulse`) for the audio features; BlueZ for Bluetooth controllers
 - For the tray icon, a desktop with a system tray (KDE Plasma, Cinnamon, XFCE, LXQt, Budgie, Waybar…). On GNOME, install the *AppIndicator and KStatusNotifierItem Support* extension.
 
 #### Install on Linux
 
-1. Download `DSMaster-<version>-linux-x86_64.tar.gz` from [Releases](https://github.com/tassak-dozu/DSMaster/releases) and install it:
+1. Download an experimental x86_64 build.
+
+   - For a tagged release, look for `DSMaster-<tag>-linux-x86_64.tar.gz` under **Assets**. [GitHub Releases](https://github.com/tassak-dozu/DSMaster/releases)
+   - To try the port before a Linux release is available, sign in to GitHub, open a successful CI run for the Linux port, and download **dsmaster-linux-x86_64** under **Artifacts**. Unzip the artifact to get the `.tar.gz` archive. [CI runs](https://github.com/tassak-dozu/DSMaster/actions/workflows/ci.yml)
+   - To compile a checkout yourself, follow the [Linux build instructions](#build-on-linux).
+
+2. In a directory containing just the downloaded DSMaster archive, run:
 
    ```sh
    tar xzf DSMaster-*-linux-x86_64.tar.gz
@@ -48,8 +57,8 @@
    ./install.sh
    ```
 
-2. Open **DSMaster** from your app menu.
-3. On first launch DSMaster offers to set up controller permissions: accept and enter your password once, then reconnect the controller. (Prefer the terminal? Run `./install.sh --system` instead. You can also do it later in **Settings → System permissions**.)
+3. Open **DSMaster** from your app menu. By default the installer places the executable at `~/.local/bin/dsmaster`.
+4. Choose **Set up** when DSMaster offers to configure controller permissions, enter your password, and reconnect your DualSense. You can also run `./install.sh --system` from the extracted directory or use **Settings → System permissions** later.
 
 The permissions let DSMaster stop the controller's touchpad from moving your mouse while it runs, hide the real controller from games while it emulates another one, and create virtual controllers.
 
@@ -103,23 +112,23 @@ cargo build --release
 cargo build --profile gui
 ```
 
-### Linux
+### Build on Linux
 
-Install a C/C++ toolchain and the GPUI windowing libraries:
+Use the current stable Rust toolchain with Cargo. Install the C/C++ toolchain and GPUI development libraries for your distribution.
 
 ```sh
 # Fedora
-sudo dnf install gcc gcc-c++ libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel wayland-devel vulkan-loader
+sudo dnf install gcc gcc-c++ make pkgconf-pkg-config libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel wayland-devel vulkan-loader-devel fontconfig-devel
 # Debian / Ubuntu
-sudo apt install build-essential libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan1
+sudo apt install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev libfontconfig-dev
 # Arch
-sudo pacman -S --needed base-devel libxkbcommon libxkbcommon-x11 libxcb wayland vulkan-icd-loader
+sudo pacman -S --needed base-devel libxkbcommon libxkbcommon-x11 libxcb wayland vulkan-icd-loader vulkan-headers fontconfig
 ```
 
 Then build and install from the checkout:
 
 ```sh
-cargo build --release
+cargo build --locked --release
 packaging/linux/install.sh          # add --system to also set up controller permissions
 ```
 

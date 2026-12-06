@@ -146,29 +146,7 @@ jobs:
             tag="dev-${GITHUB_SHA:0:7}"
           fi
 
-          name="DSMaster-${tag}-linux-x86_64"
-          stage="dist/${name}"
-          mkdir -p "$stage"
-          install -m 0755 target/release/dsmaster "$stage/dsmaster"
-          install -m 0755 packaging/linux/install.sh "$stage/install.sh"
-          install -m 0644 packaging/linux/70-dsmaster.rules "$stage/70-dsmaster.rules"
-          install -m 0644 packaging/linux/dsmaster-modules.conf "$stage/dsmaster-modules.conf"
-          install -m 0644 packaging/linux/dsmaster.desktop "$stage/dsmaster.desktop"
-          install -m 0644 packaging/linux/dsmaster.svg "$stage/dsmaster.svg"
-          install -m 0644 LICENSE "$stage/LICENSE"
-          install -m 0644 README.md "$stage/README.md"
-
-          tarball="${name}.tar.gz"
-          tar -C dist --owner=0 --group=0 --numeric-owner --sort=name \
-            -czf "dist/${tarball}" "${name}"
-
-          # Merged with the Windows checksums into SHA256SUMS.txt by the publish job.
-          (
-            cd dist
-            sha256sum "${tarball}"
-            (cd "${name}" && sha256sum dsmaster)
-          ) > dist/SHA256SUMS-linux.txt
-          cat dist/SHA256SUMS-linux.txt
+          sh packaging/linux/package.sh "$tag"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
