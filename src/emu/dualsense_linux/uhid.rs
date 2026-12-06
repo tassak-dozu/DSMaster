@@ -12,15 +12,12 @@ use std::thread::{self, JoinHandle};
 
 use tracing::{trace, warn};
 
-use crate::emu::vigem::sys::{self, StopSignal, Wake, read_record, wait_readable, write_record};
+use crate::emu::vigem::sys::{self, EventFd, Wake, read_record, wait_readable, write_record};
 
 pub(crate) const UHID_PATH: &str = "/dev/uhid";
 
 const UHID_DESTROY: u32 = 1;
 const UHID_START: u32 = 2;
-const UHID_STOP: u32 = 3;
-const UHID_OPEN: u32 = 4;
-const UHID_CLOSE: u32 = 5;
 const UHID_OUTPUT: u32 = 6;
 const UHID_GET_REPORT: u32 = 9;
 const UHID_GET_REPORT_REPLY: u32 = 10;
@@ -61,12 +58,7 @@ pub(crate) struct UhidSpec<'a> {
 /// A decoded kernel -> user-space UHID event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UhidEvent<'a> {
-    Start {
-        dev_flags: u64,
-    },
-    Stop,
-    Open,
-    Close,
+    Start,
     Output {
         rtype: u8,
         data: &'a [u8],
@@ -158,22 +150,15 @@ pub(crate) fn encode_set_report_reply(id: u32, err: u16) -> [u8; 10] {
     ev
 }
 
-/// Decodes one event read from `/dev/uhid` (`None` for truncated records).
+/// Decodes one event read from `/dev/uhid` (`None` for truncated records). `STOP`, `OPEN`,
+/// `CLOSE` and unknown events need no handling and decode as [`UhidEvent::Other`].
 pub(crate) fn decode_event(buf: &[u8]) -> Option<UhidEvent<'_>> {
     if buf.len() < 4 {
         return None;
     }
     let p = &buf[4..];
     Some(match rd_u32(buf, 0) {
-        UHID_START => {
-            let flags = p.get(0..8)?;
-            UhidEvent::Start {
-                dev_flags: u64::from_ne_bytes(flags.try_into().ok()?),
-            }
-        }
-        UHID_STOP => UhidEvent::Stop,
-        UHID_OPEN => UhidEvent::Open,
-        UHID_CLOSE => UhidEvent::Close,
+        UHID_START => UhidEvent::Start,
         UHID_OUTPUT => {
             if p.len() < UHID_DATA_MAX + 3 {
                 return None;
@@ -228,7 +213,7 @@ pub(crate) trait UhidHandler: Send + 'static {
 /// An owned UHID device; destroyed (and its kernel driver unbound) on [`Drop`].
 pub(crate) struct UhidDevice {
     fd: Arc<OwnedFd>,
-    stop: Arc<StopSignal>,
+    stop: Arc<EventFd>,
     thread: Option<JoinHandle<()>>,
     input_buf: Vec<u8>,
 }
@@ -241,7 +226,7 @@ impl UhidDevice {
         thread_name: &str,
     ) -> io::Result<Self> {
         let fd = sys::open_rw_nonblock(UHID_PATH)?;
-        let stop = Arc::new(StopSignal::new()?);
+        let stop = Arc::new(EventFd::new()?);
         let fd = Arc::new(fd);
 
         // Start servicing before CREATE2: the driver probe (run from a kernel worker right
@@ -274,7 +259,7 @@ impl UhidDevice {
 
 impl Drop for UhidDevice {
     fn drop(&mut self) {
-        self.stop.raise();
+        self.stop.signal();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -288,7 +273,7 @@ fn reply(fd: RawFd, ev: &[u8]) {
     }
 }
 
-fn service_loop<H: UhidHandler>(fd: &OwnedFd, stop: &StopSignal, mut handler: H) {
+fn service_loop<H: UhidHandler>(fd: &OwnedFd, stop: &EventFd, mut handler: H) {
     let raw = fd.as_raw_fd();
     let mut buf = vec![0u8; UHID_EVENT_SIZE];
     loop {
@@ -326,8 +311,8 @@ fn service_loop<H: UhidHandler>(fd: &OwnedFd, stop: &StopSignal, mut handler: H)
                     reply(raw, &encode_set_report_reply(id, err));
                 }
                 UhidEvent::Output { rtype, data } => handler.output(rtype, data),
-                UhidEvent::Start { .. } => handler.started(),
-                UhidEvent::Stop | UhidEvent::Open | UhidEvent::Close | UhidEvent::Other(_) => {}
+                UhidEvent::Start => handler.started(),
+                UhidEvent::Other(_) => {}
             }
         }
     }
@@ -452,13 +437,9 @@ mod tests {
             })
         );
 
-        let mut ev = vec![0u8; UHID_EVENT_SIZE];
-        ev[0..4].copy_from_slice(&UHID_START.to_ne_bytes());
-        ev[4] = 0x07;
-        assert_eq!(decode_event(&ev), Some(UhidEvent::Start { dev_flags: 7 }));
         assert_eq!(
-            decode_event(&UHID_OPEN.to_ne_bytes()),
-            Some(UhidEvent::Open)
+            decode_event(&UHID_START.to_ne_bytes()),
+            Some(UhidEvent::Start)
         );
         assert_eq!(decode_event(&[0, 0]), None);
         assert_eq!(

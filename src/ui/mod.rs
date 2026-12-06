@@ -343,6 +343,12 @@ pub struct DsMasterView {
     update_install: Option<UpdateInstallJob>,
     last_update_phase: Option<UpdateInstallPhase>,
     update_status_text: Option<String>,
+    /// Outcome of the last permission setup that did not fully succeed, shown on the
+    /// first-run setup banner (Linux).
+    setup_banner_note: Option<String>,
+    /// Captures the selected USB controller's microphone while the Audio page is visible.
+    #[cfg(target_os = "linux")]
+    usb_mic_meter: Option<crate::engine::usb_mic_meter::UsbMicMeter>,
     config: AppConfig,
     page: ActivePage,
     /// Page the last frame showed; differs from `page` right after a page switch.
@@ -412,10 +418,12 @@ impl DsMasterView {
         };
 
         let window_activation_sub = cx.observe_window_activation(window, |view, window, cx| {
-            // On Linux "hide to tray" may fall back to minimizing (Wayland, or no tray host),
-            // and the user can restore the window from the taskbar / dock instead of the tray.
-            // Becoming active proves the window is visible again, so resync the hidden flag.
-            if window.is_window_active() && view.window_ctl.window_hidden.load(Ordering::Acquire) {
+            // Linux can minimize to the taskbar when hiding to the tray is unavailable.
+            // Restoring it there must also update the tray menu.
+            if cfg!(target_os = "linux")
+                && window.is_window_active()
+                && view.window_ctl.window_hidden.load(Ordering::Acquire)
+            {
                 view.window_ctl
                     .window_hidden
                     .store(false, Ordering::Release);
@@ -445,6 +453,9 @@ impl DsMasterView {
             update_install: None,
             last_update_phase: None,
             update_status_text: None,
+            setup_banner_note: None,
+            #[cfg(target_os = "linux")]
+            usb_mic_meter: None,
             config,
             page: ActivePage::QuickSettings,
             shown_page: ActivePage::QuickSettings,
@@ -499,6 +510,7 @@ impl DsMasterView {
                     let update_check_changed = view.poll_update_check();
                     let update_install_changed = view.poll_update_install(cx);
                     let notice_expired = view.expire_status_notice();
+                    let usb_mic_live = view.sync_usb_mic_meter();
                     if eng_changed || !view.handles.is_empty() {
                         view.read_snapshots();
                         if view.snapshots.iter().any(|s| !s.active) {
@@ -527,7 +539,8 @@ impl DsMasterView {
                             || update_check_changed
                             || update_install_changed
                             || notice_expired
-                            || integrations_live)
+                            || integrations_live
+                            || usb_mic_live)
                     {
                         cx.notify();
                     }
@@ -995,16 +1008,11 @@ impl DsMasterView {
     fn set_emulation_mode(&mut self, mode: EmulationMode, cx: &mut Context<Self>) {
         self.config.active_settings_mut().emulation = mode;
         self.commit_config(cx);
-        match mode {
-            EmulationMode::DualSense if !self.vds_available => {
-                self.set_status_notice(platform_text::VDS_MISSING_NOTICE, Some(NOTICE_ERROR_TTL));
-                cx.notify();
-            }
-            EmulationMode::Xbox360 | EmulationMode::DualShock4 if !self.vigem_available => {
-                self.set_status_notice(platform_text::VIGEM_MISSING_NOTICE, Some(NOTICE_ERROR_TTL));
-                cx.notify();
-            }
-            _ => {}
+        if let Some(notice) =
+            platform_text::missing_emulation_notice(mode, self.vigem_available, self.vds_available)
+        {
+            self.set_status_notice(notice, Some(NOTICE_ERROR_TTL));
+            cx.notify();
         }
     }
 
@@ -1102,6 +1110,7 @@ impl DsMasterView {
         if !hidden {
             window.minimize_window();
         }
+        self.sync_usb_mic_meter();
         self.sync_tray_state();
         cx.notify();
     }
@@ -1137,6 +1146,10 @@ impl DsMasterView {
 
     pub fn shutdown_all(&mut self) {
         self.tray = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.usb_mic_meter = None;
+        }
         if let Some(mut engine) = self.engine.take() {
             engine.shutdown();
         }
@@ -1221,6 +1234,8 @@ impl DsMasterView {
                 let was_vigem = self.vigem_available;
                 let (vigem, hidhide, vds) = self.recheck_drivers();
                 let now_installed = match kind {
+                    // Every Linux setup button installs the same permissions.
+                    _ if cfg!(target_os = "linux") => vigem && hidhide && vds,
                     DriverKind::VigemBus => vigem,
                     DriverKind::HidHide => hidhide,
                     DriverKind::UsbipWin2 => vds,
@@ -1245,6 +1260,7 @@ impl DsMasterView {
                         NOTICE_ERROR_TTL,
                     ),
                 };
+                self.setup_banner_note = (ttl == NOTICE_ERROR_TTL).then(|| msg.clone());
                 self.set_status_notice(msg, Some(ttl));
                 self.sync_tray_state();
             }
@@ -1531,6 +1547,177 @@ impl DsMasterView {
 
     fn selected_snapshot(&self) -> Option<&TelemetrySnapshot> {
         self.snapshots.get(self.selected_idx)
+    }
+
+    /// Starts or stops the USB microphone meter (Linux): it runs only while the Audio page is
+    /// on screen with a USB controller selected, because an open capture stream turns on the
+    /// desktop's "microphone in use" indicator. Returns whether it is running.
+    fn sync_usb_mic_meter(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use crate::engine::usb_mic_meter::UsbMicMeter;
+
+            let wanted = self
+                .selected_snapshot()
+                .filter(|s| s.active && s.transport == Transport::Usb)
+                .filter(|_| self.page == ActivePage::Audio && !self.is_window_minimized_or_hidden())
+                .map(|s| (s.session_id, s.product_id));
+            if self.usb_mic_meter.as_ref().map(UsbMicMeter::session_id) != wanted.map(|w| w.0) {
+                self.usb_mic_meter = wanted.and_then(|(session_id, product_id)| {
+                    let instance_id = self.engine.as_ref()?.instance_id_for_session(session_id)?;
+                    Some(UsbMicMeter::start(session_id, instance_id, product_id))
+                });
+            }
+            self.usb_mic_meter.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    fn usb_mic_level(&self) -> Option<u8> {
+        #[cfg(target_os = "linux")]
+        return self.usb_mic_meter.as_ref().map(|m| m.level());
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
+    /// First-run prompt (Linux) to install the device permission rules, without which the
+    /// controller cannot be hidden, its touchpad keeps moving the cursor and virtual
+    /// controllers may be unavailable. Shown on the Quick settings page until set up or
+    /// dismissed; Settings keeps the same action.
+    fn render_setup_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let all_ready = self.vigem_available && self.hidhide_available && self.vds_available;
+        let installing = self.driver_install.as_ref().map(DriverInstallJob::phase);
+        if !cfg!(target_os = "linux")
+            || self.page != ActivePage::QuickSettings
+            || self.config.setup_prompt_dismissed
+            || (all_ready && installing.is_none())
+        {
+            return None;
+        }
+
+        let mut actions = div().flex().items_center().gap_2().flex_shrink_0();
+        if let Some(phase) = &installing {
+            actions = actions.child(
+                div()
+                    .h(px(32.0))
+                    .px_3()
+                    .rounded(px(8.0))
+                    .bg(color(SURFACE_ALT))
+                    .border_1()
+                    .border_color(color(BORDER_STRONG))
+                    .flex()
+                    .items_center()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color(ACCENT))
+                    .whitespace_nowrap()
+                    .child(match phase {
+                        DriverInstallPhase::RunningInstaller => "Waiting for your password…",
+                        _ => "Setting up…",
+                    }),
+            );
+        } else {
+            actions = actions
+                .child(
+                    div()
+                        .id("setup-banner-run")
+                        .h(px(32.0))
+                        .px_3()
+                        .rounded(px(8.0))
+                        .bg(color(ACCENT_SOLID))
+                        .border_1()
+                        .border_color(color(ACCENT_SOLID))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color(ACCENT_FG))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(color(ACCENT_SOLID_HOVER))
+                                .border_color(color(ACCENT_SOLID_HOVER))
+                        })
+                        .child("Set up (asks for your password)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.setup_banner_note = None;
+                            this.start_driver_install(DriverKind::VigemBus, cx);
+                        })),
+                )
+                .child(
+                    subtle_button("setup-banner-later", "Not now").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.config.setup_prompt_dismissed = true;
+                            this.commit_config(cx);
+                        },
+                    )),
+                );
+        }
+
+        let (dot, detail) = match &self.setup_banner_note {
+            Some(note) if installing.is_none() => (WARN, note.clone()),
+            _ => (
+                ACCENT,
+                "Let DSMaster manage your controller: hide it from games while emulating, stop \
+                 the touchpad moving the mouse, and create virtual controllers."
+                    .to_owned(),
+            ),
+        };
+
+        Some(
+            div()
+                .px_4()
+                .py_3()
+                .rounded(px(10.0))
+                .bg(color(SURFACE))
+                .border_1()
+                .border_color(color(BORDER_STRONG))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .size(px(8.0))
+                                .rounded_full()
+                                .bg(color(dot))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(color(TEXT))
+                                        .child("Finish setting up controller access"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(color(if dot == WARN {
+                                            WARN
+                                        } else {
+                                            TEXT_MUTED
+                                        }))
+                                        .child(detail),
+                                ),
+                        ),
+                )
+                .child(actions),
+        )
     }
 
     fn sync_picker_hsv(&mut self) {
@@ -1904,12 +2091,8 @@ impl DsMasterView {
     }
 
     /// Custom frameless dark Windows 11 titlebar (`#101214`, 40px tall, zero status dots).
-    ///
-    /// On Windows the drag area and window buttons are native caption hit-test regions
-    /// (`WindowControlArea`). On Linux with client-side decorations DSMaster handles them
-    /// itself: drag to move, double-click to maximize, right-click for the window menu, and
-    /// its own minimize / maximize / close buttons. When the compositor draws server-side
-    /// decorations the duplicate buttons are hidden.
+    /// Windows uses native caption hit-testing; Linux with client-side decorations handles
+    /// move / maximize / window menu / buttons itself and hides the buttons under SSD.
     fn render_titlebar(&self, frame: WindowFrame, window: &Window, cx: &mut Context<Self>) -> Div {
         let low_batt_msg = self.selected_snapshot().and_then(|s| {
             if !self.handles.is_empty()
@@ -2020,8 +2203,7 @@ impl DsMasterView {
             return bar;
         }
 
-        // Window buttons (uniform 48px width): native Windows control areas, or DSMaster's
-        // own handlers under client-side decorations on Linux.
+        // Window buttons (uniform 48px width).
         let button = |id: &'static str, hover_bg: u32| {
             div()
                 .id(id)
@@ -4512,7 +4694,11 @@ impl DsMasterView {
                                 .child(mic_route_pills),
                         )
                         .child(mic_gain_row)
-                        .child(meter_row("Microphone input", snap.bt_mic_level, SUCCESS))
+                        .child(meter_row(
+                            "Microphone input",
+                            self.usb_mic_level().unwrap_or(snap.bt_mic_level),
+                            SUCCESS,
+                        ))
                         .when(snap.transport == Transport::Usb, |d| {
                             d.child(
                                 div()
@@ -7968,6 +8154,7 @@ impl Render for DsMasterView {
         if transition.is_none() {
             self.page_transition = None;
         }
+        self.sync_usb_mic_meter();
         let hidden = self.is_window_minimized_or_hidden();
 
         let should_animate = !hidden
@@ -8010,6 +8197,9 @@ impl Render for DsMasterView {
         }
 
         if let Some(banner) = self.render_update_banner(cx) {
+            canvas_inner = canvas_inner.child(banner);
+        }
+        if let Some(banner) = self.render_setup_banner(cx) {
             canvas_inner = canvas_inner.child(banner);
         }
 

@@ -7,12 +7,11 @@
 //! driver's feature-report requests (with Bluetooth CRCs) and records output reports.
 //!
 //! Ignored by default because it creates a system-visible input device and depends on udev
-//! rules granting access to DualSense hidraw nodes (DSMaster's `70-dsmaster.rules` or
-//! Steam's `60-steam-input.rules`). Run with:
-//! `cargo test live_uhid -- --ignored --nocapture`
+//! rules granting access to DualSense hidraw nodes (DSMaster's `70-dsmaster.rules`). Run with:
+//! `cargo test hid::live -- --ignored --test-threads=1`
 
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -137,32 +136,6 @@ impl FakeDualSense {
         })
     }
 
-    /// Injects a CRC-valid Bluetooth `0x31` input report.
-    fn send_input_0x31(&self, counter: u8) -> [u8; 78] {
-        self.send_input_0x31_with(counter, 0)
-    }
-
-    /// Injects a CRC-valid Bluetooth `0x31` input report with the given L2 analog value.
-    fn send_input_0x31_with(&self, counter: u8, l2: u8) -> [u8; 78] {
-        let mut report = [0u8; 78];
-        report[0] = 0x31;
-        report[1] = 0x00;
-        for b in &mut report[2..6] {
-            *b = 0x80; // sticks centred
-        }
-        report[6] = l2;
-        report[9] = 0x08; // d-pad neutral
-        report[8] = counter;
-        let crc = crc32_with_seed(PS_INPUT_CRC32_SEED, &report[..74]);
-        report[74..78].copy_from_slice(&crc.to_le_bytes());
-        let mut ev = [0u8; UHID_EVENT_SIZE];
-        put_u32(&mut ev, 0, UHID_INPUT2);
-        put_u16(&mut ev, 4, report.len() as u16);
-        ev[6..6 + report.len()].copy_from_slice(&report);
-        uhid_write(&self.fd, &ev);
-        report
-    }
-
     /// Waits for an output report starting with `id` (other driver traffic is skipped).
     fn wait_output(&self, id: u8, timeout: Duration) -> Option<Vec<u8>> {
         let deadline = Instant::now() + timeout;
@@ -197,6 +170,24 @@ impl Drop for FakeDualSense {
     fn drop(&mut self) {
         self.destroy();
     }
+}
+
+/// Injects a CRC-valid Bluetooth `0x31` input report with the given L2 analog value.
+fn send_input_0x31(uhid: &OwnedFd, counter: u8, l2: u8) -> [u8; 78] {
+    let mut report = [0u8; 78];
+    report[0] = 0x31;
+    report[2..6].fill(0x80); // sticks centred
+    report[6] = l2;
+    report[8] = counter;
+    report[9] = 0x08; // d-pad neutral
+    let crc = crc32_with_seed(PS_INPUT_CRC32_SEED, &report[..74]);
+    report[74..78].copy_from_slice(&crc.to_le_bytes());
+    let mut ev = [0u8; UHID_EVENT_SIZE];
+    put_u32(&mut ev, 0, UHID_INPUT2);
+    put_u16(&mut ev, 4, report.len() as u16);
+    ev[6..6 + report.len()].copy_from_slice(&report);
+    uhid_write(uhid, &ev);
+    report
 }
 
 /// `true` while any HID device with our test MAC as `HID_UNIQ` is still registered.
@@ -325,13 +316,19 @@ fn live_uhid_dualsense_end_to_end() {
     assert!(dev.read_feature_calibration().unwrap().is_some());
     assert!(dev.raw_calibration_05().is_some());
 
-    // Drain anything queued, then read an injected report.
+    // Drain anything queued, then read an injected report. The kernel drops input reports
+    // while the driver is still (re)binding, so inject until one arrives.
     while let Ok(ReadOutcome::Report(_)) = dev.read_report(0) {}
-    let sent = fake.send_input_0x31(0x5A);
-    match dev.read_report(1000).unwrap() {
-        ReadOutcome::Report(bytes) => assert_eq!(bytes, &sent[..]),
-        _ => panic!("expected input report"),
-    }
+    let mut sent = Vec::new();
+    let got = (0..10u8).find_map(|i| {
+        sent.push(send_input_0x31(&fake.fd, i, 0));
+        match dev.read_report(200).unwrap() {
+            ReadOutcome::Report(bytes) => Some(bytes.to_vec()),
+            _ => None,
+        }
+    });
+    let got = got.expect("no injected input report was read");
+    assert!(sent.iter().any(|r| r[..] == got[..]), "unexpected report");
     assert!(matches!(dev.read_report(20).unwrap(), ReadOutcome::Timeout));
 
     while fake.outputs.try_recv().is_ok() {}
@@ -379,67 +376,72 @@ fn live_uhid_dualsense_end_to_end() {
     ));
     waker.join().unwrap();
 
-    // 4. Cloak: grab evdev nodes, verify a second grab is refused, release.
-    let event_nodes: Vec<String> = std::fs::read_dir(Path::new(&info.instance_id).join("input"))
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .flat_map(|input| std::fs::read_dir(input.path()).into_iter().flatten())
-                .filter_map(|e| e.ok())
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| n.starts_with("event"))
-                .collect()
+    // 4. Cloak. The touchpad node is already held by `dev`'s TouchpadGrab (and a running
+    // DSMaster instance may grab the fake controller too), so let things settle and check only
+    // the nodes that are free.
+    thread::sleep(Duration::from_secs(1));
+    let free_nodes: Vec<PathBuf> = std::fs::read_dir(Path::new(&info.instance_id).join("input"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|input| {
+            std::fs::read_dir(input.path())
+                .into_iter()
+                .flatten()
+                .flatten()
         })
-        .unwrap_or_default();
-    eprintln!("evdev nodes: {event_nodes:?}");
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("event"))
+        .map(|n| Path::new("/dev/input").join(n))
+        .filter(|p| grab_probe(p) != Err(libc::EBUSY))
+        .collect();
+    eprintln!("free evdev nodes: {free_nodes:?}");
+    if free_nodes.is_empty() {
+        eprintln!(
+            "all evdev nodes are held by another program (running DSMaster?); skipping cloak"
+        );
+    }
     let cloak = HidHideManager::new();
     let ids = vec![info.instance_id.clone()];
     // evdev ACLs may land slightly after the hidraw node; allow a short settle time.
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut res = cloak.sync_cloaked(true, &ids);
-    while res.is_err() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(100));
-        res = cloak.sync_cloaked(true, &ids);
-    }
-    eprintln!("cloak sync: {res:?}");
-    let mut grabbed = 0;
-    for n in &event_nodes {
-        let p = Path::new("/dev/input").join(n);
-        match grab_probe(&p) {
-            Err(libc::EBUSY) => grabbed += 1,
-            other => eprintln!("{}: second grab -> {other:?}", p.display()),
+    while let Err(e) = cloak.sync_cloaked(true, &ids) {
+        if free_nodes.is_empty() {
+            break;
         }
+        assert!(Instant::now() < deadline, "cloak failed: {e}");
+        thread::sleep(Duration::from_millis(100));
     }
-    eprintln!("{grabbed}/{} evdev nodes cloaked", event_nodes.len());
-    if res.is_ok() {
-        assert!(grabbed > 0, "cloak reported success but nothing is grabbed");
+    for p in &free_nodes {
+        assert_eq!(
+            grab_probe(p),
+            Err(libc::EBUSY),
+            "{} not cloaked",
+            p.display()
+        );
     }
     cloak.sync_cloaked(false, &[]).unwrap();
-    for n in &event_nodes {
-        let p = Path::new("/dev/input").join(n);
-        assert_ne!(grab_probe(&p), Err(libc::EBUSY), "grab must be released");
+    for p in &free_nodes {
+        assert_ne!(
+            grab_probe(p),
+            Err(libc::EBUSY),
+            "{} still grabbed",
+            p.display()
+        );
     }
     drop(cloak);
 
     // 5. Removal: Disconnected on the open handle, Removed from hot-plug.
-    let mut dev = dev;
+    // (`dev` is cancelled, so read through a fresh handle.)
     drop(wh);
-    let dev2_info = info.clone();
-    let mut dev2 = DualSenseDevice::open(dev2_info).unwrap();
+    let mut dev2 = DualSenseDevice::open(info.clone()).unwrap();
     fake.destroy();
-    match dev2.read_report(2000).unwrap() {
-        ReadOutcome::Disconnected => {}
-        ReadOutcome::Report(_) => {
-            // Drain stale reports; the next read must observe the disconnect.
-            let mut ok = false;
-            for _ in 0..64 {
-                if matches!(dev2.read_report(500).unwrap(), ReadOutcome::Disconnected) {
-                    ok = true;
-                    break;
-                }
-            }
-            assert!(ok, "expected Disconnected after UHID destroy");
-        }
-        _ => panic!("expected Disconnected after UHID destroy"),
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !matches!(dev2.read_report(500).unwrap(), ReadOutcome::Disconnected) {
+        assert!(
+            Instant::now() < deadline,
+            "expected Disconnected after UHID destroy"
+        );
     }
     // Writes are asynchronous: the failure of a queued write surfaces on a later call.
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -466,7 +468,8 @@ fn live_uhid_dualsense_end_to_end() {
 /// hid-playstation) is picked up by the real [`crate::engine::Engine`], its input flows through
 /// processing into a uinput virtual Xbox 360 pad, and output reports (lightbar etc.) come back
 /// at the declared 78-byte `0x31` length. Only the L2 trigger is driven, so nothing that a
-/// desktop or Steam would act on is ever pressed.
+/// desktop or Steam would act on is ever pressed. Real controllers that are connected get
+/// their own sessions and pads; the test only looks at the fake one's.
 #[test]
 #[ignore = "live: needs writable /dev/uhid + /dev/uinput and hid-playstation"]
 fn live_engine_bt_dualsense_to_virtual_xbox360() {
@@ -474,20 +477,22 @@ fn live_engine_bt_dualsense_to_virtual_xbox360() {
     use crate::emu::EmulationMode;
     use crate::engine::{AppConfig, Engine};
 
-    fn x360_event_node() -> Option<std::path::PathBuf> {
-        let devices = std::fs::read_to_string("/proc/bus/input/devices").ok()?;
-        devices.split("\n\n").find_map(|block| {
-            if !block.contains("Name=\"Microsoft X-Box 360 pad\"")
-                || !block.contains("Vendor=045e Product=028e")
-            {
-                return None;
-            }
-            let handlers = block.lines().find_map(|l| l.strip_prefix("H: Handlers="))?;
-            let ev = handlers
-                .split_whitespace()
-                .find(|h| h.starts_with("event"))?;
-            Some(Path::new("/dev/input").join(ev))
-        })
+    fn x360_event_nodes() -> Vec<PathBuf> {
+        let devices = std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
+        devices
+            .split("\n\n")
+            .filter(|b| {
+                b.contains("Name=\"Microsoft X-Box 360 pad\"")
+                    && b.contains("Vendor=045e Product=028e")
+            })
+            .filter_map(|block| {
+                let handlers = block.lines().find_map(|l| l.strip_prefix("H: Handlers="))?;
+                let ev = handlers
+                    .split_whitespace()
+                    .find(|h| h.starts_with("event"))?;
+                Some(Path::new("/dev/input").join(ev))
+            })
+            .collect()
     }
 
     /// `EVIOCGABS(abs)`: reads the current value of one absolute axis.
@@ -503,7 +508,7 @@ fn live_engine_bt_dualsense_to_virtual_xbox360() {
         .with_test_writer()
         .with_env_filter("dsmaster=debug")
         .try_init();
-    let before = x360_event_node();
+    let before = x360_event_nodes();
     let Some(fake) = FakeDualSense::create() else {
         return;
     };
@@ -530,33 +535,27 @@ fn live_engine_bt_dualsense_to_virtual_xbox360() {
     let stop = Arc::new(AtomicBool::new(false));
     let feeder = {
         let stop = Arc::clone(&stop);
-        let fake_fd = Arc::clone(&fake.fd);
+        let fd = Arc::clone(&fake.fd);
         thread::spawn(move || {
-            let shim = FakeDualSense {
-                fd: fake_fd,
-                stop: Arc::new(AtomicBool::new(true)),
-                thread: None,
-                outputs: unbounded().1,
-            };
             let mut counter = 0u8;
             while !stop.load(Ordering::Acquire) {
-                shim.send_input_0x31_with(counter, 200);
+                send_input_0x31(&fd, counter, 200);
                 counter = counter.wrapping_add(1);
                 thread::sleep(Duration::from_millis(4));
             }
-            // `shim` must not send UHID_DESTROY for the shared fd.
-            std::mem::forget(shim);
         })
     };
 
     // 1. The engine opened the controller and parses its input.
     let deadline = Instant::now() + Duration::from_secs(5);
     let snap = loop {
-        if let Some(t) = engine.telemetry_handles().first() {
-            let s = t.read();
-            if s.active && s.l2_analog >= 150 {
-                break s;
-            }
+        let fake_snap = engine
+            .telemetry_handles()
+            .iter()
+            .map(|t| t.read())
+            .find(|s| s.active && s.mac_address == TEST_MAC && s.l2_analog >= 150);
+        if let Some(s) = fake_snap {
+            break s;
         }
         assert!(
             Instant::now() < deadline,
@@ -569,34 +568,22 @@ fn live_engine_bt_dualsense_to_virtual_xbox360() {
         snap.transport, snap.emulation, snap.l2_analog, snap.polling_hz, snap.mac_address
     );
     assert_eq!(snap.transport, Transport::Bluetooth);
-    assert_eq!(snap.mac_address, TEST_MAC);
 
-    // 2. A virtual Xbox 360 pad exists and mirrors L2 on ABS_Z.
-    let node = (|| {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Some(n) = x360_event_node().filter(|n| Some(n) != before.as_ref()) {
-                return n;
-            }
-            if Instant::now() >= deadline {
-                let devices =
-                    std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
-                let blocks: Vec<&str> = devices
-                    .split("\n\n")
-                    .filter(|b| b.contains("360"))
-                    .collect();
-                panic!("no virtual Xbox 360 pad appeared; matching blocks: {blocks:#?}");
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-    })();
+    // 2. A new virtual Xbox 360 pad mirrors L2 on ABS_Z.
     let deadline = Instant::now() + Duration::from_secs(3);
-    let z = loop {
-        match abs_value(&node, 0x02) {
-            Some(z) if z >= 150 => break z,
-            _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            other => panic!("virtual pad ABS_Z never followed L2 (last {other:?})"),
+    let (node, z) = loop {
+        let hit = x360_event_nodes()
+            .into_iter()
+            .filter(|n| !before.contains(n))
+            .find_map(|n| abs_value(&n, 0x02).filter(|&z| z >= 150).map(|z| (n, z)));
+        if let Some(hit) = hit {
+            break hit;
         }
+        assert!(
+            Instant::now() < deadline,
+            "no virtual Xbox 360 pad followed L2 on ABS_Z"
+        );
+        thread::sleep(Duration::from_millis(20));
     };
     eprintln!("virtual Xbox 360 pad {} ABS_Z={z}", node.display());
 
@@ -611,9 +598,9 @@ fn live_engine_bt_dualsense_to_virtual_xbox360() {
     engine.shutdown();
     drop(fake);
 
-    // 4. Shutdown removes the virtual pad.
+    // 4. Shutdown removes the virtual pads.
     let deadline = Instant::now() + Duration::from_secs(3);
-    while x360_event_node().is_some_and(|n| Some(&n) != before.as_ref()) {
+    while x360_event_nodes().iter().any(|n| !before.contains(n)) {
         assert!(
             Instant::now() < deadline,
             "virtual Xbox 360 pad survived shutdown"

@@ -8,17 +8,12 @@
 //!
 //! ## Output report lengths
 //!
-//! Windows' `WriteFile` on a HID handle always transfers the full `OutputReportByteLength`
-//! buffer and the HID class driver trims it to the size declared for the report ID in
-//! `buf[0]`. Linux hidraw instead sends exactly the bytes written. The DualSense validates
-//! Bluetooth reports by a CRC32 placed at the end of the *declared* report size (e.g. bytes
-//! 74..78 of report `0x31`, 138..142 of `0x32`, 330..334 of `0x35`), which is also exactly
-//! what DSMaster's encoders produce and what the kernel's own `hid-playstation` driver
-//! sends. So every write sends the declared byte length of the report ID found in `buf[0]`
-//! (looked up in a table parsed once from the report descriptor), falling back to the whole
-//! buffer for unknown IDs. For USB report `0x02` this is 48 bytes; for Bluetooth
-//! `0x31`/`0x32`/`0x35`/`0x39` it is 78/142/334/547 bytes even though the shared write buffer
-//! is sized for the largest report (547).
+//! Windows' `WriteFile` trims the full `OutputReportByteLength` buffer to the size declared
+//! for the report ID in `buf[0]`; hidraw sends exactly the bytes written. The DualSense checks
+//! Bluetooth reports by a CRC32 at the end of the *declared* size, so every write sends the
+//! declared length of `buf[0]`'s report (from the report descriptor; the whole buffer for
+//! unknown IDs): USB `0x02` = 48, Bluetooth `0x31`/`0x32`/`0x35` = 78/142/334 bytes of the
+//! 547-byte shared buffer.
 //!
 //! ## Asynchronous writes
 //!
@@ -32,7 +27,6 @@
 //! writes are reported by the next `write_report`; disconnect errors stay sticky.
 
 use std::cell::Cell;
-use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
@@ -92,36 +86,26 @@ pub enum ReadOutcome<'a> {
 }
 
 /// Declared output report byte lengths (including the ID byte) indexed by report ID.
-struct OutputLengths(Option<Box<[u16; 256]>>);
+type OutputLengths = Option<Box<[u16; 256]>>;
 
-impl OutputLengths {
-    fn load(fd: &OwnedFd, sysfs_hid_dir: Option<&str>) -> Self {
-        let desc = read_report_descriptor_ioctl(fd).or_else(|| {
-            sysfs_hid_dir.and_then(|dir| fs::read(Path::new(dir).join("report_descriptor")).ok())
-        });
-        let table = desc
-            .and_then(|d| ReportDescriptorSummary::parse(&d).ok())
-            .map(|s| Box::new(s.byte_len_table(ReportKind::Output)));
-        if table.is_none() {
-            debug!("No usable HID report descriptor; writes will send the full output buffer");
-        }
-        Self(table)
+fn load_output_lengths(fd: &OwnedFd) -> OutputLengths {
+    let table = read_report_descriptor_ioctl(fd)
+        .and_then(|d| ReportDescriptorSummary::parse(&d).ok())
+        .map(|s| Box::new(s.byte_len_table(ReportKind::Output)));
+    if table.is_none() {
+        debug!("No usable HID report descriptor; writes will send the full output buffer");
     }
-
-    /// Bytes of `buf` to hand to `write(2)`: the declared size of report `buf[0]`, clamped
-    /// to the buffer, or the whole buffer when the ID is unknown.
-    #[inline]
-    fn write_len(&self, buf: &[u8]) -> usize {
-        write_len_for(self.0.as_deref(), buf)
-    }
+    table
 }
 
+/// Bytes of `buf` to hand to `write(2)`: the declared size of report `buf[0]`, clamped to the
+/// buffer, or the whole buffer when the ID is unknown.
 #[inline]
-fn write_len_for(table: Option<&[u16; 256]>, buf: &[u8]) -> usize {
+fn write_len(table: &OutputLengths, buf: &[u8]) -> usize {
     let Some(&id) = buf.first() else {
         return 0;
     };
-    match table.map(|t| t[id as usize] as usize) {
+    match table.as_ref().map(|t| t[id as usize] as usize) {
         Some(len) if len > 0 => len.min(buf.len()),
         _ => buf.len(),
     }
@@ -191,20 +175,6 @@ fn write_raw(
             e => return Err(e),
         }
     }
-}
-
-/// Synchronous write of the declared length of `buf[0]` (used by [`DualSenseWriteHandle`]).
-#[inline]
-fn write_with_timeout(
-    fd: &OwnedFd,
-    lengths: &OutputLengths,
-    buf: &[u8],
-    timeout_ms: u32,
-    op: &'static str,
-) -> Result<(), HidError> {
-    let len = lengths.write_len(buf);
-    write_raw(fd, &buf[..len], deadline_after(timeout_ms), None)
-        .map_err(|e| HidError::Os(op, e as u32))
 }
 
 /// Fixed-size ring of pending output reports.
@@ -386,7 +356,7 @@ impl DualSenseDevice {
         )
         .map_err(|e| open_error("open(hidraw)", e))?;
         let event = EventFd::new().map_err(|e| open_error("eventfd", e))?;
-        let out_lengths = OutputLengths::load(&fd, Some(info.instance_id.as_str()));
+        let out_lengths = load_output_lengths(&fd);
         let read_buf = vec![0u8; info.input_report_len].into_boxed_slice();
         let write_buf = vec![0u8; info.output_report_len].into_boxed_slice();
         let fd = Arc::new(fd);
@@ -416,7 +386,6 @@ impl DualSenseDevice {
     }
 
     /// Returns the raw 41-byte Feature Report `0x05` captured during `read_feature_calibration`.
-    #[allow(dead_code)]
     #[inline]
     pub fn raw_calibration_05(&self) -> Option<[u8; DS_FEATURE_REPORT_CALIBRATION_SIZE]> {
         self.raw_calibration_05.get()
@@ -553,7 +522,7 @@ impl DualSenseDevice {
     /// for queue space and reports errors of earlier asynchronous writes.
     #[inline]
     pub fn write_report(&mut self, timeout_ms: u32) -> Result<(), HidError> {
-        let len = self.out_lengths.write_len(&self.write_buf);
+        let len = write_len(&self.out_lengths, &self.write_buf);
         self.writer.submit(&self.write_buf[..len], timeout_ms)
     }
 }
@@ -582,14 +551,7 @@ impl DualSenseWriteHandle {
         }
         let fd = open_raw(Path::new(device_path), libc::O_WRONLY | libc::O_NONBLOCK)
             .map_err(|e| open_error("open(hidraw, write handle)", e))?;
-        let sysfs_dir = super::enumerate::sys::hidraw_name(device_path).and_then(|name| {
-            super::enumerate::sys::hid_dir_for_hidraw(
-                Path::new(super::enumerate::sys::SYSFS_ROOT),
-                name,
-            )
-        });
-        let sysfs_dir = sysfs_dir.map(|p| p.to_string_lossy().into_owned());
-        let out_lengths = OutputLengths::load(&fd, sysfs_dir.as_deref());
+        let out_lengths = load_output_lengths(&fd);
         Ok(Self {
             fd,
             out_lengths,
@@ -602,15 +564,17 @@ impl DualSenseWriteHandle {
         &mut self.write_buf
     }
 
+    /// Synchronous write (this handle already runs on its own streaming thread).
     #[inline]
     pub fn write_report(&mut self, timeout_ms: u32) -> Result<(), HidError> {
-        write_with_timeout(
+        let len = write_len(&self.out_lengths, &self.write_buf);
+        write_raw(
             &self.fd,
-            &self.out_lengths,
-            &self.write_buf,
-            timeout_ms,
-            "write(hidraw, write handle)",
+            &self.write_buf[..len],
+            deadline_after(timeout_ms),
+            None,
         )
+        .map_err(|e| HidError::Os("write(hidraw, write handle)", e as u32))
     }
 }
 
@@ -625,12 +589,12 @@ mod tests {
     use std::os::fd::FromRawFd;
     use std::time::{Duration, Instant};
 
-    fn table(desc: &[u8]) -> Box<[u16; 256]> {
-        Box::new(
+    fn table(desc: &[u8]) -> OutputLengths {
+        Some(Box::new(
             ReportDescriptorSummary::parse(desc)
                 .unwrap()
                 .byte_len_table(ReportKind::Output),
-        )
+        ))
     }
 
     #[test]
@@ -640,9 +604,9 @@ mod tests {
         let mut buf = vec![0u8; 547];
 
         encode_output_report(&OutputState::default(), Transport::Bluetooth, 0, &mut buf).unwrap();
-        assert_eq!(write_len_for(Some(&bt), &buf), 78);
+        assert_eq!(write_len(&bt, &buf), 78);
         encode_bt_haptics_report_32(0, 0, 48, false, &[0; 64], &mut buf).unwrap();
-        assert_eq!(write_len_for(Some(&bt), &buf), 142);
+        assert_eq!(write_len(&bt, &buf), 142);
         encode_bt_speaker_report_35(
             0,
             0,
@@ -653,19 +617,19 @@ mod tests {
             &mut buf,
         )
         .unwrap();
-        assert_eq!(write_len_for(Some(&bt), &buf), 334);
+        assert_eq!(write_len(&bt, &buf), 334);
         buf[0] = 0x39;
-        assert_eq!(write_len_for(Some(&bt), &buf), 547);
+        assert_eq!(write_len(&bt, &buf), 547);
         // Unknown ID or no table -> whole buffer; declared size larger than buffer -> clamp.
         buf[0] = 0x77;
-        assert_eq!(write_len_for(Some(&bt), &buf), 547);
-        assert_eq!(write_len_for(None, &buf), 547);
-        assert_eq!(write_len_for(Some(&bt), &buf[..100]), 100);
-        assert_eq!(write_len_for(Some(&bt), &[]), 0);
+        assert_eq!(write_len(&bt, &buf), 547);
+        assert_eq!(write_len(&None, &buf), 547);
+        assert_eq!(write_len(&bt, &buf[..100]), 100);
+        assert_eq!(write_len(&bt, &[]), 0);
 
         let mut usb_buf = vec![0u8; 48];
         encode_output_report(&OutputState::default(), Transport::Usb, 0, &mut usb_buf).unwrap();
-        assert_eq!(write_len_for(Some(&usb), &usb_buf), 48);
+        assert_eq!(write_len(&usb, &usb_buf), 48);
     }
 
     /// Builds a `DualSenseDevice` around one end of a socketpair (stands in for hidraw).
@@ -703,7 +667,7 @@ mod tests {
                 flag: AtomicBool::new(false),
                 event: EventFd::new().unwrap(),
             }),
-            out_lengths: OutputLengths(Some(table(DUALSENSE_BT_DESCRIPTOR))),
+            out_lengths: table(DUALSENSE_BT_DESCRIPTOR),
             raw_calibration_05: Cell::new(None),
             _touchpad: crate::cloak::TouchpadGrab::acquire(""),
         };

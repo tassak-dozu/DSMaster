@@ -15,7 +15,8 @@ use tracing::{debug, warn};
 
 use super::VigemClient;
 use crate::emu::dualsense::uhid::{
-    BUS_USB, ERR_EIO, UHID_FEATURE_REPORT, UHID_OUTPUT_REPORT, UhidDevice, UhidHandler, UhidSpec,
+    BUS_USB, ERR_EIO, UHID_FEATURE_REPORT, UHID_OUTPUT_REPORT, UHID_PATH, UhidDevice, UhidHandler,
+    UhidSpec,
 };
 use crate::emu::dualsense::{MacReservation, PROBE_LED_SETTLE, VIRTUAL_PHYS};
 use crate::emu::mapping::map_to_ds4_ex;
@@ -296,7 +297,7 @@ fn next_ds4_mac() -> [u8; 6] {
 /// Virtual DualShock 4. Field order matters: the UHID device is destroyed (on drop) before its
 /// MAC reservation is released.
 pub struct DualShock4Target {
-    device: Option<UhidDevice>,
+    device: UhidDevice,
     feedback: Ds4Mailbox,
     _mac: MacReservation,
     touch_counter: u8,
@@ -329,9 +330,8 @@ impl DualShock4Target {
         let device = UhidDevice::create(&spec, responder, "uhid-ds4").map_err(|e| {
             warn!(
                 error = %e,
-                "cannot create the virtual DualShock 4 via {} (load the `uhid` module and \
-                 install DSMaster's udev rules)",
-                super::UHID_PATH
+                "cannot create the virtual DualShock 4 via {UHID_PATH} (load the `uhid` module \
+                 and install DSMaster's udev rules)"
             );
             EmuError::Os(
                 "create UHID DualShock 4",
@@ -340,7 +340,7 @@ impl DualShock4Target {
         })?;
         debug!(mac = %uniq, "created virtual DualShock 4 via UHID");
         Ok(Self {
-            device: Some(device),
+            device,
             feedback,
             _mac: mac,
             touch_counter: 0,
@@ -353,10 +353,7 @@ impl VirtualController for DualShock4Target {
     fn submit(&mut self, input: &ProcessedInput) -> Result<(), EmuError> {
         self.touch_counter = self.touch_counter.wrapping_add(1);
         let report = build_ds4_usb_input(&map_to_ds4_ex(input, self.touch_counter));
-        let Some(device) = self.device.as_mut() else {
-            return Ok(());
-        };
-        match device.send_input(&report) {
+        match self.device.send_input(&report) {
             Ok(()) => Ok(()),
             // EINVAL until the HID driver has started the device: not an error.
             Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),

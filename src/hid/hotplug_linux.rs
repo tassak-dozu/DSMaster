@@ -18,8 +18,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -27,7 +25,7 @@ use tracing::{debug, warn};
 
 use super::HidError;
 use super::enumerate::sys::{DEV_ROOT, HidrawProbe, SYSFS_ROOT, hidraw_name, probe_hidraw};
-use super::linux_sys::{EventFd, Inotify, InotifyBuf, is_read_writable, poll_fds, pollfd};
+use super::linux_sys::{EventFd, Inotify, StoppableThread, is_read_writable, poll_fds, pollfd};
 
 #[derive(Debug, Clone)]
 pub enum HotPlugEvent {
@@ -42,8 +40,8 @@ const RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 pub struct HotPlugMonitor {
     rx: Receiver<HotPlugEvent>,
-    stop: Option<Arc<EventFd>>,
-    thread: Option<JoinHandle<()>>,
+    /// `None` when inotify is unavailable (the monitor then never fires).
+    _thread: Option<StoppableThread>,
 }
 
 impl HotPlugMonitor {
@@ -54,68 +52,31 @@ impl HotPlugMonitor {
         ))
     }
 
-    /// Starts a monitor over custom sysfs / dev roots. Never fails: if inotify is unavailable
-    /// the monitor degrades to one that never fires (already-connected controllers still work).
+    /// Never fails: without inotify, already-connected controllers still work.
     fn with_roots(sysfs_root: PathBuf, dev_root: PathBuf) -> Self {
         let (tx, rx) = bounded(64);
-        match Self::spawn(sysfs_root, dev_root, tx) {
-            Ok((stop, thread)) => Self {
-                rx,
-                stop: Some(stop),
-                thread: Some(thread),
-            },
-            Err(e) => {
-                warn!(error = %e, "HID hot-plug monitoring unavailable; reconnect controllers after restarting DSMaster");
-                Self {
-                    rx,
-                    stop: None,
-                    thread: None,
-                }
-            }
+        let thread = Inotify::watch_dir(&dev_root).and_then(|inotify| {
+            let mut w = Watcher {
+                sysfs_root,
+                dev_root,
+                tx,
+                pending: HashMap::new(),
+                announced: HashSet::new(),
+            };
+            StoppableThread::spawn("ds-hotplug", move |stop| w.run(inotify, stop))
+        });
+        if let Err(e) = &thread {
+            warn!(error = %e, "Controller hot-plug detection is unavailable; restart DSMaster after connecting a controller");
         }
-    }
-
-    fn spawn(
-        sysfs_root: PathBuf,
-        dev_root: PathBuf,
-        tx: Sender<HotPlugEvent>,
-    ) -> std::io::Result<(Arc<EventFd>, JoinHandle<()>)> {
-        let inotify = Inotify::new()?;
-        inotify.add_watch(
-            &dev_root,
-            libc::IN_CREATE | libc::IN_ATTRIB | libc::IN_DELETE,
-        )?;
-        let stop = Arc::new(EventFd::new()?);
-        let stop_c = Arc::clone(&stop);
-        let thread = thread::Builder::new()
-            .name("ds-hotplug".to_owned())
-            .spawn(move || {
-                let mut w = Watcher {
-                    sysfs_root,
-                    dev_root,
-                    tx,
-                    pending: HashMap::new(),
-                    announced: HashSet::new(),
-                };
-                w.run(&inotify, &stop_c);
-            })?;
-        Ok((stop, thread))
+        Self {
+            rx,
+            _thread: thread.ok(),
+        }
     }
 
     #[inline]
     pub fn receiver(&self) -> &Receiver<HotPlugEvent> {
         &self.rx
-    }
-}
-
-impl Drop for HotPlugMonitor {
-    fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            stop.signal();
-        }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
     }
 }
 
@@ -129,16 +90,8 @@ struct Watcher {
     announced: HashSet<String>,
 }
 
-enum Check {
-    /// Announced (or deliberately ignored): stop tracking.
-    Done,
-    /// Keep waiting.
-    Wait,
-}
-
 impl Watcher {
-    fn run(&mut self, inotify: &Inotify, stop: &EventFd) {
-        let mut buf = InotifyBuf::new();
+    fn run(&mut self, mut inotify: Inotify, stop: &EventFd) {
         loop {
             let deadline = if self.pending.is_empty() {
                 None
@@ -150,7 +103,7 @@ impl Watcher {
                 pollfd(stop.raw(), libc::POLLIN),
             ];
             if let Err(e) = poll_fds(&mut fds, deadline) {
-                warn!(error = %e, "HID hot-plug poll failed; monitor stopped");
+                warn!(error = %e, "Controller hot-plug detection stopped");
                 return;
             }
             if fds[1].revents != 0 {
@@ -159,7 +112,7 @@ impl Watcher {
             if fds[0].revents & libc::POLLIN != 0 {
                 let mut overflow = false;
                 let mut batch: Vec<(u32, String)> = Vec::new();
-                inotify.drain_events(&mut buf, |ev| {
+                inotify.drain_events(|ev| {
                     if ev.mask & libc::IN_Q_OVERFLOW != 0 {
                         overflow = true;
                         return;
@@ -177,7 +130,7 @@ impl Watcher {
                     self.resync();
                 }
             } else if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                warn!("HID hot-plug inotify descriptor failed; monitor stopped");
+                warn!("Controller hot-plug detection stopped");
                 return;
             }
             self.recheck_pending();
@@ -208,7 +161,7 @@ impl Watcher {
                 .entry(name.clone())
                 .or_insert(now + ACCESS_GRACE);
         }
-        if let Check::Done = self.check(&name, false) {
+        if self.check(&name, false) {
             self.pending.remove(&name);
         }
     }
@@ -222,39 +175,41 @@ impl Watcher {
             self.pending.iter().map(|(n, d)| (n.clone(), *d)).collect();
         for (name, deadline) in names {
             let expired = now >= deadline;
-            if matches!(self.check(&name, expired), Check::Done) || expired {
+            if self.check(&name, expired) || expired {
                 self.pending.remove(&name);
             }
         }
     }
 
-    /// Evaluates one node. With `final_attempt`, a DualSense that is still inaccessible is
-    /// announced anyway (without being recorded, so a later ACL change re-announces it).
-    fn check(&mut self, name: &str, final_attempt: bool) -> Check {
+    /// Evaluates one node; returns `true` once it is announced or ignored (stop tracking).
+    /// With `final_attempt`, a DualSense that is still inaccessible is announced anyway
+    /// (without being recorded, so a later ACL change re-announces it).
+    fn check(&mut self, name: &str, final_attempt: bool) -> bool {
         let path = self.dev_path(name);
         match probe_hidraw(&self.sysfs_root, name, &path) {
-            HidrawProbe::Ignore => Check::Done,
+            HidrawProbe::Ignore => true,
             HidrawProbe::NotReady => {
                 if final_attempt {
                     debug!(path = %path, "hidraw node never exposed complete sysfs attributes");
                 }
-                Check::Wait
+                false
             }
             HidrawProbe::DualSense(_) => {
                 if is_read_writable(Path::new(&path)) {
                     self.announced.insert(name.to_owned());
                     debug!(path = %path, "DualSense hidraw node arrived");
                     let _ = self.tx.try_send(HotPlugEvent::Arrived(path));
-                    Check::Done
+                    true
                 } else if final_attempt {
                     warn!(
                         path = %path,
-                        "DualSense hidraw node is not accessible; install DSMaster's udev rules (70-dsmaster.rules)"
+                        "DSMaster has no permission to use the connected controller; \
+                         run Settings > System permissions > Set up permissions"
                     );
                     let _ = self.tx.try_send(HotPlugEvent::Arrived(path));
-                    Check::Done
+                    true
                 } else {
-                    Check::Wait
+                    false
                 }
             }
         }
@@ -341,7 +296,7 @@ mod tests {
         .create(sys.path());
 
         let mon = HotPlugMonitor::with_roots(sys.path().to_path_buf(), dev.path().to_path_buf());
-        assert!(mon.thread.is_some());
+        assert!(mon._thread.is_some());
         let node = dev.path().join("hidraw4");
         let node_str = node.to_string_lossy().into_owned();
 
@@ -419,7 +374,7 @@ mod tests {
             PathBuf::from("/nonexistent-sysfs"),
             PathBuf::from("/nonexistent-dev-dir-dsmaster"),
         );
-        assert!(mon.thread.is_none());
+        assert!(mon._thread.is_none());
         assert!(recv(&mon, 50).is_none());
     }
 }

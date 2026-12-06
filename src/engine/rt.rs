@@ -23,16 +23,8 @@ pub fn boost_current_thread(priority: ThreadPriority) {
     }
 }
 
-/// Best-effort priority boost for the calling thread. Failures are ignored.
-///
-/// Lowers the thread's nice value directly when permitted (`RLIMIT_NICE` / `CAP_SYS_NICE`),
-/// otherwise asks RealtimeKit (`org.freedesktop.RealtimeKit1`, shipped by most desktop
-/// distributions) to do it on our behalf. Never real-time scheduling, mirroring the Windows
-/// `THREAD_PRIORITY_*` levels.
 #[cfg(target_os = "linux")]
-pub fn boost_current_thread(priority: ThreadPriority) {
-    linux::boost_current_thread(priority);
-}
+pub use linux::boost_current_thread;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -49,7 +41,13 @@ mod linux {
     /// Bounds every RealtimeKit round trip so a stuck bus cannot stall a worker start.
     const RTKIT_TIMEOUT: Duration = Duration::from_millis(500);
 
-    pub(super) fn boost_current_thread(priority: ThreadPriority) {
+    /// Best-effort priority boost for the calling thread. Failures are ignored.
+    ///
+    /// Lowers the thread's nice value directly when permitted (`RLIMIT_NICE` / `CAP_SYS_NICE`),
+    /// otherwise asks RealtimeKit (`org.freedesktop.RealtimeKit1`, shipped by most desktop
+    /// distributions) to do it on our behalf. Never real-time scheduling, mirroring the Windows
+    /// `THREAD_PRIORITY_*` levels.
+    pub fn boost_current_thread(priority: ThreadPriority) {
         let nice: i32 = match priority {
             ThreadPriority::AboveNormal => -5,
             ThreadPriority::Highest => -10,

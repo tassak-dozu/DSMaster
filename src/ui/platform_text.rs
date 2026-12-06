@@ -1,13 +1,13 @@
-//! Platform-specific UI wording.
+//! Platform-specific UI wording: every user-visible string that names an OS component
+//! (drivers, sound system, autostart) lives here so render code needs no `#[cfg]`s.
+//! Windows strings are the original ones, verbatim. Linux strings use plain language and the
+//! names "Virtual controllers", "Controller access" and "Virtual DualSense" for the three
+//! permission rows; no kernel interface names on screen.
 //!
-//! The UI layer is shared between Windows and Linux, but the system components it talks
-//! about are not: Windows uses ViGEmBus / HidHide / usbip-win2 drivers and Windows Sound,
-//! while Linux uses uinput / evdev grabs / UHID behind udev permission rules and PipeWire or
-//! PulseAudio. Every user-visible string that names an OS component lives here, so the
-//! render code stays free of scattered `#[cfg]`s. Windows strings are kept verbatim.
-//!
-//! Both variants are always compiled (selected with `cfg!`), which keeps the two lists in
-//! lockstep: adding a string for one platform without the other fails to compile.
+//! Both variants are always compiled (selected with `cfg!`), so a string cannot be added for
+//! one platform only.
+
+use crate::emu::EmulationMode;
 
 /// Declares `pub const NAME: &str` items with a Windows and a Linux variant.
 macro_rules! platform_strings {
@@ -28,44 +28,44 @@ platform_strings! {
     /// Status notice when Virtual DualSense is selected but its backend is unavailable.
     VDS_MISSING_NOTICE {
         windows: "usbip-win2 not detected — install vadimgrn/usbip-win2 for Virtual DualSense",
-        linux: "UHID not accessible — set up permissions in Settings for Virtual DualSense",
+        linux: "To emulate a DualShock 4 or DualSense, set up Virtual DualSense in Settings → System permissions",
     }
     /// Status notice when Xbox 360 / DS4 emulation is selected but its backend is unavailable.
     VIGEM_MISSING_NOTICE {
         windows: "ViGEmBus not detected — install Nefarius ViGEmBus",
-        linux: "uinput not accessible — set up permissions in Settings for Xbox 360 / DualShock 4",
+        linux: "To emulate an Xbox 360 controller, set up Virtual controllers in Settings → System permissions",
     }
     /// Tooltip for the DualSense emulation segment when the backend is available.
     VDS_TOOLTIP_READY {
         windows: "Emulate a virtual USB DualSense via usbip-win2",
-        linux: "Emulate a virtual DualSense via UHID",
+        linux: "Emulate a virtual DualSense",
     }
     /// Tooltip for the DualSense emulation segment when the backend is missing.
     VDS_TOOLTIP_MISSING {
         windows: "Requires user-installed usbip-win2 driver (vadimgrn/usbip-win2)",
-        linux: "Requires access to /dev/uhid — set up permissions in Settings",
+        linux: "Needs permission setup — see Settings → System permissions",
     }
 
     // ---- Cloak ----------------------------------------------------------------------
     /// Status notice when cloaking is toggled but unavailable.
     CLOAK_UNAVAILABLE_NOTICE {
         windows: "HidHide driver is not installed",
-        linux: "No access to the controller's input devices — set up permissions in Settings",
+        linux: "Hiding the controller needs permission setup — open Settings → System permissions",
     }
     /// Prefix for cloak backend errors (`"{prefix}: {err}"`).
     CLOAK_ERROR_PREFIX {
         windows: "HidHide error",
-        linux: "Cloak error",
+        linux: "Could not hide the controller",
     }
     /// Cloak switch tooltip while cloaked.
     CLOAK_TOOLTIP_ON {
         windows: "Physical DualSense hidden via HidHide — click to uncloak",
-        linux: "Physical DualSense grabbed exclusively (evdev) — click to uncloak",
+        linux: "Physical DualSense hidden from games and apps — click to uncloak",
     }
     /// Cloak switch tooltip while not cloaked.
     CLOAK_TOOLTIP_OFF {
         windows: "Hide physical DualSense via HidHide to prevent double input",
-        linux: "Grab the physical DualSense's input devices (evdev) to prevent double input",
+        linux: "Hide the physical DualSense from games to prevent double input",
     }
 
     // ---- Audio page -----------------------------------------------------------------
@@ -80,6 +80,11 @@ platform_strings! {
         windows: "usbip-win2 driver is required to register virtual Windows audio endpoints.",
         linux: "Device permissions are required to create the DualSense audio devices.",
     }
+    /// USB microphone instructions below the Audio page's meter.
+    USB_MIC_NOTE {
+        windows: "Connected over USB: the controller's microphone is a regular USB microphone. Select \"DualSense Wireless Controller\" as the input in Windows Sound settings or your app. The meter above shows the Bluetooth microphone.",
+        linux: "To use the controller's microphone over USB, select \"DualSense Wireless Controller\" as the input device in your sound settings or app.",
+    }
     /// Button that jumps to the driver / permission settings.
     OPEN_DRIVER_SETTINGS {
         windows: "Open driver settings",
@@ -88,7 +93,7 @@ platform_strings! {
     /// Warning shown when the BT microphone is enabled while the physical pad is not cloaked.
     AUDIO_CLOAK_WARNING {
         windows: "Enable HidHide cloaking (with a virtual controller) to activate the Bluetooth microphone without triggering Steam ghost inputs.",
-        linux: "Enable cloaking (with a virtual controller) to activate the Bluetooth microphone without duplicate game input. Steam Input reads hidraw directly and may still see the controller.",
+        linux: "Enable cloaking (with a virtual controller) to activate the Bluetooth microphone without duplicate game input. Steam Input may still see the controller.",
     }
     /// Description of the virtual speaker toggle.
     AUDIO_SPEAKER_DESC {
@@ -167,7 +172,7 @@ platform_strings! {
     /// Description for the launch-at-login toggle.
     RUN_AT_STARTUP_DESC {
         windows: "Start DSMaster automatically when signing in to Windows",
-        linux: "Start DSMaster automatically when you log in (XDG autostart)",
+        linux: "Start DSMaster automatically when you log in",
     }
     /// Prefix for launch-at-login errors (`"{prefix}: {err}"`).
     RUN_AT_STARTUP_ERROR_PREFIX {
@@ -189,32 +194,32 @@ platform_strings! {
     /// Row title for the ViGEmBus / uinput backend.
     VIGEM_ROW_TITLE {
         windows: "ViGEmBus",
-        linux: "uinput",
+        linux: "Virtual controllers",
     }
     /// Row description for the ViGEmBus / uinput backend.
     VIGEM_ROW_DESC {
         windows: "Emulates virtual Xbox 360 and DualShock 4 controllers",
-        linux: "Virtual Xbox 360 / DualShock 4 controllers and mouse & keyboard output",
+        linux: "Lets DSMaster emulate an Xbox 360 controller, mouse and keyboard",
     }
     /// Row title for the HidHide / evdev-grab backend.
     HIDHIDE_ROW_TITLE {
         windows: "HidHide",
-        linux: "Controller access & hiding (evdev grab)",
+        linux: "Controller access",
     }
     /// Row description for the HidHide / evdev-grab backend.
     HIDHIDE_ROW_DESC {
         windows: "Cloaks the physical DualSense to prevent double input",
-        linux: "Reads the DualSense (hidraw) and grabs its input devices to prevent double input",
+        linux: "Lets DSMaster read the DualSense and hide it from games to prevent double input",
     }
     /// Row title for the usbip-win2 / UHID backend.
     VDS_ROW_TITLE {
         windows: "usbip-win2",
-        linux: "UHID",
+        linux: "Virtual DualSense",
     }
     /// Row description for the usbip-win2 / UHID backend.
     VDS_ROW_DESC {
         windows: "Virtual USB host for DualSense emulation · use Passthrough for strict anti-cheat",
-        linux: "Virtual DualSense emulation · use Passthrough for strict anti-cheat",
+        linux: "Lets DSMaster emulate a DualShock 4 or DualSense · use Passthrough for strict anti-cheat",
     }
     /// Install / set-up button label.
     DRIVER_INSTALL_BUTTON {
@@ -244,7 +249,7 @@ platform_strings! {
     /// Footer hint when some drivers are missing.
     DRIVERS_MISSING_HINT {
         windows: "Click Install on any missing driver to run its official installer",
-        linux: "Click Set up permissions to install DSMaster's udev rules (asks for your password via pkexec)",
+        linux: "Click Set up permissions to give DSMaster access to your controller (asks for your password once)",
     }
     /// Notice after clicking Recheck.
     DRIVERS_REFRESHED_NOTICE {
@@ -270,6 +275,25 @@ platform_strings! {
 /// on Linux they are plain PipeWire / PulseAudio devices with no driver prerequisite.
 pub const VIRTUAL_AUDIO_REQUIRES_VDS: bool = cfg!(windows);
 
+/// Windows uses ViGEmBus for DualShock 4. Linux creates it through the same device as DualSense.
+pub fn missing_emulation_notice(
+    mode: EmulationMode,
+    xbox_available: bool,
+    dualsense_available: bool,
+) -> Option<&'static str> {
+    let (available, notice) = match mode {
+        EmulationMode::None => return None,
+        EmulationMode::DualSense => (dualsense_available, VDS_MISSING_NOTICE),
+        EmulationMode::DualShock4 if cfg!(target_os = "linux") => {
+            (dualsense_available, VDS_MISSING_NOTICE)
+        }
+        EmulationMode::Xbox360 | EmulationMode::DualShock4 => {
+            (xbox_available, VIGEM_MISSING_NOTICE)
+        }
+    };
+    (!available).then_some(notice)
+}
+
 /// Status notice when a driver install / permission setup starts.
 pub fn driver_install_started(name: &str) -> String {
     if cfg!(windows) {
@@ -284,7 +308,7 @@ pub fn driver_install_running(name: &str) -> String {
     if cfg!(windows) {
         format!("Running {name} installer...")
     } else {
-        "Waiting for administrator authorization (pkexec)...".to_owned()
+        "Waiting for your password...".to_owned()
     }
 }
 
@@ -293,7 +317,7 @@ pub fn driver_installed_restart(name: &str) -> String {
     if cfg!(windows) {
         format!("{name} installed — restart DSMaster to enable Xbox 360 / DS4")
     } else {
-        format!("{name} ready — restart DSMaster to enable Xbox 360 / DS4")
+        driver_installed(name)
     }
 }
 
@@ -302,7 +326,7 @@ pub fn driver_installed(name: &str) -> String {
     if cfg!(windows) {
         format!("{name} installed")
     } else {
-        format!("{name} ready")
+        "Permissions are ready. Reconnect your controller to apply them.".to_owned()
     }
 }
 
@@ -311,7 +335,7 @@ pub fn driver_install_incomplete(name: &str) -> String {
     if cfg!(windows) {
         format!("{name} installer closed — click Recheck or reboot if prompted")
     } else {
-        "Permission rules installed — replug the controller (or log out and back in), then click Recheck".to_owned()
+        "Setup finished, but access is not active yet — reconnect the controller (or log out and back in), then click Recheck".to_owned()
     }
 }
 
@@ -329,7 +353,7 @@ pub fn driver_footer_downloading(name: &str) -> String {
     if cfg!(windows) {
         format!("Downloading official {name} installer...")
     } else {
-        "Preparing DSMaster's udev permission rules...".to_owned()
+        "Preparing permission setup...".to_owned()
     }
 }
 
@@ -338,7 +362,7 @@ pub fn driver_footer_running(name: &str) -> String {
     if cfg!(windows) {
         format!("Complete the {name} installer window to continue")
     } else {
-        "Approve the administrator prompt to install the udev rules".to_owned()
+        "Enter your password in the prompt to finish setup".to_owned()
     }
 }
 
@@ -346,48 +370,80 @@ pub fn driver_footer_running(name: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn linux_strings_do_not_mention_windows_components() {
-        const WINDOWS_ONLY: [&str; 9] = [
-            "Windows",
-            "ViGEm",
-            "HidHide",
+    fn check_linux_text(label: &str, message: &str) {
+        const FORBIDDEN: &[&str] = &[
+            "windows",
+            "vigem",
+            "hidhide",
             "usbip",
             "registry",
-            "%APPDATA%",
+            "%appdata%",
             "installer",
-            "Win Mic",
+            "win mic",
             "signing in",
+            "uinput",
+            "uhid",
+            "evdev",
+            "pkexec",
+            "udev",
+            "xdg",
         ];
-        for (name, _, linux) in ALL {
-            for word in WINDOWS_ONLY {
-                assert!(
-                    !linux.to_lowercase().contains(&word.to_lowercase()),
-                    "Linux string {name} mentions {word:?}: {linux}"
-                );
-            }
-        }
-        for f in [
-            driver_install_started("uinput"),
-            driver_install_running("uinput"),
-            driver_installed_restart("uinput"),
-            driver_installed("uinput"),
-            driver_install_incomplete("uinput"),
-            driver_install_failed("uinput", "denied"),
-            driver_footer_downloading("uinput"),
-            driver_footer_running("uinput"),
-        ] {
-            if cfg!(target_os = "linux") {
-                assert!(!f.contains("Windows") && !f.contains("installer"), "{f}");
-            }
+        let lower = message.to_ascii_lowercase();
+        assert!(!lower.is_empty(), "{label} is empty");
+        for &word in FORBIDDEN {
+            assert!(
+                !lower.contains(word),
+                "{label} mentions {word:?}: {message}"
+            );
         }
     }
 
     #[test]
-    fn every_string_has_both_variants() {
-        for (name, win, linux) in ALL {
-            assert!(!win.is_empty(), "{name} has an empty Windows string");
-            assert!(!linux.is_empty(), "{name} has an empty Linux string");
+    fn platform_strings_have_both_variants_and_linux_uses_plain_language() {
+        for &(label, windows, linux) in ALL {
+            assert!(!windows.is_empty(), "{label} has an empty Windows string");
+            check_linux_text(label, linux);
+        }
+    }
+
+    #[test]
+    fn mode_notices_follow_the_selected_backend() {
+        use EmulationMode::*;
+        assert!(missing_emulation_notice(EmulationMode::None, false, false).is_none());
+        assert!(missing_emulation_notice(Xbox360, true, false).is_none());
+        assert!(missing_emulation_notice(Xbox360, false, true).is_some());
+        assert!(missing_emulation_notice(DualSense, true, false).is_some());
+        assert!(missing_emulation_notice(DualSense, false, true).is_none());
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                missing_emulation_notice(DualShock4, true, false),
+                Some(VDS_MISSING_NOTICE)
+            );
+            assert!(missing_emulation_notice(DualShock4, false, true).is_none());
+        } else {
+            assert!(missing_emulation_notice(DualShock4, true, false).is_none());
+            assert_eq!(
+                missing_emulation_notice(DualShock4, false, true),
+                Some(VIGEM_MISSING_NOTICE)
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn permission_messages_use_plain_language() {
+        let name = "Virtual controllers";
+        for message in [
+            driver_install_started(name),
+            driver_install_running(name),
+            driver_installed_restart(name),
+            driver_installed(name),
+            driver_install_incomplete(name),
+            driver_install_failed(name, "denied"),
+            driver_footer_downloading(name),
+            driver_footer_running(name),
+        ] {
+            check_linux_text("permission message", &message);
         }
     }
 
@@ -395,7 +451,7 @@ mod tests {
     fn selected_variant_matches_target() {
         if cfg!(target_os = "linux") {
             assert_eq!(RUN_AT_STARTUP_TITLE, "Launch at login");
-            assert_eq!(VIGEM_ROW_TITLE, "uinput");
+            assert_eq!(VIGEM_ROW_TITLE, "Virtual controllers");
             assert!(!VIRTUAL_AUDIO_REQUIRES_VDS);
         } else {
             assert_eq!(RUN_AT_STARTUP_TITLE, "Launch at Windows startup");
@@ -403,11 +459,3 @@ mod tests {
         }
     }
 }
-
-/// Shown under the Bluetooth microphone meter while the controller is on USB, where its mic
-/// is a standard USB audio device the meter doesn't see.
-pub const USB_MIC_NOTE: &str = if cfg!(windows) {
-    "Connected over USB: the controller's microphone is a regular USB microphone. Select \"DualSense Wireless Controller\" as the input in Windows Sound settings or your app. The meter above shows the Bluetooth microphone."
-} else {
-    "Connected over USB: the controller's microphone is a regular USB microphone. Select \"DualSense Wireless Controller\" as the input in your sound settings or app. The meter above shows the Bluetooth microphone."
-};

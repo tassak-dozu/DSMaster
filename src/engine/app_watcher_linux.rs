@@ -11,13 +11,13 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use tracing::{debug, info};
@@ -28,6 +28,8 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 
+use crate::hid::linux_sys::{poll_fds, pollfd};
+
 /// Delay between reconnection attempts when the X server is unavailable or went away.
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -35,40 +37,37 @@ pub struct ForegroundAppWatcher {
     rx: Receiver<String>,
     // Kept alive so the receiver never reports "disconnected" (the manager selects on it).
     _tx: Sender<String>,
-    stop: Option<Arc<StopSignal>>,
-    join_handle: Option<JoinHandle<()>>,
+    worker: Option<(UnixStream, JoinHandle<()>)>,
 }
 
 impl ForegroundAppWatcher {
     pub fn start() -> Self {
         let (tx, rx) = bounded::<String>(16);
-        let mut watcher = Self {
+        let worker = if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+            info!("No X11/XWayland display. Automatic per-app profile switching is unavailable.");
+            None
+        } else {
+            Self::spawn(tx.clone())
+                .inspect_err(|error| {
+                    info!(%error, "Could not start automatic per-app profile switching");
+                })
+                .ok()
+        };
+        Self {
             rx,
-            _tx: tx.clone(),
-            stop: None,
-            join_handle: None,
-        };
+            _tx: tx,
+            worker,
+        }
+    }
 
-        if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
-            info!("No X11 display; foreground-app profile switching is unavailable");
-            return watcher;
-        }
-        let Some(stop) = StopSignal::new().map(Arc::new) else {
-            info!("Could not create stop eventfd; foreground-app watcher disabled");
-            return watcher;
-        };
-        let stop_thread = Arc::clone(&stop);
-        match thread::Builder::new()
+    fn spawn(tx: Sender<String>) -> io::Result<(UnixStream, JoinHandle<()>)> {
+        // Closing our end wakes the worker both in X11 poll and in the reconnect delay.
+        let (stop, worker_stop) = UnixStream::pair()?;
+        worker_stop.set_read_timeout(Some(RECONNECT_INTERVAL))?;
+        let handle = thread::Builder::new()
             .name("ds-fg-watcher".to_owned())
-            .spawn(move || watcher_thread(&tx, &stop_thread))
-        {
-            Ok(handle) => {
-                watcher.stop = Some(stop);
-                watcher.join_handle = Some(handle);
-            }
-            Err(e) => info!(error = %e, "Could not spawn foreground-app watcher thread"),
-        }
-        watcher
+            .spawn(move || watcher_thread(&tx, &worker_stop))?;
+        Ok((stop, handle))
     }
 
     #[inline]
@@ -79,95 +78,25 @@ impl ForegroundAppWatcher {
 
 impl Drop for ForegroundAppWatcher {
     fn drop(&mut self) {
-        if let Some(stop) = &self.stop {
-            stop.signal();
-        }
-        if let Some(h) = self.join_handle.take() {
-            let _ = h.join();
+        if let Some((stop, worker)) = self.worker.take() {
+            drop(stop);
+            let _ = worker.join();
         }
     }
 }
 
-/// Stop request for the watcher thread: a flag plus a non-blocking `eventfd` that wakes the
-/// thread out of `poll`.
-struct StopSignal {
-    fd: OwnedFd,
-    stopped: AtomicBool,
-}
-
-/// Back-off granularity when `poll` itself fails (the stop flag is checked in between).
-const POLL_ERROR_BACKOFF_STEP: Duration = Duration::from_millis(100);
-
-impl StopSignal {
-    fn new() -> Option<Self> {
-        // SAFETY: plain syscall; a non-negative return is a fresh fd we own.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        (fd >= 0).then(|| Self {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
-            stopped: AtomicBool::new(false),
-        })
-    }
-
-    fn signal(&self) {
-        self.stopped.store(true, Ordering::Release);
-        let one: u64 = 1;
-        // SAFETY: writes 8 bytes from a valid u64 to our eventfd.
-        unsafe {
-            libc::write(
-                self.fd.as_raw_fd(),
-                (&raw const one).cast(),
-                size_of::<u64>(),
-            );
-        }
-    }
-
-    fn is_signaled(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
-    }
-
-    /// Sleeps up to `timeout`; returns `true` if stop was requested.
-    fn wait(&self, timeout: Duration) -> bool {
-        let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        if poll_fds(&[self.fd.as_raw_fd()], ms).is_err() {
-            // Cannot sleep on the eventfd: sleep in short steps so Drop stays prompt.
-            let deadline = Instant::now() + timeout;
-            while !self.is_signaled() && Instant::now() < deadline {
-                thread::sleep(
-                    POLL_ERROR_BACKOFF_STEP.min(deadline.saturating_duration_since(Instant::now())),
-                );
-            }
-        }
-        self.is_signaled()
-    }
-}
-
-/// `poll(2)` for readability; returns per-fd "readable or hung up" flags. Errors other than
-/// `EINTR` are returned so callers can back off instead of spinning.
-fn poll_fds(fds: &[RawFd], timeout_ms: i32) -> std::io::Result<Vec<bool>> {
-    let mut pfds: Vec<libc::pollfd> = fds
-        .iter()
-        .map(|&fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        })
-        .collect();
+/// Waits for the stop socket to close or for its reconnect timeout to elapse.
+/// The socket read also backs off when polling the X connection itself failed.
+fn wait_for_stop(mut stop: &UnixStream) -> bool {
     loop {
-        // SAFETY: `pfds` is a valid, correctly sized array of pollfd.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        let ready = |p: &libc::pollfd| {
-            rc > 0
-                && (p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
-                    != 0
+        let Err(error) = stop.read(&mut [0]) else {
+            return true;
         };
-        return Ok(pfds.iter().map(ready).collect());
+        match error.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => return false,
+            _ => return true,
+        }
     }
 }
 
@@ -176,7 +105,7 @@ enum RunEnd {
     Disconnected,
 }
 
-fn watcher_thread(tx: &Sender<String>, stop: &StopSignal) {
+fn watcher_thread(tx: &Sender<String>, stop: &UnixStream) {
     let mut last: Option<String> = None;
     let mut logged_failure = false;
     loop {
@@ -196,12 +125,13 @@ fn watcher_thread(tx: &Sender<String>, stop: &StopSignal) {
                     logged_failure = true;
                     info!(
                         error = %e,
-                        "X11 unavailable; foreground-app profile switching disabled for now"
+                        "Cannot connect to the X11/XWayland display; automatic per-app profile \
+                         switching is paused and retried periodically"
                     );
                 }
             }
         }
-        if stop.wait(RECONNECT_INTERVAL) {
+        if wait_for_stop(stop) {
             return;
         }
     }
@@ -248,7 +178,7 @@ impl X11Session {
         })
     }
 
-    fn run(&self, tx: &Sender<String>, stop: &StopSignal, last: &mut Option<String>) -> RunEnd {
+    fn run(&self, tx: &Sender<String>, stop: &UnixStream, last: &mut Option<String>) -> RunEnd {
         let mut emit = |active: Active| match active {
             Active::App(name) if last.as_deref() != Some(name.as_str()) => {
                 debug!(exe = %name, "Foreground app changed");
@@ -266,8 +196,10 @@ impl X11Session {
             Err(_) => return RunEnd::Disconnected,
         }
 
-        let x_fd = self.conn.stream().as_raw_fd();
-        let stop_fd = stop.fd.as_raw_fd();
+        let mut fds = [
+            pollfd(stop.as_raw_fd(), libc::POLLIN),
+            pollfd(self.conn.stream().as_raw_fd(), libc::POLLIN),
+        ];
         loop {
             // Drain everything x11rb has already buffered before sleeping on the socket.
             let mut active_changed = false;
@@ -294,14 +226,10 @@ impl X11Session {
             if self.conn.flush().is_err() {
                 return RunEnd::Disconnected;
             }
-            match poll_fds(&[x_fd, stop_fd], -1) {
-                Ok(_) if stop.is_signaled() => return RunEnd::Stopped,
-                Ok(_) => {}
-                Err(e) => {
-                    // Drop the connection; the caller backs off before reconnecting.
-                    debug!(error = %e, "poll on the X11 connection failed");
-                    return RunEnd::Disconnected;
-                }
+            match poll_fds(&mut fds, None) {
+                Ok(_) if fds[0].revents != 0 => return RunEnd::Stopped,
+                Ok(_) if fds[1].revents & libc::POLLIN != 0 => {}
+                _ => return RunEnd::Disconnected,
             }
         }
     }
@@ -430,6 +358,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Instant;
 
     struct FakeProc(PathBuf);
 
@@ -604,11 +533,11 @@ mod tests {
 
         let (conn, _) = x11rb::connect(None).unwrap();
         let session = X11Session::watching(conn, win).expect("session");
-        let stop = Arc::new(StopSignal::new().unwrap());
+        let (stop, worker_stop) = UnixStream::pair().unwrap();
         let (tx, rx) = bounded(4);
-        let stop_t = Arc::clone(&stop);
-        let handle =
-            thread::spawn(move || matches!(session.run(&tx, &stop_t, &mut None), RunEnd::Stopped));
+        let handle = thread::spawn(move || {
+            matches!(session.run(&tx, &worker_stop, &mut None), RunEnd::Stopped)
+        });
 
         thread::sleep(Duration::from_millis(100));
         assert!(rx.try_recv().is_err(), "nothing active yet");
@@ -639,7 +568,7 @@ mod tests {
         );
 
         let t = Instant::now();
-        stop.signal();
+        drop(stop);
         assert!(handle.join().unwrap(), "run ended by stop");
         assert!(t.elapsed() < Duration::from_millis(500));
         let _ = ctl.destroy_window(win);
@@ -647,36 +576,32 @@ mod tests {
     }
 
     #[test]
-    fn stop_signal_wakes_waiter_and_poll_reports_errors() {
-        let stop = Arc::new(StopSignal::new().unwrap());
-        assert!(!stop.wait(Duration::from_millis(1)));
-        let s2 = Arc::clone(&stop);
+    fn wait_for_stop_times_out_or_wakes_on_stop() {
+        let (stop, worker_stop) = UnixStream::pair().unwrap();
+        worker_stop
+            .set_read_timeout(Some(Duration::from_millis(1)))
+            .unwrap();
+        assert!(!wait_for_stop(&worker_stop));
+        worker_stop
+            .set_read_timeout(Some(RECONNECT_INTERVAL))
+            .unwrap();
         let t = Instant::now();
-        let waiter = thread::spawn(move || s2.wait(Duration::from_secs(30)));
+        let waiter = thread::spawn(move || wait_for_stop(&worker_stop));
         thread::sleep(Duration::from_millis(20));
-        stop.signal();
+        drop(stop);
         assert!(waiter.join().unwrap());
         assert!(t.elapsed() < Duration::from_secs(1));
-        assert!(stop.is_signaled());
-
-        // A closed fd is reported ready (POLLNVAL) rather than looping forever.
-        let (r, w) = {
-            let mut fds = [0; 2];
-            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-            (fds[0], fds[1])
-        };
-        unsafe {
-            libc::close(r);
-            libc::close(w);
-        }
-        assert_eq!(poll_fds(&[r], 0).unwrap(), vec![true]);
     }
 
     #[test]
-    fn drop_stops_thread_promptly() {
+    fn receiver_stays_connected_and_drop_is_prompt() {
         let w = ForegroundAppWatcher::start();
         // Give the thread a moment to connect (or fail) and block.
         thread::sleep(Duration::from_millis(100));
+        assert!(matches!(
+            w.receiver().try_recv(),
+            Ok(_) | Err(crossbeam_channel::TryRecvError::Empty)
+        ));
         let t = Instant::now();
         drop(w);
         assert!(
@@ -684,14 +609,5 @@ mod tests {
             "drop took {:?}",
             t.elapsed()
         );
-    }
-
-    #[test]
-    fn receiver_stays_connected_without_display_thread() {
-        let w = ForegroundAppWatcher::start();
-        assert!(matches!(
-            w.receiver().try_recv(),
-            Ok(_) | Err(crossbeam_channel::TryRecvError::Empty)
-        ));
     }
 }

@@ -121,6 +121,10 @@ pub struct AppConfig {
     pub dsx_udp_enabled: bool,
     #[serde(default = "default_dsx_udp_port")]
     pub dsx_udp_port: u16,
+    /// "Not now" was clicked on the Linux first-run permission setup banner. Only written
+    /// once set, so configs that never showed the banner (Windows) are unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub setup_prompt_dismissed: bool,
     pub profiles: Vec<NamedProfile>,
 }
 
@@ -147,6 +151,7 @@ impl Default for AppConfig {
             dsu_port: default_dsu_port(),
             dsx_udp_enabled: false,
             dsx_udp_port: default_dsx_udp_port(),
+            setup_prompt_dismissed: false,
             profiles: vec![NamedProfile {
                 name: "Default".to_owned(),
                 linked_exe: None,

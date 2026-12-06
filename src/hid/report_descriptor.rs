@@ -12,8 +12,8 @@
 
 use thiserror::Error;
 
-pub const USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x01;
-pub const USAGE_GAMEPAD: u16 = 0x05;
+const USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x01;
+const USAGE_GAMEPAD: u16 = 0x05;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportKind {
@@ -31,13 +31,11 @@ pub enum DescriptorError {
 }
 
 /// Per-report-ID sizes and top-level collections of one HID report descriptor.
-#[derive(Clone)]
 pub struct ReportDescriptorSummary {
     /// `(usage_page, usage)` of every top-level Application collection, in order.
     top_level: Vec<(u16, u16)>,
     /// Bit totals indexed by `[kind][report_id]`.
     bits: Box<[[u32; 256]; 3]>,
-    uses_report_ids: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -53,7 +51,6 @@ impl ReportDescriptorSummary {
     pub fn parse(desc: &[u8]) -> Result<Self, DescriptorError> {
         let mut bits = Box::new([[0u32; 256]; 3]);
         let mut top_level = Vec::new();
-        let mut uses_report_ids = false;
 
         let mut g = Globals::default();
         let mut stack: Vec<Globals> = Vec::new();
@@ -133,10 +130,7 @@ impl ReportDescriptorSummary {
                 1 => match tag {
                     0x0 => g.usage_page = uval as u16,
                     0x7 => g.report_size = uval,
-                    0x8 => {
-                        g.report_id = uval as u8;
-                        uses_report_ids = true;
-                    }
+                    0x8 => g.report_id = uval as u8,
                     0x9 => g.report_count = uval,
                     0xA => stack.push(g),
                     0xB => g = stack.pop().ok_or(DescriptorError::StackUnderflow(i))?,
@@ -157,15 +151,11 @@ impl ReportDescriptorSummary {
             i = end;
         }
 
-        Ok(Self {
-            top_level,
-            bits,
-            uses_report_ids,
-        })
+        Ok(Self { top_level, bits })
     }
 
     /// `true` if any top-level Application collection is `(usage_page, usage)`.
-    pub fn has_top_level(&self, usage_page: u16, usage: u16) -> bool {
+    fn has_top_level(&self, usage_page: u16, usage: u16) -> bool {
         self.top_level.contains(&(usage_page, usage))
     }
 
@@ -173,11 +163,6 @@ impl ReportDescriptorSummary {
     /// interface, matching the Windows `HidP_GetCaps` UsagePage/Usage check).
     pub fn is_gamepad(&self) -> bool {
         self.has_top_level(USAGE_PAGE_GENERIC_DESKTOP, USAGE_GAMEPAD)
-    }
-
-    #[allow(dead_code)]
-    pub fn uses_report_ids(&self) -> bool {
-        self.uses_report_ids
     }
 
     /// Byte length (including the report-ID byte) of report `id` of `kind`, or 0 if the
@@ -262,7 +247,6 @@ pub(crate) mod tests {
     fn dualsense_usb_descriptor_matches_hidp_caps() {
         let s = ReportDescriptorSummary::parse(HID_REPORT_DESCRIPTOR).unwrap();
         assert!(s.is_gamepad());
-        assert!(s.uses_report_ids());
         assert_eq!(s.max_report_byte_len(ReportKind::Input), 64);
         assert_eq!(s.max_report_byte_len(ReportKind::Output), 48);
         assert_eq!(s.max_report_byte_len(ReportKind::Feature), 64);
@@ -344,7 +328,6 @@ pub(crate) mod tests {
         let s = ReportDescriptorSummary::parse(&mouse).unwrap();
         assert!(!s.is_gamepad());
         assert!(s.has_top_level(0x01, 0x02));
-        assert!(!s.uses_report_ids());
         // 3 + 5 + 16 bits = 3 bytes, plus the implicit report-ID byte.
         assert_eq!(s.max_report_byte_len(ReportKind::Input), 4);
         assert_eq!(s.max_report_byte_len(ReportKind::Output), 0);

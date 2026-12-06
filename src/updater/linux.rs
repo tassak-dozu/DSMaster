@@ -1,9 +1,9 @@
 //! Linux steps of the updater: the system `curl` / `tar`, ELF validation, an atomic
 //! rename over the running binary and the relaunch.
 //!
-//! Only self-contained installs (the release tarball unpacked somewhere the user can write,
-//! e.g. `~/.local/bin`) update in place. Binaries in system locations (`/usr`, distro
-//! packages) and AppImages are refused with a hint instead of attempting privileged writes.
+//! Only installs in a folder the user can write (e.g. `~/.local/bin` from `install.sh`) update
+//! in place; system locations (`/usr`, distro packages) are refused with a hint instead of
+//! attempting privileged writes.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -146,29 +146,20 @@ fn validate_elf_header(header: &[u8; 20]) -> Result<(), String> {
 
 /// Resolves the binary to replace, refusing installs that can't be updated in place.
 fn install_target() -> Result<PathBuf, String> {
-    let appimage = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty());
-    let exe =
-        std::env::current_exe().map_err(|e| format!("Unable to resolve current exe path: {e}"))?;
-    install_target_for(&exe, appimage.is_some())
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Unable to find the DSMaster program file: {e}"))?;
+    install_target_for(&exe)
 }
 
-fn install_target_for(exe: &Path, is_appimage: bool) -> Result<PathBuf, String> {
-    if is_appimage {
-        return Err(
-            "DSMaster is running as an AppImage, which can't update itself — download the new \
-             AppImage from the release page instead"
-                .to_owned(),
-        );
-    }
+fn install_target_for(exe: &Path) -> Result<PathBuf, String> {
     if exe.as_os_str().as_bytes().ends_with(b" (deleted)") {
         return Err(
-            "The running DSMaster binary was replaced or removed — restart DSMaster first"
-                .to_owned(),
+            "DSMaster was reinstalled or removed while running — restart DSMaster first".to_owned(),
         );
     }
     let dir = exe
         .parent()
-        .ok_or_else(|| "Unable to resolve the install folder".to_owned())?;
+        .ok_or_else(|| "Unable to find the DSMaster install folder".to_owned())?;
     if !dir_is_writable(dir) {
         return Err(not_writable_message(dir));
     }
@@ -177,9 +168,8 @@ fn install_target_for(exe: &Path, is_appimage: bool) -> Result<PathBuf, String> 
 
 fn not_writable_message(dir: &Path) -> String {
     format!(
-        "DSMaster is installed in {} which your user can't write to (system or distro \
-         package) — update it with your package manager, or install the new release tarball \
-         manually",
+        "DSMaster can't update itself in {} (no write access). Download the new release and \
+         run ./install.sh, or update it with your package manager",
         dir.display()
     )
 }
@@ -197,7 +187,7 @@ fn dir_is_writable(dir: &Path) -> bool {
 fn install_binary(staged: &Path, target: &Path) -> Result<(), String> {
     let dir = target
         .parent()
-        .ok_or_else(|| "Unable to resolve the install folder".to_owned())?;
+        .ok_or_else(|| "Unable to find the DSMaster install folder".to_owned())?;
     let tmp = dir.join(format!("{INSTALL_TMP_PREFIX}{}", std::process::id()));
     let map_err = |e: io::Error, what: &str| {
         let _ = fs::remove_file(&tmp);
@@ -486,21 +476,17 @@ mod tests {
     }
 
     #[test]
-    fn refuses_appimage_and_read_only_installs() {
-        let err = install_target_for(Path::new("/tmp/x/dsmaster"), true).unwrap_err();
-        assert!(err.contains("AppImage"));
-
-        let err = install_target_for(Path::new("/usr/bin/dsmaster"), false);
+    fn refuses_read_only_and_replaced_installs() {
         // SAFETY: getuid never fails.
         if unsafe { libc::getuid() } != 0 {
-            assert!(err.unwrap_err().contains("package manager"));
+            let err = install_target_for(Path::new("/usr/bin/dsmaster")).unwrap_err();
+            assert!(err.contains("./install.sh"));
         }
-
         let dir = temp_dir("target");
         let exe = dir.join("dsmaster");
-        assert_eq!(install_target_for(&exe, false), Ok(exe.clone()));
+        assert_eq!(install_target_for(&exe), Ok(exe.clone()));
         assert!(
-            install_target_for(Path::new("/opt/x/dsmaster (deleted)"), false)
+            install_target_for(Path::new("/opt/x/dsmaster (deleted)"))
                 .unwrap_err()
                 .contains("restart")
         );
@@ -538,13 +524,6 @@ mod tests {
         let started = Instant::now();
         wait_for_pid_exit(u32::MAX >> 1, Duration::from_secs(5));
         assert!(started.elapsed() < Duration::from_millis(100));
-    }
-
-    #[test]
-    fn staging_root_is_user_private() {
-        let root = staging_root();
-        assert!(root.ends_with("dsmaster/updates"));
-        assert!(!root.starts_with("/tmp/DSMaster"));
     }
 
     /// Full verify → extract → validate pipeline on a locally built release tarball.

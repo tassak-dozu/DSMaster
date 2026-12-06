@@ -15,6 +15,8 @@ pub mod session;
 pub mod telemetry;
 #[cfg(target_os = "linux")]
 mod uinput;
+#[cfg(target_os = "linux")]
+pub mod usb_mic_meter;
 #[cfg_attr(target_os = "linux", path = "win_mic_linux.rs")]
 pub mod win_mic;
 
@@ -116,7 +118,10 @@ impl Engine {
         let vigem = match VigemClient::connect() {
             Ok(c) => Some(c),
             Err(e) => {
+                #[cfg(windows)]
                 warn!(error = %e, "ViGEmBus unavailable; Xbox 360 / DualShock 4 emulation unavailable");
+                #[cfg(not(windows))]
+                warn!(error = %e, "Xbox 360 / DualShock 4 emulation unavailable");
                 None
             }
         };
@@ -425,6 +430,16 @@ impl Engine {
             .filter(|h| h.telemetry.read().active)
             .map(|h| Arc::clone(&h.telemetry))
             .collect()
+    }
+
+    /// Instance id (on Linux the HID sysfs directory) of the controller with `session_id`.
+    #[cfg(target_os = "linux")]
+    pub fn instance_id_for_session(&self, session_id: u64) -> Option<String> {
+        self.sessions
+            .lock()
+            .values()
+            .find(|h| h.telemetry.read().session_id == session_id)
+            .map(|h| h.instance_id.clone())
     }
 
     pub fn shutdown(&mut self) {

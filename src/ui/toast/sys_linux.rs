@@ -167,7 +167,9 @@ fn run_chime(vol: u8, generation: u64) {
 fn warn_once_no_player() {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::AcqRel) {
-        warn!("Neither pw-play nor paplay is available; notification chimes are muted");
+        warn!(
+            "Notification sounds are muted: neither pw-play (PipeWire) nor paplay (PulseAudio) is installed"
+        );
     }
 }
 
@@ -277,12 +279,6 @@ fn sleep_ms_for(elapsed_ms: f32) -> u64 {
 // ---------------------------------------------------------------------------
 
 type XResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
-enum ToastOutcome {
-    Shown,
-    /// The popup cannot be shown with per-pixel alpha; use the notification fallback.
-    Unsupported(String),
-}
 
 fn find_argb_visual(screen: &Screen) -> Option<u32> {
     screen
@@ -397,7 +393,9 @@ fn put_image_rows(
     Ok(())
 }
 
-fn run_x11_toast(payload: &ToastPayload, generation: u64) -> XResult<ToastOutcome> {
+/// Shows the banner; an error (no X display, no ARGB visual or compositor) means the caller
+/// should fall back to a desktop notification.
+fn run_x11_toast(payload: &ToastPayload, generation: u64) -> XResult<()> {
     let (conn, screen_num) = x11rb::connect(None)?;
     let screen = conn
         .setup()
@@ -405,15 +403,9 @@ fn run_x11_toast(payload: &ToastPayload, generation: u64) -> XResult<ToastOutcom
         .get(screen_num)
         .ok_or("X11 screen missing")?
         .clone();
-    let Some(visual) = find_argb_visual(&screen) else {
-        return Ok(ToastOutcome::Unsupported(
-            "no 32-bit ARGB visual".to_owned(),
-        ));
-    };
+    let visual = find_argb_visual(&screen).ok_or("no 32-bit ARGB visual")?;
     if !has_compositing_manager(&conn, screen_num)? {
-        return Ok(ToastOutcome::Unsupported(
-            "no compositing manager".to_owned(),
-        ));
+        return Err("no compositing manager".into());
     }
 
     let scale = toast_scale(payload.scale_percent, read_xft_dpi(&conn, screen.root));
@@ -531,7 +523,7 @@ fn run_x11_toast(payload: &ToastPayload, generation: u64) -> XResult<ToastOutcom
     let _ = conn.free_pixmap(back);
     let _ = conn.free_colormap(colormap);
     let _ = conn.flush();
-    result.map(|()| ToastOutcome::Shown)
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -592,17 +584,10 @@ fn show_notification_fallback(payload: &ToastPayload) {
 }
 
 fn run_toast(payload: ToastPayload, generation: u64) {
-    match run_x11_toast(&payload, generation) {
-        Ok(ToastOutcome::Shown) => {}
-        Ok(ToastOutcome::Unsupported(reason)) => {
-            debug!("Toast popup unsupported ({reason}); using a desktop notification");
+    if let Err(err) = run_x11_toast(&payload, generation) {
+        debug!("Toast popup unavailable ({err}); using a desktop notification");
+        if TOAST_GENERATION.load(Ordering::Acquire) == generation {
             show_notification_fallback(&payload);
-        }
-        Err(err) => {
-            debug!("Toast popup unavailable ({err}); using a desktop notification");
-            if TOAST_GENERATION.load(Ordering::Acquire) == generation {
-                show_notification_fallback(&payload);
-            }
         }
     }
 }
@@ -750,8 +735,7 @@ mod tests {
         let p = payload(ToastKind::Connected);
         let generation = TOAST_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
         let started = Instant::now();
-        let outcome = run_x11_toast(&p, generation).expect("X11 toast runs");
-        assert!(matches!(outcome, ToastOutcome::Shown), "popup shown");
+        run_x11_toast(&p, generation).expect("X11 toast shown");
         let ms = started.elapsed().as_millis();
         assert!((3600..5000).contains(&ms), "full animation took {ms} ms");
 

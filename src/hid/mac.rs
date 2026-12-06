@@ -4,26 +4,17 @@
 /// into Windows' `BTH_ADDR` (`u64`) representation (also used as DSMaster's packed MAC).
 #[inline]
 pub fn mac_to_bth_addr(mac: [u8; 6]) -> u64 {
-    ((mac[0] as u64) << 40)
-        | ((mac[1] as u64) << 32)
-        | ((mac[2] as u64) << 24)
-        | ((mac[3] as u64) << 16)
-        | ((mac[4] as u64) << 8)
-        | (mac[5] as u64)
+    let mut be = [0u8; 8];
+    be[2..].copy_from_slice(&mac);
+    u64::from_be_bytes(be)
 }
 
 /// Converts Windows' `BTH_ADDR` (`u64`) representation back into a standard MSB-first
 /// 6-byte MAC address (`[b0, b1, b2, b3, b4, b5]`).
 #[inline]
 pub fn bth_addr_to_mac(addr: u64) -> [u8; 6] {
-    [
-        ((addr >> 40) & 0xFF) as u8,
-        ((addr >> 32) & 0xFF) as u8,
-        ((addr >> 24) & 0xFF) as u8,
-        ((addr >> 16) & 0xFF) as u8,
-        ((addr >> 8) & 0xFF) as u8,
-        (addr & 0xFF) as u8,
-    ]
+    let be = addr.to_be_bytes();
+    [be[2], be[3], be[4], be[5], be[6], be[7]]
 }
 
 /// Formats a MAC address as upper-case colon-separated hex (`AA:BB:CC:DD:EE:FF`), the

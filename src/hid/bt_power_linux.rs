@@ -84,7 +84,7 @@ fn log_failure(warn_on_failure: bool, mac_str: &str, msg: &str, detail: &str) {
 
 fn disconnect_bluetooth_device_inner(mac: [u8; 6], warn_on_failure: bool) -> Result<(), String> {
     if mac == [0; 6] {
-        return Err("Bluetooth MAC address unavailable".to_owned());
+        return Err("the controller's Bluetooth address is unknown".to_owned());
     }
     let mac_str = format_mac(mac);
     if !in_flight().lock().insert(mac) {
@@ -102,7 +102,7 @@ fn disconnect_bluetooth_device_inner(mac: [u8; 6], warn_on_failure: bool) -> Res
                 "Bluetooth controller is not connected; nothing to disconnect",
                 "Device1.Connected = false",
             );
-            return Err("Bluetooth device is not connected".to_owned());
+            return Err("the controller is not connected over Bluetooth".to_owned());
         }
         Lookup::NotFound => {
             log_failure(
@@ -111,7 +111,7 @@ fn disconnect_bluetooth_device_inner(mac: [u8; 6], warn_on_failure: bool) -> Res
                 "BlueZ does not know this Bluetooth controller",
                 "no org.bluez.Device1 with this Address",
             );
-            return Err("Bluetooth device is unknown to BlueZ".to_owned());
+            return Err("the controller is not paired with this computer".to_owned());
         }
         Lookup::Failed(e) => {
             debug!(mac = %mac_str, error = %e, "BlueZ lookup failed; falling back to bluetoothctl");
@@ -127,7 +127,7 @@ fn disconnect_bluetooth_device_inner(mac: [u8; 6], warn_on_failure: bool) -> Res
             disconnect_worker(&worker_mac, dbus_target, warn_on_failure);
         })
         .map(|_| ())
-        .map_err(|e| format!("Failed to start Bluetooth disconnect worker: {e}"))
+        .map_err(|e| format!("could not start the disconnect ({e})"))
 }
 
 /// Performs the (slow) disconnect: `Device1.Disconnect` when the device was found, then the

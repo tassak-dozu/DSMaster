@@ -10,5 +10,5 @@ Icon=dsmaster
 Terminal=false
 StartupNotify=true
 StartupWMClass=dsmaster
-Categories=Game;Utility;
+Categories=Utility;
 Keywords=DualSense;DualSense Edge;PlayStation;PS5;controller;gamepad;joystick;adaptive triggers;haptics;DS4;Xbox;

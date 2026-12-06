@@ -1,16 +1,12 @@
 //! Native show/hide of the main window on Linux (for hide-to-tray).
 //!
-//! * **X11** (`raw` is the X11 window id): hiding withdraws the window (ICCCM: unmap plus a
-//!   synthetic `UnmapNotify` to the root window), so it disappears from the taskbar just like
-//!   `ShowWindow(SW_HIDE)` on Windows. Showing maps it again, raises it and asks the window
-//!   manager to activate it via `_NET_ACTIVE_WINDOW` (source indication "pager", which WMs
-//!   honour without focus-stealing prevention). These rare operations use a short-lived
-//!   connection; the frequent "is it hidden?" query uses one lazily opened connection and a
-//!   short cache because the UI asks on every frame.
-//! * **Wayland** (`raw == 0`): xdg-shell gives a client no way to unmap its own toplevel
-//!   and keep it, and GPUI exits its event loop when the last window closes, so a toplevel
-//!   cannot be "hidden to tray". [`hide`] / [`show`] return `false` and the caller falls back
-//!   to minimizing / activating through GPUI (see `DsMasterView::hide_to_tray`).
+//! * **X11** (`raw` is the X11 window id): hiding withdraws the window (ICCCM unmap plus a
+//!   synthetic `UnmapNotify`), so it leaves the taskbar like `ShowWindow(SW_HIDE)` on Windows.
+//!   Showing maps, raises and activates it via `_NET_ACTIVE_WINDOW` with the "pager" source,
+//!   which WMs honour despite focus-stealing prevention. The per-frame "is it hidden?" query
+//!   reuses one connection and a short cache.
+//! * **Wayland** (`raw == 0`): a client cannot unmap its own toplevel, so [`hide`] / [`show`]
+//!   return `false` and the caller minimizes / activates through GPUI instead.
 
 use std::error::Error;
 use std::sync::OnceLock;
@@ -163,11 +159,8 @@ fn map_and_activate(conn: &impl Connection, win: u32) -> X11Result<()> {
 }
 
 /// Finds this process's top-level X11 window with the given `WM_CLASS` (GPUI's `app_id`),
-/// preferring one titled `title`. GPUI's X11 backend does not implement `HasWindowHandle`,
-/// so the main window's id is looked up through the server instead (once, at startup:
-/// GPUI has mapped the window and synchronised with the server by then).
-///
-/// Returns `0` (behave like Wayland: minimize instead of hide) when nothing matches.
+/// preferring one titled `title`. Called once at startup, after GPUI has mapped the window.
+/// Returns `0` (minimize instead of hide, like Wayland) when nothing matches.
 pub fn find_own_x11_window(app_id: &str, title: &str) -> isize {
     match with_short_connection(|conn| search_own_window(conn, app_id, title)) {
         Ok(Some(win)) => {

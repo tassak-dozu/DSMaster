@@ -128,12 +128,13 @@ impl Quat {
             .mul(Self::from_axis_angle([0.0, 0.0, 1.0], roll))
     }
 
-    /// Inverse of [`Quat::from_ypr`]: `(yaw, pitch, roll)` in radians.
+    /// Inverse of [`Quat::from_ypr`]: `(yaw, pitch, roll)` in radians, read from the rotation
+    /// matrix `R` (`world = R · body`).
     pub fn to_ypr(self) -> (f32, f32, f32) {
-        let m = self.to_matrix();
-        let pitch = (-m[1][2]).clamp(-1.0, 1.0).asin();
-        let yaw = m[0][2].atan2(m[2][2]);
-        let roll = m[1][0].atan2(m[1][1]);
+        let Self { w, x, y, z } = self;
+        let yaw = (2.0 * (x * z + w * y)).atan2(1.0 - 2.0 * (x * x + y * y));
+        let pitch = (2.0 * (w * x - y * z)).clamp(-1.0, 1.0).asin();
+        let roll = (2.0 * (x * y + w * z)).atan2(1.0 - 2.0 * (x * x + z * z));
         (yaw, pitch, roll)
     }
 
@@ -178,28 +179,6 @@ impl Quat {
         let q = [self.x, self.y, self.z];
         let t = scale(cross(q, v), 2.0);
         add(add(v, scale(t, self.w)), cross(q, t))
-    }
-
-    /// Row-major rotation matrix `R` with `world = R · body`.
-    pub fn to_matrix(self) -> [[f32; 3]; 3] {
-        let Self { w, x, y, z } = self;
-        [
-            [
-                1.0 - 2.0 * (y * y + z * z),
-                2.0 * (x * y - w * z),
-                2.0 * (x * z + w * y),
-            ],
-            [
-                2.0 * (x * y + w * z),
-                1.0 - 2.0 * (x * x + z * z),
-                2.0 * (y * z - w * x),
-            ],
-            [
-                2.0 * (x * z - w * y),
-                2.0 * (y * z + w * x),
-                1.0 - 2.0 * (x * x + y * y),
-            ],
-        ]
     }
 }
 
@@ -271,26 +250,24 @@ pub fn level_from_accel(a: [f32; 3]) -> Option<(f32, f32)> {
 /// Turns consecutive sensor timestamps into integration steps (seconds).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ImuClock {
-    last_ts: Option<u32>,
-    last_wall: Option<Instant>,
+    /// Sensor timestamp and wall time of the previous report.
+    last: Option<(u32, Instant)>,
 }
 
 impl ImuClock {
     /// Seconds since the previous report. Prefers the controller's sensor clock (immune to
     /// OS/USB delivery jitter); falls back to wall time if the timestamp is stuck or jumps.
     pub fn step(&mut self, sensor_ts: u32, now: Instant) -> f32 {
-        let wall_dt = self
-            .last_wall
-            .map(|t| now.saturating_duration_since(t).as_secs_f32());
-        let ts_dt = self
-            .last_ts
-            .map(|t| sensor_ts.wrapping_sub(t) as f32 / SENSOR_TICKS_PER_SEC);
-        self.last_ts = Some(sensor_ts);
-        self.last_wall = Some(now);
-        match (ts_dt, wall_dt) {
-            (Some(dt), _) if dt > 0.0 && dt <= MAX_DT_SECS => dt,
-            (_, Some(dt)) => dt.min(MAX_DT_SECS),
-            _ => 0.0,
+        let Some((last_ts, last_wall)) = self.last.replace((sensor_ts, now)) else {
+            return 0.0;
+        };
+        let ts_dt = sensor_ts.wrapping_sub(last_ts) as f32 / SENSOR_TICKS_PER_SEC;
+        if ts_dt > 0.0 && ts_dt <= MAX_DT_SECS {
+            ts_dt
+        } else {
+            now.saturating_duration_since(last_wall)
+                .as_secs_f32()
+                .min(MAX_DT_SECS)
         }
     }
 }
@@ -491,16 +468,6 @@ mod tests {
         assert!(approx(v[0], 0.0, 1e-5) && approx(v[2], -1.0, 1e-5), "{v:?}");
         let id = q.mul(q.conj());
         assert!(approx(id.w, 1.0, 1e-6));
-        let m = q.to_matrix();
-        let mv = [
-            m[0][0] * 1.0 + m[0][1] * 2.0 + m[0][2] * 3.0,
-            m[1][0] * 1.0 + m[1][1] * 2.0 + m[1][2] * 3.0,
-            m[2][0] * 1.0 + m[2][1] * 2.0 + m[2][2] * 3.0,
-        ];
-        let rv = q.rotate([1.0, 2.0, 3.0]);
-        for i in 0..3 {
-            assert!(approx(mv[i], rv[i], 1e-5));
-        }
     }
 
     #[test]

@@ -233,9 +233,12 @@ fn worker_thread(state: &Mutex<MicState>, cmd_tx: &Sender<Cmd>, cmd_rx: &Receive
             let result = run_pactl(&["get-source-mute", DEFAULT_SOURCE]);
             let muted = result.as_deref().and_then(parse_mute);
             if result.is_none() && available {
-                info!("Could not query the default microphone via pactl; mic mute sync paused");
+                info!(
+                    "Cannot read the system microphone's mute state (is PulseAudio/PipeWire \
+                     running and pactl installed?); mic mute sync is paused"
+                );
             } else if result.is_some() && !available {
-                info!("Default microphone mute sync available again");
+                info!("System microphone mute sync is working again");
             }
             available = result.is_some();
             let mut st = state.lock();
@@ -263,7 +266,7 @@ fn pactl_command() -> Command {
 }
 
 /// Runs `pactl` with a timeout; returns stdout on success.
-fn run_pactl(args: &[&str]) -> Option<String> {
+pub(super) fn run_pactl(args: &[&str]) -> Option<String> {
     let mut child = pactl_command()
         .args(args)
         .stdout(Stdio::piped())

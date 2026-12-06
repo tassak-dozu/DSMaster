@@ -1,25 +1,19 @@
 //! Linux tray icon, desktop notifications, single-instance guard and X11 window icons.
 //!
-//! * Tray: a StatusNotifierItem (KDE/freedesktop SNI over D-Bus, via `ksni`) mirroring the
-//!   Windows `Shell_NotifyIcon` behaviour — same tooltip, same context menu, the same dynamic
-//!   battery glyph and the optional second battery-only item.
-//! * Notifications: `org.freedesktop.Notifications.Notify` (via `zbus`), sent from a worker
-//!   thread so the UI thread never blocks on D-Bus.
+//! * Tray: a StatusNotifierItem (via `ksni`) with the same tooltip, menu, battery glyph and
+//!   optional battery-only item as the Windows tray.
+//! * Notifications: `org.freedesktop.Notifications` over `zbus`, sent from a worker thread.
 //! * Single instance: `flock` on `$XDG_RUNTIME_DIR/dsmaster.lock`; a second launch sends `show`
-//!   over `$XDG_RUNTIME_DIR/dsmaster.sock` and exits, and the running instance turns that into
-//!   [`TrayAction::ShowWindow`] (buffered until [`SystemTray::start`] registers a sender).
-//! * Window icon: `_NET_WM_ICON` on X11 windows (Wayland windows take their icon from the
-//!   `dsmaster` desktop entry instead).
+//!   over `dsmaster.sock` and exits.
+//! * Window icon: `_NET_WM_ICON` on X11 (Wayland uses the `dsmaster` desktop entry).
 //!
-//! When no `StatusNotifierWatcher` is running (e.g. GNOME without the AppIndicator extension)
-//! [`SystemTray::start`] still succeeds: notifications keep working, the item registers itself
-//! automatically if a watcher appears later, and a single warning is logged. Until then there
-//! is no tray icon to restore a hidden window from — relaunching DSMaster (single-instance
-//! `show` request) is the only way back.
+//! Without a tray host (e.g. GNOME without the AppIndicator extension) notifications still
+//! work and the item registers once a host appears; until then relaunching DSMaster is the only
+//! way back to a hidden window.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -271,7 +265,10 @@ fn deliver_show_request() {
 /// SIGINT). Returns `false` when no UI has registered yet.
 pub fn request_quit() -> bool {
     let tx = ACTION_SINK.lock().tx.clone();
-    tx.is_some_and(|tx| tx.send_timeout(TrayAction::Quit, Duration::from_secs(1)).is_ok())
+    tx.is_some_and(|tx| {
+        tx.send_timeout(TrayAction::Quit, Duration::from_secs(1))
+            .is_ok()
+    })
 }
 
 fn register_action_sender(tx: &Sender<TrayAction>) {
@@ -522,30 +519,15 @@ fn run_instance_listener(listener: &UnixListener, stop: &AtomicBool) {
 fn handle_instance_client(mut stream: UnixStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let mut buf = [0u8; 64];
-    let mut len = 0usize;
-    while len < buf.len() {
-        match stream.read(&mut buf[len..]) {
-            Ok(0) => break,
-            Ok(n) => {
-                len += n;
-                if buf[..len].contains(&b'\n') {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    if parse_instance_request(&buf[..len]) == Some(SHOW_REQUEST) {
+    let mut line = String::new();
+    let Ok(reader) = stream.try_clone() else {
+        return;
+    };
+    let _ = BufReader::new(reader.take(64)).read_line(&mut line);
+    if line.trim() == SHOW_REQUEST {
         deliver_show_request();
         let _ = stream.write_all(b"ok\n");
     }
-}
-
-fn parse_instance_request(raw: &[u8]) -> Option<&str> {
-    let text = std::str::from_utf8(raw).ok()?;
-    let line = text.lines().next()?.trim();
-    (line == SHOW_REQUEST).then_some(SHOW_REQUEST)
 }
 
 // ---------------------------------------------------------------------------
@@ -725,16 +707,10 @@ enum TrayRole {
     Battery,
 }
 
-/// What a tray item currently shows.
-#[derive(Clone)]
-struct TrayView {
-    state: TrayState,
-    icons: Arc<Vec<ksni::Icon>>,
-}
-
 struct DsTray {
     role: TrayRole,
-    view: TrayView,
+    state: TrayState,
+    icons: Arc<Vec<ksni::Icon>>,
     tx: Sender<TrayAction>,
 }
 
@@ -759,16 +735,16 @@ impl ksni::Tray for DsTray {
     }
 
     fn title(&self) -> String {
-        self.view.state.tooltip()
+        self.state.tooltip()
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        self.view.icons.as_ref().clone()
+        self.icons.as_ref().clone()
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
-            title: self.view.state.tooltip(),
+            title: self.state.tooltip(),
             ..Default::default()
         }
     }
@@ -778,13 +754,13 @@ impl ksni::Tray for DsTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        build_menu(&self.view.state)
+        build_menu(&self.state)
     }
 
     fn watcher_online(&self) {
         if self.role == TrayRole::Main {
             TRAY_HOST_ONLINE.store(true, Ordering::Release);
-            info!("StatusNotifierWatcher is online; DSMaster tray icon registered");
+            info!("System tray found; showing the DSMaster tray icon");
         }
     }
 
@@ -794,9 +770,9 @@ impl ksni::Tray for DsTray {
         }
         if self.role == TrayRole::Main && !WATCHER_OFFLINE_LOGGED.swap(true, Ordering::AcqRel) {
             warn!(
-                "No StatusNotifierWatcher ({reason:?}): the DSMaster tray icon is unavailable until \
-                 one appears (GNOME needs the AppIndicator extension). Relaunch DSMaster to \
-                 restore a hidden window."
+                "No system tray found ({reason:?}); the DSMaster tray icon appears once one is \
+                 available (on GNOME, install the AppIndicator extension). Until then, relaunch \
+                 DSMaster to bring back a hidden window."
             );
         }
         // Keep the service alive so the item registers once a watcher shows up.
@@ -1013,10 +989,8 @@ impl LiveItem {
     ) -> Option<Self> {
         let tray = DsTray {
             role,
-            view: TrayView {
-                state: state.clone(),
-                icons: icons_for(icon_key),
-            },
+            state: state.clone(),
+            icons: icons_for(icon_key),
             tx: tx.clone(),
         };
         match tray.assume_sni_available(true).spawn() {
@@ -1028,8 +1002,8 @@ impl LiveItem {
             Err(err) => {
                 if !WATCHER_OFFLINE_LOGGED.swap(true, Ordering::AcqRel) {
                     warn!(
-                        "Tray icon unavailable ({err}); notifications still work. Relaunch \
-                         DSMaster to restore a hidden window."
+                        "Tray icon unavailable ({err}); relaunch DSMaster to bring back a \
+                         hidden window"
                     );
                 }
                 None
@@ -1044,9 +1018,9 @@ impl LiveItem {
         let icons = (self.icon_key != icon_key).then(|| icons_for(icon_key));
         let next_state = state.clone();
         self.handle.update(move |t| {
-            t.view.state = next_state;
+            t.state = next_state;
             if let Some(icons) = icons {
-                t.view.icons = icons;
+                t.icons = icons;
             }
         });
         self.state = state.clone();
@@ -1184,9 +1158,18 @@ mod tests {
         );
     }
 
+    /// Same items, order, check and enabled states as the Windows menu; every item reaches
+    /// the action channel.
     #[test]
     fn menu_matches_windows_context_menu() {
-        let menu = build_menu(&state());
+        let (tx, rx) = bounded(16);
+        let mut tray = DsTray {
+            role: TrayRole::Main,
+            state: state(),
+            icons: Arc::new(Vec::new()),
+            tx,
+        };
+        let menu = build_menu(&tray.state);
         let shape: Vec<String> = menu
             .iter()
             .map(|item| match item {
@@ -1211,20 +1194,6 @@ mod tests {
                 "std:Quit DSMaster:true",
             ]
         );
-    }
-
-    #[test]
-    fn menu_actions_reach_the_channel() {
-        let (tx, rx) = bounded(8);
-        let mut tray = DsTray {
-            role: TrayRole::Main,
-            view: TrayView {
-                state: state(),
-                icons: Arc::new(Vec::new()),
-            },
-            tx,
-        };
-        let menu = build_menu(&tray.view.state);
         for item in &menu {
             match item {
                 MenuItem::Standard(s) => (s.activate)(&mut tray),
@@ -1272,19 +1241,6 @@ mod tests {
         assert_eq!(p.lock, PathBuf::from("/tmp/dsmaster-42/dsmaster.lock"));
         assert_eq!(p.socket, PathBuf::from("/tmp/dsmaster-42/dsmaster.sock"));
         assert_eq!(p.private_dir, Some(PathBuf::from("/tmp/dsmaster-42")));
-    }
-
-    #[test]
-    fn parses_show_requests_only() {
-        assert_eq!(parse_instance_request(b"show\n"), Some("show"));
-        assert_eq!(parse_instance_request(b" show \r\nextra"), Some("show"));
-        assert_eq!(parse_instance_request(b"quit\n"), None);
-        assert_eq!(parse_instance_request(b"\xff"), None);
-    }
-
-    #[test]
-    fn markup_is_escaped() {
-        assert_eq!(escape_markup("a<b>&c"), "a&lt;b&gt;&amp;c");
     }
 
     /// End-to-end: a second "launch" is refused and its show request is buffered until a

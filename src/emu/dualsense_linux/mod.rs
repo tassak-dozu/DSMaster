@@ -27,6 +27,8 @@ use self::uhid::{
 use crate::emu::audio_device::{PulseEndpoints, PulseEndpointsConfig, SharedAudioBridge};
 use crate::emu::mapping::merge_parsed_output;
 use crate::emu::vigem::sys;
+/// `phys` of every DSMaster virtual device (lets enumeration / cloaking skip them).
+pub(crate) use crate::hid::enumerate::sys::VIRTUAL_PHYS;
 use crate::hid::enumerate::{register_virtual_serial, unregister_virtual_serial};
 use crate::protocol::constants::{
     DS_FEATURE_REPORT_CALIBRATION, DS_INPUT_REPORT_USB, DS_INPUT_REPORT_USB_SIZE,
@@ -38,9 +40,6 @@ use crate::protocol::features::{
     build_calibration_feature_05, build_firmware_feature_20, build_pairing_feature_09,
 };
 use crate::protocol::output::{ParsedOutputReport, parse_usb_output_report};
-
-/// `phys` of every DSMaster UHID device (lets enumeration / cloaking skip them).
-pub(crate) const VIRTUAL_PHYS: &str = "dsmaster-virtual";
 
 /// HID name the kernel reports for a USB DualSense.
 const DUALSENSE_HID_NAME: &str = "Sony Interactive Entertainment DualSense Wireless Controller";
@@ -245,8 +244,8 @@ impl UsbipDualSenseTarget {
     pub fn spawn(config: VirtualDualSenseConfig) -> Result<Self, String> {
         if !is_usbip_win2_installed() {
             return Err(format!(
-                "{} is not accessible; load the `uhid` module and install DSMaster's udev rules \
-                 to enable Virtual DualSense",
+                "Virtual DualSense needs access to {}: load the `uhid` module and install \
+                 DSMaster's udev rules",
                 uhid::UHID_PATH
             ));
         }
@@ -323,18 +322,6 @@ impl UsbipDualSenseTarget {
     #[inline]
     pub fn poll_feedback(&mut self) -> Option<ParsedOutputReport> {
         self.feedback.lock().take()
-    }
-
-    /// Returns the virtual serial tag exposed by this target.
-    #[allow(dead_code)]
-    pub fn serial_tag(&self) -> &str {
-        &self.serial_tag
-    }
-
-    /// Returns `true` if this target exposes PipeWire/PulseAudio endpoints.
-    #[allow(dead_code)]
-    pub fn has_audio(&self) -> bool {
-        self.audio.is_some()
     }
 }
 

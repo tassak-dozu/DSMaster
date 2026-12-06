@@ -1,37 +1,31 @@
-//! Small, allocation-free wrappers around the raw Linux syscalls used by the HID transport,
-//! hot-plug monitor and evdev cloak: `ioctl` request encoding, `eventfd` wake-ups, `poll`,
-//! and `inotify` event decoding.
+//! Thin wrappers around the raw Linux syscalls used by the HID transport, hot-plug monitor
+//! and evdev cloak: `ioctl` request encoding, `poll`, `eventfd` and `inotify`.
 
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-// ---------------------------------------------------------------------------------------------
-// ioctl request encoding (asm-generic layout, used by x86, x86_64, arm, aarch64 and riscv).
-// ---------------------------------------------------------------------------------------------
-
-const IOC_NRBITS: u32 = 8;
-const IOC_TYPEBITS: u32 = 8;
-const IOC_SIZEBITS: u32 = 14;
-const IOC_NRSHIFT: u32 = 0;
-const IOC_TYPESHIFT: u32 = IOC_NRSHIFT + IOC_NRBITS;
-const IOC_SIZESHIFT: u32 = IOC_TYPESHIFT + IOC_TYPEBITS;
-const IOC_DIRSHIFT: u32 = IOC_SIZESHIFT + IOC_SIZEBITS;
+// ioctl request encoding (asm-generic layout: x86, x86_64, arm, aarch64, riscv).
+const IOC_TYPESHIFT: u32 = 8;
+const IOC_SIZESHIFT: u32 = 16;
+const IOC_DIRSHIFT: u32 = 30;
 
 pub(crate) const IOC_WRITE: u32 = 1;
 pub(crate) const IOC_READ: u32 = 2;
 
 /// Largest payload size encodable in an ioctl request number (14 bits).
-pub(crate) const IOC_SIZE_MAX: usize = (1 << IOC_SIZEBITS) - 1;
+pub(crate) const IOC_SIZE_MAX: usize = (1 << 14) - 1;
 
 /// Equivalent of the kernel's `_IOC(dir, type, nr, size)` macro.
 pub(crate) const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> u32 {
     (dir << IOC_DIRSHIFT)
         | ((ty as u32) << IOC_TYPESHIFT)
-        | ((nr as u32) << IOC_NRSHIFT)
+        | (nr as u32)
         | (((size & IOC_SIZE_MAX) as u32) << IOC_SIZESHIFT)
 }
 
@@ -51,10 +45,6 @@ pub(crate) const fn hidiocgfeature(len: usize) -> u32 {
 
 /// `EVIOCGRAB` = `_IOW('E', 0x90, int)`.
 pub(crate) const EVIOCGRAB: u32 = ioc(IOC_WRITE, b'E', 0x90, size_of::<libc::c_int>());
-
-// ---------------------------------------------------------------------------------------------
-// errno helpers
-// ---------------------------------------------------------------------------------------------
 
 #[inline]
 pub(crate) fn errno() -> i32 {
@@ -77,15 +67,19 @@ pub(crate) fn path_cstring(path: &Path) -> io::Result<CString> {
         .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
 }
 
-/// Opens `path` with raw `open(2)` flags (always adding `O_CLOEXEC`).
-pub(crate) fn open_raw(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {
-    let c = path_cstring(path)?;
-    let fd = unsafe { libc::open(c.as_ptr(), flags | libc::O_CLOEXEC) };
+/// Wraps the return value of an fd-creating syscall.
+fn owned_fd(fd: libc::c_int) -> io::Result<OwnedFd> {
     if fd < 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
+}
+
+/// Opens `path` with raw `open(2)` flags (always adding `O_CLOEXEC`).
+pub(crate) fn open_raw(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {
+    let c = path_cstring(path)?;
+    owned_fd(unsafe { libc::open(c.as_ptr(), flags | libc::O_CLOEXEC) })
 }
 
 /// `access(2)` with `R_OK | W_OK`: honours POSIX ACLs such as udev's `uaccess` grants.
@@ -97,7 +91,7 @@ pub(crate) fn is_read_writable(path: &Path) -> bool {
 
 /// Remaining milliseconds until `deadline` (`None` = infinite) as a `poll(2)` timeout.
 #[inline]
-pub(crate) fn remaining_poll_ms(deadline: Option<Instant>) -> libc::c_int {
+fn remaining_poll_ms(deadline: Option<Instant>) -> libc::c_int {
     match deadline {
         None => -1,
         Some(d) => {
@@ -143,25 +137,13 @@ pub(crate) fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// eventfd
-// ---------------------------------------------------------------------------------------------
-
-/// Non-blocking `eventfd` used as a level-triggered wake-up / cancellation signal.
-///
-/// [`EventFd::signal`] increments the counter; the counter is never drained by
-/// [`EventFd::is_signaled`], so once signalled it stays readable — the same semantics as a
-/// Win32 manual-reset event that is never reset.
+/// Non-blocking `eventfd` used as a stop / cancellation signal. It is never drained, so once
+/// signalled it stays readable (like a Win32 manual-reset event that is never reset).
 pub(crate) struct EventFd(OwnedFd);
 
 impl EventFd {
     pub(crate) fn new() -> io::Result<Self> {
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if fd < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
-        }
+        owned_fd(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) }).map(Self)
     }
 
     #[inline]
@@ -177,38 +159,51 @@ impl EventFd {
         };
     }
 
-    /// Non-destructive check (does not consume the signal).
-    #[allow(dead_code)]
-    pub(crate) fn is_signaled(&self) -> bool {
-        let mut fds = [pollfd(self.0.as_raw_fd(), libc::POLLIN)];
-        unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) > 0 && (fds[0].revents & libc::POLLIN) != 0 }
-    }
-
-    /// Drains the counter (used for edge-style wake-ups such as "re-scan now").
-    #[allow(dead_code)]
-    pub(crate) fn drain(&self) {
-        let mut v: u64 = 0;
-        let _ = unsafe {
-            libc::read(
-                self.0.as_raw_fd(),
-                (&mut v as *mut u64).cast::<libc::c_void>(),
-                size_of::<u64>(),
-            )
-        };
-    }
-
     #[inline]
     pub(crate) fn raw(&self) -> RawFd {
         self.0.as_raw_fd()
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// inotify
-// ---------------------------------------------------------------------------------------------
+/// Background thread that is stopped (its [`EventFd`] signalled) and joined on drop.
+pub(crate) struct StoppableThread {
+    stop: Arc<EventFd>,
+    thread: Option<JoinHandle<()>>,
+}
 
-/// Non-blocking inotify instance.
-pub(crate) struct Inotify(OwnedFd);
+impl StoppableThread {
+    /// Spawns `body`, which must return once the passed stop signal becomes readable.
+    pub(crate) fn spawn(
+        name: &str,
+        body: impl FnOnce(&EventFd) + Send + 'static,
+    ) -> io::Result<Self> {
+        let stop = Arc::new(EventFd::new()?);
+        let stop_c = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || body(&stop_c))?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for StoppableThread {
+    fn drop(&mut self) {
+        self.stop.signal();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Non-blocking inotify instance watching one directory for entries being created, deleted
+/// or having their attributes (e.g. udev ACLs) changed.
+pub(crate) struct Inotify {
+    fd: OwnedFd,
+    buf: Box<InotifyBuf>,
+}
 
 /// One decoded inotify event (`name` borrows the read buffer).
 pub(crate) struct InotifyEvent<'a> {
@@ -218,63 +213,50 @@ pub(crate) struct InotifyEvent<'a> {
 
 /// 8-byte aligned read buffer large enough for many `struct inotify_event` records.
 #[repr(C, align(8))]
-pub(crate) struct InotifyBuf(pub [u8; 4096]);
-
-impl InotifyBuf {
-    pub(crate) fn new() -> Self {
-        Self([0u8; 4096])
-    }
-}
+struct InotifyBuf([u8; 4096]);
 
 impl Inotify {
-    pub(crate) fn new() -> io::Result<Self> {
-        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        if fd < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    pub(crate) fn watch_dir(dir: &Path) -> io::Result<Self> {
+        let fd = owned_fd(unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) })?;
+        let c = path_cstring(dir)?;
+        let mask = libc::IN_CREATE | libc::IN_ATTRIB | libc::IN_DELETE;
+        if unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c.as_ptr(), mask) } < 0 {
+            return Err(io::Error::last_os_error());
         }
-    }
-
-    pub(crate) fn add_watch(&self, path: &Path, mask: u32) -> io::Result<i32> {
-        let c = path_cstring(path)?;
-        let wd = unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), c.as_ptr(), mask) };
-        if wd < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(wd)
-        }
+        Ok(Self {
+            fd,
+            buf: Box::new(InotifyBuf([0; 4096])),
+        })
     }
 
     #[inline]
     pub(crate) fn raw(&self) -> RawFd {
-        self.0.as_raw_fd()
+        self.fd.as_raw_fd()
     }
 
     /// Reads all queued events (non-blocking) and invokes `f` for each one.
-    pub(crate) fn drain_events(&self, buf: &mut InotifyBuf, mut f: impl FnMut(InotifyEvent<'_>)) {
+    pub(crate) fn drain_events(&mut self, mut f: impl FnMut(InotifyEvent<'_>)) {
+        let buf = &mut self.buf.0;
         loop {
             let n = unsafe {
                 libc::read(
-                    self.0.as_raw_fd(),
-                    buf.0.as_mut_ptr().cast::<libc::c_void>(),
-                    buf.0.len(),
+                    self.fd.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
                 )
             };
             if n <= 0 {
                 // EAGAIN (queue empty) or EINTR; both just end this drain pass.
                 return;
             }
-            for ev in parse_inotify_events(&buf.0[..n as usize]) {
-                f(ev);
-            }
+            parse_inotify_events(&buf[..n as usize]).for_each(&mut f);
         }
     }
 }
 
 /// Decodes a packed sequence of `struct inotify_event { int wd; u32 mask; u32 cookie;
 /// u32 len; char name[len]; }` records. Truncated trailing records are ignored.
-pub(crate) fn parse_inotify_events(data: &[u8]) -> impl Iterator<Item = InotifyEvent<'_>> {
+fn parse_inotify_events(data: &[u8]) -> impl Iterator<Item = InotifyEvent<'_>> {
     const HDR: usize = 16;
     let mut off = 0usize;
     std::iter::from_fn(move || {
@@ -344,17 +326,6 @@ mod tests {
                 (libc::IN_ATTRIB, Vec::new()),
             ]
         );
-    }
-
-    #[test]
-    fn eventfd_stays_signaled_until_drained() {
-        let efd = EventFd::new().unwrap();
-        assert!(!efd.is_signaled());
-        efd.signal();
-        assert!(efd.is_signaled());
-        assert!(efd.is_signaled(), "check must not consume the signal");
-        efd.drain();
-        assert!(!efd.is_signaled());
     }
 
     #[test]

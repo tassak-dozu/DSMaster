@@ -35,8 +35,6 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use parking_lot::{Condvar, Mutex};
 use tracing::{debug, info, trace, warn};
 
-#[allow(unused_imports)]
-pub(crate) use super::audio_bridge::db_q8_to_linear;
 pub use super::audio_bridge::{SharedAudioBridge, VirtualAudioMode};
 
 /// User-visible name of both endpoints.
@@ -154,11 +152,6 @@ fn parse_short_index(listing: &str, name: &str) -> Option<u32> {
     })
 }
 
-/// Returns `true` if `listing` (`pactl list short ...`) contains an object called `name`.
-fn listing_has_name(listing: &str, name: &str) -> bool {
-    parse_short_index(listing, name).is_some()
-}
-
 /// One client stream from `pactl list sink-inputs` / `source-outputs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StreamInfo {
@@ -234,12 +227,6 @@ fn process_comm(pid: u32) -> Option<String> {
         .map(|s| s.trim().to_owned())
 }
 
-/// Startup sweep: unloads virtual audio modules left behind by a DSMaster process that was
-/// killed before it could clean up. Spawns `pactl`, so call it off the UI thread.
-pub fn cleanup_stale_endpoints() {
-    remove_stale_modules();
-}
-
 /// Blocks for at most `timeout` until every virtual audio instance has unloaded its modules
 /// (teardown runs on detached workers so the controller loop never waits). Call at exit.
 pub fn wait_for_teardown(timeout: Duration) {
@@ -253,8 +240,10 @@ pub fn wait_for_teardown(timeout: Duration) {
     }
 }
 
-/// Unloads DSMaster modules whose owning process no longer exists.
-fn remove_stale_modules() {
+/// Unloads virtual audio modules left behind by a DSMaster process that was killed before it
+/// could clean up (run at startup and before loading new modules). Spawns `pactl`, so call it
+/// off the UI thread.
+pub fn cleanup_stale_endpoints() {
     let Ok(listing) = pactl(&["list", "short", "modules"]) else {
         return;
     };
@@ -287,7 +276,7 @@ fn unique_name(listing: &str, base: &str, taken: impl Fn(&str) -> bool) -> Strin
                 format!("{base}_{n}")
             }
         })
-        .find(|candidate| !listing_has_name(listing, candidate) && !taken(candidate))
+        .find(|candidate| parse_short_index(listing, candidate).is_none() && !taken(candidate))
         .unwrap_or_else(|| base.to_owned())
 }
 
@@ -424,6 +413,31 @@ fn mic_fifo_path(source_name: &str) -> PathBuf {
     dir.join(format!("{source_name}.fifo"))
 }
 
+/// Removes the mic FIFO at `path` (never anything that is not a FIFO).
+fn remove_fifo(path: &Path) {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_fifo()) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Reserves a name starting with `base` and loads the module built by `args(name)`; the name
+/// is released again if loading fails.
+fn load_named(
+    base: &str,
+    is_sink: bool,
+    owner: &Arc<Lifecycle>,
+    args: impl FnOnce(&str) -> Vec<String>,
+) -> Result<(u32, String), String> {
+    let name = reserve_name(base, is_sink, owner)?;
+    match load_module(&args(&name)) {
+        Ok(idx) => Ok((idx, name)),
+        Err(e) => {
+            release_name(&name);
+            Err(e)
+        }
+    }
+}
+
 /// Loaded server-side modules.
 #[derive(Debug, Default)]
 struct LoadedModules {
@@ -435,38 +449,29 @@ impl LoadedModules {
     fn load(cfg: PulseEndpointsConfig, owner: &Arc<Lifecycle>) -> Result<Self, String> {
         let mut loaded = Self::default();
         if cfg.speaker_channels > 0 {
-            let name = reserve_name(SPEAKER_NAME_BASE, true, owner)?;
-            let args = vec![
-                "module-null-sink".to_owned(),
-                format!("sink_name={name}"),
-                properties_arg("sink_properties", SINK_EXTRA_PROPS),
-                "format=s16le".to_owned(),
-                format!("rate={SAMPLE_RATE}"),
-                format!("channels={}", cfg.speaker_channels),
-                format!("channel_map={}", channel_map(cfg.speaker_channels)),
-            ];
-            match load_module(&args) {
-                Ok(idx) => loaded.speaker = Some((idx, name)),
-                Err(e) => {
-                    release_name(&name);
-                    return Err(e);
-                }
-            }
+            loaded.speaker = Some(load_named(SPEAKER_NAME_BASE, true, owner, |name| {
+                vec![
+                    "module-null-sink".to_owned(),
+                    format!("sink_name={name}"),
+                    properties_arg("sink_properties", SINK_EXTRA_PROPS),
+                    "format=s16le".to_owned(),
+                    format!("rate={SAMPLE_RATE}"),
+                    format!("channels={}", cfg.speaker_channels),
+                    format!("channel_map={}", channel_map(cfg.speaker_channels)),
+                ]
+            })?);
         }
         if cfg.mic_channels > 0 {
-            let result = (|| {
-                let name = reserve_name(MIC_NAME_BASE, false, owner)?;
-                let fifo = mic_fifo_path(&name);
-                if fs::symlink_metadata(&fifo).is_ok_and(|m| m.file_type().is_fifo()) {
-                    let _ = fs::remove_file(&fifo);
-                }
+            let mic = load_named(MIC_NAME_BASE, false, owner, |name| {
+                let fifo = mic_fifo_path(name);
+                remove_fifo(&fifo);
                 let file = fifo.to_string_lossy();
                 let file_arg = if file.contains(char::is_whitespace) {
                     format!("file=\"{file}\"")
                 } else {
                     format!("file={file}")
                 };
-                let args = vec![
+                vec![
                     "module-pipe-source".to_owned(),
                     format!("source_name={name}"),
                     file_arg,
@@ -475,15 +480,13 @@ impl LoadedModules {
                     format!("rate={SAMPLE_RATE}"),
                     format!("channels={}", cfg.mic_channels),
                     format!("channel_map={}", channel_map(cfg.mic_channels)),
-                ];
-                load_module(&args)
-                    .map(|idx| (idx, name.clone(), fifo))
-                    .inspect_err(|_| {
-                        release_name(&name);
-                    })
-            })();
-            match result {
-                Ok(mic) => loaded.mic = Some(mic),
+                ]
+            });
+            match mic {
+                Ok((idx, name)) => {
+                    let fifo = mic_fifo_path(&name);
+                    loaded.mic = Some((idx, name, fifo));
+                }
                 Err(e) => {
                     loaded.unload();
                     return Err(e);
@@ -500,9 +503,7 @@ impl LoadedModules {
         }
         if let Some((idx, name, fifo)) = self.mic.take() {
             unload_module(idx);
-            if fs::symlink_metadata(&fifo).is_ok_and(|m| m.file_type().is_fifo()) {
-                let _ = fs::remove_file(&fifo);
-            }
+            remove_fifo(&fifo);
             release_name(&name);
         }
     }
@@ -511,23 +512,30 @@ impl LoadedModules {
     /// `None` if the server could not be queried or a module disappeared.
     fn query_open(&self) -> Option<(bool, bool)> {
         let speaker_open = match &self.speaker {
-            Some((_, name)) => {
-                let idx = parse_short_index(&pactl(&["list", "short", "sinks"]).ok()?, name)?;
-                let inputs = pactl(&["list", "sink-inputs"]).ok()?;
-                has_active_stream(&parse_streams(&inputs, "Sink Input #", "Sink:"), idx)
-            }
+            Some((_, name)) => stream_attached(name, true)?,
             None => false,
         };
         let mic_open = match &self.mic {
-            Some((_, name, _)) => {
-                let idx = parse_short_index(&pactl(&["list", "short", "sources"]).ok()?, name)?;
-                let outputs = pactl(&["list", "source-outputs"]).ok()?;
-                has_active_stream(&parse_streams(&outputs, "Source Output #", "Source:"), idx)
-            }
+            Some((_, name, _)) => stream_attached(name, false)?,
             None => false,
         };
         Some((speaker_open, mic_open))
     }
+}
+
+/// Whether an active client stream is attached to the sink (`is_sink`) or source `name`.
+fn stream_attached(name: &str, is_sink: bool) -> Option<bool> {
+    let (kind, streams, header, field) = if is_sink {
+        ("sinks", "sink-inputs", "Sink Input #", "Sink:")
+    } else {
+        ("sources", "source-outputs", "Source Output #", "Source:")
+    };
+    let idx = parse_short_index(&pactl(&["list", "short", kind]).ok()?, name)?;
+    let listing = pactl(&["list", streams]).ok()?;
+    Some(has_active_stream(
+        &parse_streams(&listing, header, field),
+        idx,
+    ))
 }
 
 // ---- Speaker monitor capture ----
@@ -847,7 +855,7 @@ fn worker(
     if life.is_stopped() {
         return;
     }
-    remove_stale_modules();
+    cleanup_stale_endpoints();
     let mut modules = match LoadedModules::load(cfg, &life) {
         Ok(m) => m,
         Err(e) => {
@@ -940,11 +948,17 @@ impl PulseEndpoints {
     ) -> Result<Self, String> {
         if find_in_path("pactl").is_none() {
             return Err(
-                "`pactl` not found: install PulseAudio utilities / pipewire-pulseaudio".to_owned(),
+                "`pactl` is not installed: install your distribution's PulseAudio \
+                        utilities (e.g. pulseaudio-utils)"
+                    .to_owned(),
             );
         }
         if cfg.speaker_channels > 0 && find_in_path("parec").is_none() {
-            return Err("`parec` not found: install PulseAudio utilities".to_owned());
+            return Err(
+                "`parec` is not installed: install your distribution's PulseAudio \
+                        utilities (e.g. pulseaudio-utils)"
+                    .to_owned(),
+            );
         }
         let (ctl_tx, ctl_rx) = unbounded();
         let sub_slot: ChildSlot = Arc::new(Mutex::new(None));

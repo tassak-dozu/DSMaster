@@ -1,25 +1,27 @@
 //! Live end-to-end checks against the running kernel / sound server. Ignored by default;
-//! run with `cargo test emu::vigem::live_tests -- --ignored --nocapture --test-threads=1`.
+//! run with `cargo test emu::vigem::live_tests -- --ignored --test-threads=1`.
 //!
 //! They need writable `/dev/uinput` + `/dev/uhid`, `hid-playstation`, and a PulseAudio or
 //! PipeWire-pulse server. Every created device / module is removed again when a test ends.
 
 use std::fs;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::sys::{self, IOC_READ, IOC_WRITE, ioc, ioctl_ptr, read_record, write_record};
-use super::x360::{
-    EV_ABS, EV_FF, EV_KEY, InputEvent, XPAD_NAME, Xbox360Target, input_event, rumble_effect,
+use super::sys::{
+    self, EV_KEY, IOC_READ, IOC_WRITE, InputEvent, input_event, input_event_bytes, ioc, ioctl_ptr,
+    read_record, write_record,
 };
+use super::x360::{EV_ABS, EV_FF, XPAD_NAME, Xbox360Target, rumble_effect};
 use super::{VigemClient, ds4::DualShock4Target};
 use crate::emu::VirtualController;
 use crate::emu::audio_device::{SharedAudioBridge, VirtualAudioDevice, VirtualAudioMode};
+use crate::emu::dualsense::VIRTUAL_PHYS;
 use crate::emu::dualsense::{UsbipDualSenseTarget, VirtualDualSenseConfig};
 use crate::emu::mapping::{XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_DPAD_DOWN};
 use crate::emu::vigem::ioctl::XusbReport;
@@ -90,15 +92,26 @@ fn wait_for<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T>
     }
 }
 
-fn find_input(name: &str, phys: &str) -> Option<ProcInputDev> {
+fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+    wait_for(timeout, || f().then_some(())).is_some()
+}
+
+/// DSMaster virtual xpad devices (a running DSMaster instance may own some too).
+fn virtual_xpads() -> Vec<ProcInputDev> {
     proc_input_devices()
         .into_iter()
-        .find(|d| d.name == name && d.phys == phys)
+        .filter(|d| d.name == XPAD_NAME && d.phys == VIRTUAL_PHYS)
+        .collect()
+}
+
+fn has_event(evs: &[InputEvent], kind: u16, code: u16, value: i32) -> bool {
+    evs.iter()
+        .any(|e| e.type_ == kind && e.code == code && e.value == value)
 }
 
 /// Input devices created by a HID driver for the HID device at `hid_dir` (`hid-playstation`
 /// leaves `phys` empty, so they are matched by their sysfs parent instead).
-fn inputs_under(hid_dir: &std::path::Path) -> Vec<ProcInputDev> {
+fn inputs_under(hid_dir: &Path) -> Vec<ProcInputDev> {
     let base = hid_dir.file_name().unwrap().to_string_lossy().into_owned();
     proc_input_devices()
         .into_iter()
@@ -149,7 +162,7 @@ fn evdev_absinfo(fd: &OwnedFd, code: u16) -> [i32; 6] {
     let mut info = [0i32; 6];
     ioctl_ptr(
         fd.as_raw_fd(),
-        ioc(IOC_READ, b'E', 0x40 + code as u32, 24),
+        ioc(IOC_READ, b'E', 0x40 + u8::try_from(code).unwrap(), 24),
         &mut info,
     )
     .unwrap();
@@ -174,15 +187,8 @@ fn evdev_upload_rumble(fd: &OwnedFd, id: i16, strong: u16, weak: u16, length_ms:
 }
 
 fn evdev_write(fd: &OwnedFd, kind: u16, code: u16, value: i32) {
-    let ev = input_event(kind, code, value);
-    // SAFETY: plain-data struct viewed as bytes.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            (&ev as *const InputEvent).cast::<u8>(),
-            size_of::<InputEvent>(),
-        )
-    };
-    write_record(fd.as_raw_fd(), bytes).expect("evdev write");
+    let event = [input_event(kind, code, value)];
+    write_record(fd.as_raw_fd(), input_event_bytes(&event)).expect("evdev write");
 }
 
 /// `(sysfs dir, bound driver)` of the UHID device with the given IDs and DSMaster's phys.
@@ -192,7 +198,9 @@ fn find_hid_device(vid: u16, pid: u16) -> Option<(PathBuf, Option<String>)> {
         let path = entry.path();
         let uevent = fs::read_to_string(path.join("uevent")).unwrap_or_default();
         if uevent.lines().any(|l| l == want)
-            && uevent.lines().any(|l| l == "HID_PHYS=dsmaster-virtual")
+            && uevent
+                .lines()
+                .any(|l| l == format!("HID_PHYS={VIRTUAL_PHYS}"))
         {
             let driver = fs::read_link(path.join("driver"))
                 .ok()
@@ -201,14 +209,6 @@ fn find_hid_device(vid: u16, pid: u16) -> Option<(PathBuf, Option<String>)> {
         }
     }
     None
-}
-
-fn hidraw_node(hid_dir: &PathBuf) -> Option<String> {
-    let entry = fs::read_dir(hid_dir.join("hidraw"))
-        .ok()?
-        .flatten()
-        .next()?;
-    Some(format!("/dev/{}", entry.file_name().to_string_lossy()))
 }
 
 fn neutral_processed() -> ProcessedInput {
@@ -242,112 +242,65 @@ fn neutral_processed() -> ProcessedInput {
 #[test]
 #[ignore = "live: needs writable /dev/uinput"]
 fn live_x360_uinput_device_input_and_rumble() {
-    let client = VigemClient::connect().expect("uinput accessible");
+    let client = VigemClient::connect().unwrap();
+    let existing: Vec<String> = virtual_xpads().into_iter().map(|d| d.sysfs).collect();
     let mut target = Xbox360Target::new(&client).expect("create x360");
     let dev = wait_for(Duration::from_secs(2), || {
-        find_input(XPAD_NAME, "dsmaster-virtual")
+        virtual_xpads()
+            .into_iter()
+            .find(|d| !existing.contains(&d.sysfs))
     })
     .expect("xpad-like input device listed in /proc/bus/input/devices");
-    println!("x360: /proc/bus/input/devices entry: {dev:?}");
-    println!(
-        "x360: sysfs dir via UI_GET_SYSNAME: {:?}",
-        target.sys_input_dir()
-    );
-    let node = dev.event_node().expect("event handler");
-    let fd = open_evdev(&node);
+    let fd = open_evdev(&dev.event_node().expect("event handler"));
     assert_eq!(evdev_name(&fd), XPAD_NAME);
     assert_eq!(evdev_id(&fd), [0x0003, 0x045E, 0x028E, 0x0110]);
     assert_eq!(evdev_absinfo(&fd, 0x00)[1..5], [-32768, 32767, 16, 128]);
     assert_eq!(evdev_absinfo(&fd, 0x02)[1..5], [0, 255, 0, 0]);
     assert_eq!(evdev_absinfo(&fd, 0x10)[1..5], [-1, 1, 0, 0]);
     assert_eq!(evdev_effects_max(&fd), 16);
-    let udev = Command::new("udevadm")
-        .args(["info", "--query=property", &format!("--name={node}")])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    let joystick = udev.lines().any(|l| l == "ID_INPUT_JOYSTICK=1");
-    println!("x360: {node} ID_INPUT_JOYSTICK={joystick}");
 
     // Input: A + D-pad down, left stick fully up (XInput +32767 -> evdev -32768).
     let _ = read_events(&fd, Duration::from_millis(20));
-    target
-        .submit_raw(XusbReport {
-            buttons: XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_DPAD_DOWN,
-            thumb_ly: 32767,
-            left_trigger: 200,
-            ..Default::default()
-        })
-        .unwrap();
+    let report = XusbReport {
+        buttons: XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_DPAD_DOWN,
+        thumb_ly: 32767,
+        left_trigger: 200,
+        ..Default::default()
+    };
+    target.submit_raw(report).unwrap();
     let evs = read_events(&fd, Duration::from_millis(50));
-    println!(
-        "x360: events after submit: {:?}",
-        evs.iter()
-            .map(|e| (e.type_, e.code, e.value))
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        evs.iter()
-            .any(|e| e.type_ == EV_KEY && e.code == BTN_SOUTH && e.value == 1)
-    );
-    assert!(
-        evs.iter()
-            .any(|e| e.type_ == EV_ABS && e.code == ABS_Y && e.value == -32768)
-    );
-    assert!(
-        evs.iter()
-            .any(|e| e.type_ == EV_ABS && e.code == 0x11 && e.value == 1)
-    );
-    assert!(
-        evs.iter()
-            .any(|e| e.type_ == EV_ABS && e.code == 0x02 && e.value == 200)
-    );
+    assert!(has_event(&evs, EV_KEY, BTN_SOUTH, 1));
+    assert!(has_event(&evs, EV_ABS, ABS_Y, -32768));
+    assert!(has_event(&evs, EV_ABS, 0x11, 1)); // ABS_HAT0Y down
+    assert!(has_event(&evs, EV_ABS, 0x02, 200)); // ABS_Z
     // Unchanged report: no events at all.
-    target
-        .submit_raw(XusbReport {
-            buttons: XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_DPAD_DOWN,
-            thumb_ly: 32767,
-            left_trigger: 200,
-            ..Default::default()
-        })
-        .unwrap();
+    target.submit_raw(report).unwrap();
     assert!(read_events(&fd, Duration::from_millis(30)).is_empty());
 
-    // Rumble through the evdev FF API (what SDL / Wine do).
+    // Rumble through the evdev FF API (what SDL / Wine do); stops after replay.length.
     assert_eq!(target.poll_feedback(), None);
     let id = evdev_upload_rumble(&fd, -1, 0xC000, 0x4000, 200);
-    println!("x360: uploaded rumble effect id {id}");
     evdev_write(&fd, EV_FF, id as u16, 1);
-    let fb = wait_for(Duration::from_secs(1), || target.poll_feedback()).expect("rumble feedback");
-    println!("x360: feedback after play: {fb:?}");
-    assert_eq!(fb.rumble, Some((0xC0, 0x40)));
-    let stop =
-        wait_for(Duration::from_secs(1), || target.poll_feedback()).expect("expiry feedback");
-    println!("x360: feedback after replay.length expiry: {stop:?}");
-    assert_eq!(stop.rumble, Some((0, 0)));
+    let poll = |t: &mut Xbox360Target| {
+        wait_for(Duration::from_secs(1), || t.poll_feedback()).map(|f| f.rumble)
+    };
+    assert_eq!(poll(&mut target), Some(Some((0xC0, 0x40))));
+    assert_eq!(poll(&mut target), Some(Some((0, 0))));
 
     // Update a playing infinite effect in place, then remove it by closing the fd.
     let id = evdev_upload_rumble(&fd, id, 0xFFFF, 0x0000, 0);
     evdev_write(&fd, EV_FF, id as u16, 1);
-    let fb = wait_for(Duration::from_secs(1), || target.poll_feedback()).unwrap();
-    assert_eq!(fb.rumble, Some((0xFF, 0x00)));
+    assert_eq!(poll(&mut target), Some(Some((0xFF, 0x00))));
     evdev_upload_rumble(&fd, id, 0x8000, 0x8000, 0);
-    let fb = wait_for(Duration::from_secs(1), || target.poll_feedback()).unwrap();
-    assert_eq!(fb.rumble, Some((0x80, 0x80)));
+    assert_eq!(poll(&mut target), Some(Some((0x80, 0x80))));
     drop(fd); // input core erases this client's effects
-    let fb = wait_for(Duration::from_secs(1), || target.poll_feedback()).unwrap();
-    println!("x360: feedback after evdev close (effects flushed): {fb:?}");
-    assert_eq!(fb.rumble, Some((0, 0)));
+    assert_eq!(poll(&mut target), Some(Some((0, 0))));
 
     drop(target);
     assert!(
-        wait_for(Duration::from_secs(2), || find_input(
-            XPAD_NAME,
-            "dsmaster-virtual"
-        )
-        .is_none()
-        .then_some(()))
-        .is_some(),
+        wait_until(Duration::from_secs(2), || {
+            virtual_xpads().iter().all(|d| d.sysfs != dev.sysfs)
+        }),
         "device removed on drop"
     );
 }
@@ -355,24 +308,19 @@ fn live_x360_uinput_device_input_and_rumble() {
 #[test]
 #[ignore = "live: needs writable /dev/uhid and hid-playstation"]
 fn live_ds4_uhid_binds_hid_playstation() {
-    let client = VigemClient::connect().expect("uinput accessible");
+    let client = VigemClient::connect().unwrap();
     let mut target = DualShock4Target::new(&client).expect("create ds4");
     let (dir, driver) = wait_for(Duration::from_secs(3), || {
         find_hid_device(0x054C, 0x09CC).filter(|(_, d)| d.is_some())
     })
     .expect("hid device bound");
-    println!("ds4: hid device {} driver {:?}", dir.display(), driver);
     assert_eq!(driver.as_deref(), Some("playstation"));
-    println!("ds4: hidraw node {:?}", hidraw_node(&dir));
 
     let name = "Sony Interactive Entertainment Wireless Controller";
     let pad = wait_for(Duration::from_secs(2), || {
         inputs_under(&dir).into_iter().find(|d| d.name == name)
     })
     .expect("ds4 gamepad evdev");
-    for d in inputs_under(&dir) {
-        println!("ds4: input device {d:?}");
-    }
     assert!(pad.uniq.starts_with("02:44:53:34:"));
 
     let fd = open_evdev(&pad.event_node().unwrap());
@@ -385,24 +333,15 @@ fn live_ds4_uhid_binds_hid_playstation() {
         thread::sleep(Duration::from_millis(4));
     }
     let evs = read_events(&fd, Duration::from_millis(50));
-    println!(
-        "ds4: events {:?}",
-        evs.iter()
-            .map(|e| (e.type_, e.code, e.value))
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        evs.iter()
-            .any(|e| e.type_ == EV_KEY && e.code == BTN_SOUTH && e.value == 1)
-    );
-    assert!(
-        evs.iter()
-            .any(|e| e.type_ == EV_ABS && e.code == ABS_Y && e.value == 0)
-    );
+    assert!(has_event(&evs, EV_KEY, BTN_SOUTH, 1));
+    assert!(has_event(&evs, EV_ABS, ABS_Y, 0));
 
-    let probe_fb = target.poll_feedback();
-    println!("ds4: feedback pending right after probe (lightbar must be suppressed): {probe_fb:?}");
-    assert!(probe_fb.is_none_or(|f| f.lightbar_rgb.is_none()));
+    // hid-playstation's probe-time lightbar must not be forwarded.
+    assert!(
+        target
+            .poll_feedback()
+            .is_none_or(|f| f.lightbar_rgb.is_none())
+    );
 
     let id = evdev_upload_rumble(&fd, -1, 0xC000, 0x4000, 0);
     evdev_write(&fd, EV_FF, id as u16, 1);
@@ -410,17 +349,13 @@ fn live_ds4_uhid_binds_hid_playstation() {
         target.poll_feedback().filter(|f| f.rumble.is_some())
     })
     .expect("ds4 rumble feedback");
-    println!("ds4: feedback after evdev rumble: {fb:?}");
     assert_eq!(fb.rumble, Some((0xC0, 0x40)));
     evdev_write(&fd, EV_FF, id as u16, 0);
     drop(fd);
     drop(target);
-    assert!(
-        wait_for(Duration::from_secs(2), || find_hid_device(0x054C, 0x09CC)
-            .is_none()
-            .then_some(()))
-        .is_some()
-    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        find_hid_device(0x054C, 0x09CC).is_none()
+    }));
 }
 
 #[test]
@@ -441,44 +376,21 @@ fn live_dualsense_uhid_binds_hid_playstation() {
         find_hid_device(0x054C, 0x0CE6).filter(|(_, d)| d.is_some())
     })
     .expect("hid device bound");
-    let uevent = fs::read_to_string(dir.join("uevent")).unwrap_or_default();
-    println!(
-        "dualsense: hid device {} driver {:?}\n{uevent}",
-        dir.display(),
-        driver
-    );
     assert_eq!(driver.as_deref(), Some("playstation"));
     assert!(dir.starts_with("/sys/devices/virtual/"));
-    let hidraw = hidraw_node(&dir);
-    if let Some(node) = &hidraw {
-        let meta = Command::new("ls").args(["-l", node]).output().unwrap();
-        let acl = Command::new("getfacl")
-            .args(["-p", node])
-            .stderr(Stdio::null())
-            .output();
-        println!(
-            "dualsense: hidraw {}acl: {}",
-            String::from_utf8_lossy(&meta.stdout),
-            acl.map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default()
-        );
-    }
 
     let name = "Sony Interactive Entertainment DualSense Wireless Controller";
     let pad = wait_for(Duration::from_secs(2), || {
         inputs_under(&dir).into_iter().find(|d| d.name == name)
     })
     .expect("dualsense gamepad evdev");
-    for d in inputs_under(&dir) {
-        println!("dualsense: input device {d:?}");
-    }
     assert_eq!(pad.uniq, "02:44:53:4d:ee:01");
 
     let fd = open_evdev(&pad.event_node().unwrap());
     let _ = read_events(&fd, Duration::from_millis(20));
-    let mut state = RawInputState {
+    let state = RawInputState {
         left_x: 0x80,
-        left_y: 0x80,
+        left_y: 0,
         right_x: 0x80,
         right_y: 0x80,
         dpad: DPad::Center,
@@ -487,7 +399,6 @@ fn live_dualsense_uhid_binds_hid_playstation() {
         battery_status: BatteryStatus::Full,
         ..Default::default()
     };
-    state.left_y = 0;
     let mut report = [0u8; 64];
     encode_usb_input_report(&state, &mut report);
     for _ in 0..3 {
@@ -495,26 +406,15 @@ fn live_dualsense_uhid_binds_hid_playstation() {
         thread::sleep(Duration::from_millis(4));
     }
     let evs = read_events(&fd, Duration::from_millis(50));
-    println!(
-        "dualsense: events {:?}",
-        evs.iter()
-            .map(|e| (e.type_, e.code, e.value))
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        evs.iter()
-            .any(|e| e.type_ == EV_KEY && e.code == BTN_SOUTH && e.value == 1)
-    );
-    assert!(
-        evs.iter()
-            .any(|e| e.type_ == EV_ABS && e.code == ABS_Y && e.value == 0)
-    );
+    assert!(has_event(&evs, EV_KEY, BTN_SOUTH, 1));
+    assert!(has_event(&evs, EV_ABS, ABS_Y, 0));
 
-    let probe_fb = target.poll_feedback();
-    println!(
-        "dualsense: feedback pending right after probe (LEDs must be suppressed): {probe_fb:?}"
+    // hid-playstation's probe-time lightbar / player LEDs must not be forwarded.
+    assert!(
+        target
+            .poll_feedback()
+            .is_none_or(|f| f.lightbar_rgb.is_none() && f.player_leds.is_none())
     );
-    assert!(probe_fb.is_none_or(|f| f.lightbar_rgb.is_none() && f.player_leds.is_none()));
 
     let id = evdev_upload_rumble(&fd, -1, 0xC000, 0x4000, 0);
     evdev_write(&fd, EV_FF, id as u16, 1);
@@ -522,19 +422,15 @@ fn live_dualsense_uhid_binds_hid_playstation() {
         target.poll_feedback().filter(|f| f.rumble.is_some())
     })
     .expect("dualsense rumble feedback");
-    println!("dualsense: feedback after evdev rumble: {fb:?}");
     assert_eq!(fb.rumble, Some((0xC0, 0x40)));
     evdev_write(&fd, EV_FF, id as u16, 0);
     drop(fd);
 
     drop(target);
     assert!(!is_registered_virtual_serial(&serial));
-    assert!(
-        wait_for(Duration::from_secs(2), || find_hid_device(0x054C, 0x0CE6)
-            .is_none()
-            .then_some(()))
-        .is_some()
-    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        find_hid_device(0x054C, 0x0CE6).is_none()
+    }));
 }
 
 fn pactl_out(args: &[&str]) -> String {
@@ -544,6 +440,25 @@ fn pactl_out(args: &[&str]) -> String {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default()
+}
+
+/// Name column of the first `pactl list short <kind>` line containing `needle` (not monitors).
+fn short_listing_name(kind: &str, needle: &str) -> Option<String> {
+    pactl_out(&["list", "short", kind])
+        .lines()
+        .find(|l| l.contains(needle) && !l.contains(".monitor"))
+        .and_then(|l| l.split('\t').nth(1))
+        .map(str::to_owned)
+}
+
+fn flag_becomes(flag: &std::sync::atomic::AtomicBool, value: bool, timeout: Duration) -> bool {
+    wait_until(timeout, || flag.load(Ordering::Acquire) == value)
+}
+
+fn modules_gone() -> bool {
+    wait_until(Duration::from_secs(10), || {
+        !pactl_out(&["list", "short", "modules"]).contains("dsmaster.owner_pid")
+    })
 }
 
 /// Plays a 1 s stereo 440 Hz tone (peak 12000) into `sink` and returns the peak level the
@@ -572,13 +487,10 @@ fn play_tone_and_measure(sink: &str, bridge: &SharedAudioBridge) -> f32 {
         use std::io::Write;
         let _ = stdin.write_all(&tone);
     });
-    wait_for(Duration::from_secs(2), || {
-        bridge
-            .speaker_endpoint_open
-            .load(Ordering::Acquire)
-            .then_some(())
-    })
-    .expect("speaker endpoint opens while playing");
+    assert!(
+        flag_becomes(&bridge.speaker_endpoint_open, true, Duration::from_secs(2)),
+        "speaker endpoint opens while playing"
+    );
     let mut peak = 0.0f32;
     let mut frames = 0usize;
     while !writer.is_finished() || matches!(pacat.try_wait(), Ok(None)) {
@@ -591,10 +503,10 @@ fn play_tone_and_measure(sink: &str, bridge: &SharedAudioBridge) -> f32 {
         thread::sleep(Duration::from_millis(20));
     }
     let _ = writer.join();
-    wait_for(Duration::from_secs(3), || {
-        (!bridge.speaker_endpoint_open.load(Ordering::Acquire)).then_some(())
-    })
-    .expect("speaker endpoint closes after playback");
+    assert!(
+        flag_becomes(&bridge.speaker_endpoint_open, false, Duration::from_secs(3)),
+        "speaker endpoint closes after playback"
+    );
     assert!(frames > 24_000, "captured {frames} frames");
     peak
 }
@@ -603,73 +515,42 @@ fn play_tone_and_measure(sink: &str, bridge: &SharedAudioBridge) -> f32 {
 #[ignore = "live: needs a PulseAudio / PipeWire-pulse server"]
 fn live_virtual_audio_endpoints() {
     // A module left behind by a "crashed" DSMaster (owner pid that no longer exists).
-    let stale = pactl_out(&[
+    pactl_out(&[
         "load-module",
         "module-null-sink",
         "sink_name=dsmaster_stale_live_test",
         "sink_properties='dsmaster.owner_pid=999999999'",
     ]);
-    println!("audio: loaded fake stale module {}", stale.trim());
-    assert!(pactl_out(&["list", "short", "sinks"]).contains("dsmaster_stale_live_test"));
+    assert!(short_listing_name("sinks", "dsmaster_stale_live_test").is_some());
 
     let bridge = Arc::new(SharedAudioBridge::new());
-    let spawn_start = Instant::now();
     let dev = VirtualAudioDevice::spawn(Arc::clone(&bridge), VirtualAudioMode::Both)
         .expect("spawn virtual audio");
-    println!("audio: spawn() returned after {:?}", spawn_start.elapsed());
-    wait_for(Duration::from_secs(5), || {
-        bridge
-            .virtual_audio_attached
-            .load(Ordering::Acquire)
-            .then_some(())
-    })
-    .expect("endpoints attached");
-    println!(
-        "audio: endpoints attached after {:?}",
-        spawn_start.elapsed()
+    assert!(
+        flag_becomes(&bridge.virtual_audio_attached, true, Duration::from_secs(5)),
+        "endpoints attached"
     );
     assert!(
-        !pactl_out(&["list", "short", "sinks"]).contains("dsmaster_stale_live_test"),
+        short_listing_name("sinks", "dsmaster_stale_live_test").is_none(),
         "stale module removed at spawn"
     );
-    let long_sinks = pactl_out(&["list", "sinks"]);
-    assert!(long_sinks.contains("Description: DualSense Wireless Controller"));
-    let sinks = pactl_out(&["list", "short", "sinks"]);
-    let sources = pactl_out(&["list", "short", "sources"]);
-    let sink = sinks
-        .lines()
-        .find(|l| l.contains("dsmaster_dualsense_speaker"))
-        .expect("sink listed")
-        .split('\t')
-        .nth(1)
-        .unwrap()
-        .to_owned();
-    let source = sources
-        .lines()
-        .find(|l| l.contains("dsmaster_dualsense_mic") && !l.contains(".monitor"))
-        .expect("source listed")
-        .split('\t')
-        .nth(1)
-        .unwrap()
-        .to_owned();
-    println!("audio: sink {sink}, source {source}");
+    assert!(pactl_out(&["list", "sinks"]).contains("Description: DualSense Wireless Controller"));
+    let sink = short_listing_name("sinks", "dsmaster_dualsense_speaker").expect("sink listed");
+    let source = short_listing_name("sources", "dsmaster_dualsense_mic").expect("source listed");
     assert!(!bridge.speaker_endpoint_open.load(Ordering::Acquire));
     assert!(!bridge.mic_endpoint_open.load(Ordering::Acquire));
 
-    // Speaker: a 1 s 440 Hz tone at full scale 12000/32768 = 0.366, at 100 %, 10 % (-60 dB)
-    // and muted. The sink's volume / mute must reach the bridge (Windows applies the UAC
-    // volume itself; here the server applies it to the monitor).
+    // Speaker: tone peak 12000/32768 = 0.366 at 100 %, 10 % (-60 dB) and muted. The sink's
+    // volume / mute must reach the bridge (needs monitor.channel-volumes on PipeWire).
     let full = play_tone_and_measure(&sink, &bridge);
-    println!("audio: speaker peak at 100% = {full:.5}");
-    assert!((full - 0.366).abs() < 0.01, "unity gain at 100 %");
     pactl_out(&["set-sink-volume", &sink, "10%"]);
     let low = play_tone_and_measure(&sink, &bridge);
-    println!("audio: speaker peak at 10% = {low:.6}");
     pactl_out(&["set-sink-volume", &sink, "100%"]);
     pactl_out(&["set-sink-mute", &sink, "1"]);
     let muted = play_tone_and_measure(&sink, &bridge);
-    println!("audio: speaker peak muted = {muted:.6}");
     pactl_out(&["set-sink-mute", &sink, "0"]);
+    println!("audio: speaker peak 100% {full:.5}, 10% {low:.6}, muted {muted:.6}");
+    assert!((full - 0.366).abs() < 0.01, "unity gain at 100 %");
     assert!(low > 0.0 && low < 0.001, "10 % volume (-60 dB) applied");
     assert_eq!(muted, 0.0, "mute applied");
 
@@ -686,17 +567,11 @@ fn live_virtual_audio_endpoints() {
         .spawn()
         .expect("parec");
     let mut out = parec.stdout.take().unwrap();
-    let opened = wait_for(Duration::from_secs(2), || {
-        bridge
-            .mic_endpoint_open
-            .load(Ordering::Acquire)
-            .then_some(())
-    });
-    println!(
-        "audio: mic_endpoint_open while recording: {}",
-        opened.is_some()
-    );
-    assert!(opened.is_some());
+    assert!(flag_becomes(
+        &bridge.mic_endpoint_open,
+        true,
+        Duration::from_secs(2)
+    ));
     let feeder_bridge = Arc::clone(&bridge);
     let feeder = thread::spawn(move || {
         for _ in 0..50 {
@@ -728,47 +603,45 @@ fn live_virtual_audio_endpoints() {
         .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
         .max()
         .unwrap_or(0);
-    println!("audio: recorded {} mic bytes, peak {peak}", recorded.len());
-    assert!(recorded.len() > 20_000 && peak > 10_000);
-    let closed = wait_for(Duration::from_secs(3), || {
-        (!bridge.mic_endpoint_open.load(Ordering::Acquire)).then_some(())
-    });
-    assert!(closed.is_some());
+    assert!(
+        recorded.len() > 20_000 && peak > 10_000,
+        "recorded {} mic bytes, peak {peak}",
+        recorded.len()
+    );
+    assert!(flag_becomes(
+        &bridge.mic_endpoint_open,
+        false,
+        Duration::from_secs(3)
+    ));
 
     // Drop is non-blocking; a replacement spawned right away reuses the base names.
     let t = Instant::now();
     drop(dev);
-    println!("audio: drop() returned after {:?}", t.elapsed());
-    assert!(t.elapsed() < Duration::from_millis(50));
+    assert!(
+        t.elapsed() < Duration::from_millis(50),
+        "drop took {:?}",
+        t.elapsed()
+    );
     assert!(!bridge.virtual_audio_attached.load(Ordering::Acquire));
     let dev = VirtualAudioDevice::spawn(Arc::clone(&bridge), VirtualAudioMode::SpeakerOnly)
         .expect("respawn");
-    wait_for(Duration::from_secs(10), || {
-        bridge
-            .virtual_audio_attached
-            .load(Ordering::Acquire)
-            .then_some(())
-    })
-    .expect("replacement attached");
+    assert!(
+        flag_becomes(
+            &bridge.virtual_audio_attached,
+            true,
+            Duration::from_secs(10)
+        ),
+        "replacement attached"
+    );
     let sinks: Vec<String> = pactl_out(&["list", "short", "sinks"])
         .lines()
         .filter(|l| l.contains("dsmaster_"))
         .map(|l| l.split('\t').nth(1).unwrap_or_default().to_owned())
         .collect();
-    println!("audio: sinks after immediate respawn: {sinks:?}");
     assert_eq!(sinks, vec!["dsmaster_dualsense_speaker".to_owned()]);
-    let sources = pactl_out(&["list", "short", "sources"]);
-    assert!(
-        !sources
-            .lines()
-            .any(|l| l.contains("dsmaster_dualsense_mic\t"))
-    );
+    assert!(short_listing_name("sources", "dsmaster_dualsense_mic").is_none());
     drop(dev);
-    wait_for(Duration::from_secs(10), || {
-        (!pactl_out(&["list", "short", "modules"]).contains("dsmaster.owner_pid")).then_some(())
-    })
-    .expect("modules unloaded asynchronously after drop");
-    println!("audio: modules unloaded after drop");
+    assert!(modules_gone(), "modules unloaded asynchronously after drop");
 }
 
 #[test]
@@ -781,30 +654,19 @@ fn live_dualsense_composite_audio_is_quad() {
         ..Default::default()
     })
     .expect("spawn");
-    assert!(target.has_audio());
-    wait_for(Duration::from_secs(5), || {
-        bridge
-            .virtual_audio_attached
-            .load(Ordering::Acquire)
-            .then_some(())
-    })
-    .expect("composite audio attached");
-    let sinks = pactl_out(&["list", "short", "sinks"]);
-    let line = sinks
+    assert!(
+        flag_becomes(&bridge.virtual_audio_attached, true, Duration::from_secs(5)),
+        "composite audio attached"
+    );
+    let line = pactl_out(&["list", "short", "sinks"])
         .lines()
         .find(|l| l.contains("dsmaster_dualsense_speaker"))
         .unwrap()
         .to_owned();
-    println!("composite audio sink: {line}");
-    assert!(line.contains("4ch"));
-    let t = Instant::now();
+    assert!(line.contains("4ch"), "{line}");
     drop(target);
-    println!("composite: drop() returned after {:?}", t.elapsed());
     assert!(!bridge.virtual_audio_attached.load(Ordering::Acquire));
-    wait_for(Duration::from_secs(10), || {
-        (!pactl_out(&["list", "short", "modules"]).contains("dsmaster.owner_pid")).then_some(())
-    })
-    .expect("modules unloaded asynchronously after drop");
+    assert!(modules_gone(), "modules unloaded asynchronously after drop");
 }
 
 /// Records every output report `hid-playstation` sends on its own after binding, to validate
@@ -820,7 +682,7 @@ fn live_probe_output_timing() {
     };
     use parking_lot::Mutex;
 
-    type Log = Arc<Mutex<Vec<(Duration, Vec<u8>)>>>;
+    type Log = Arc<Mutex<Vec<Duration>>>;
     struct Recorder {
         log: Log,
         started: Option<Instant>,
@@ -837,11 +699,9 @@ fn live_probe_output_timing() {
         fn set_report(&mut self, _rnum: u8, _rtype: u8, _data: &[u8]) -> u16 {
             0
         }
-        fn output(&mut self, _rtype: u8, data: &[u8]) {
+        fn output(&mut self, _rtype: u8, _data: &[u8]) {
             let t = self.started.map(|s| s.elapsed()).unwrap_or_default();
-            self.log
-                .lock()
-                .push((t, data[..data.len().min(48)].to_vec()));
+            self.log.lock().push(t);
         }
         fn started(&mut self) {
             self.started = Some(Instant::now());
@@ -851,7 +711,7 @@ fn live_probe_output_timing() {
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let spec = UhidSpec {
         name: "Sony Interactive Entertainment DualSense Wireless Controller",
-        phys: "dsmaster-virtual",
+        phys: VIRTUAL_PHYS,
         uniq: "DSMASTER-VDS-TIMING",
         bus: BUS_USB,
         vendor: 0x054C,
@@ -860,31 +720,18 @@ fn live_probe_output_timing() {
         country: 0,
         report_descriptor: HID_REPORT_DESCRIPTOR,
     };
-    let dev = UhidDevice::create(
-        &spec,
-        Recorder {
-            log: Arc::clone(&log),
-            started: None,
-        },
-        "uhid-timing",
-    )
-    .unwrap();
+    let recorder = Recorder {
+        log: Arc::clone(&log),
+        started: None,
+    };
+    let dev = UhidDevice::create(&spec, recorder, "uhid-timing").unwrap();
     thread::sleep(PROBE_LED_SETTLE + Duration::from_millis(500));
     drop(dev);
     let log = log.lock();
-    for (t, data) in log.iter() {
-        println!(
-            "probe output at +{:?}: id {:#04x} flag0 {:#04x} flag1 {:#04x} flag2 {:#04x} rgb {:?} leds {:#04x}",
-            t,
-            data[0],
-            data[1],
-            data[2],
-            data.get(39).copied().unwrap_or(0),
-            data.get(45..48),
-            data.get(44).copied().unwrap_or(0)
-        );
-    }
-    assert!(log.iter().all(|(t, _)| *t < PROBE_LED_SETTLE / 2));
+    assert!(
+        log.iter().all(|t| *t < PROBE_LED_SETTLE / 2),
+        "probe output reports at {log:?}"
+    );
 }
 
 /// Cross-backend guard: DSMaster must never treat its own virtual DualSense as a physical

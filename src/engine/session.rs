@@ -1561,7 +1561,10 @@ fn reconcile_target(
                     Err(e) => warn!(error = %e, "Failed to plug in Xbox 360 virtual target"),
                 }
             } else {
+                #[cfg(windows)]
                 warn!("Xbox 360 emulation requested, but ViGEmBus is unavailable");
+                #[cfg(not(windows))]
+                warn!("Xbox 360 emulation requested, but virtual controllers are unavailable (set up permissions in Settings)");
             }
         }
         EmulationMode::DualShock4 => {
@@ -1574,7 +1577,10 @@ fn reconcile_target(
                     Err(e) => warn!(error = %e, "Failed to plug in DualShock 4 virtual target"),
                 }
             } else {
+                #[cfg(windows)]
                 warn!("DualShock 4 emulation requested, but ViGEmBus is unavailable");
+                #[cfg(not(windows))]
+                warn!("DualShock 4 emulation requested, but virtual controllers are unavailable (set up permissions in Settings)");
             }
         }
         EmulationMode::DualSense => {

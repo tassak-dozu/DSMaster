@@ -4,11 +4,10 @@
 #   udevadm control --reload-rules && udevadm trigger
 # Modeled on the steam-devices rules (60-steam-input.rules).
 
-# Virtual input devices via uinput: emulated Xbox 360 / DualShock 4 controllers and
-# mouse / keyboard injection.
+# uinput provides the virtual Xbox 360 controller, mouse and keyboard.
 KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"
 
-# User-space HID via uhid: emulated (virtual) DualSense controller.
+# UHID provides the virtual DualShock 4 and DualSense controllers.
 KERNEL=="uhid", SUBSYSTEM=="misc", OPTIONS+="static_node=uhid", TAG+="uaccess"
 
 # PS5 DualSense (054C:0CE6) and DualSense Edge (054C:0DF2) hidraw nodes over USB.

@@ -53,7 +53,11 @@ impl From<ParsedOutputReport> for FeedbackState {
 
 #[derive(Debug, Error)]
 pub enum EmuError {
-    #[error("ViGEmBus driver not found; install Nefarius ViGEmBus")]
+    #[cfg_attr(windows, error("ViGEmBus driver not found; install Nefarius ViGEmBus"))]
+    #[cfg_attr(
+        not(windows),
+        error("virtual controllers are unavailable; set up permissions in Settings > System permissions")
+    )]
     DriverNotFound,
     #[error("ViGEmBus version mismatch or rejected")]
     #[cfg_attr(not(windows), allow(dead_code))]

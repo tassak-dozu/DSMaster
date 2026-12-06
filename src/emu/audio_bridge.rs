@@ -37,7 +37,6 @@ impl VirtualAudioMode {
     pub const fn has_mic(self) -> bool {
         matches!(self, Self::MicOnly | Self::Both)
     }
-
 }
 
 const RING_CAP_FRAMES: usize = 9600;
@@ -58,7 +57,7 @@ pub struct SharedAudioBridge {
     pub virtual_audio_attached: AtomicBool,
     pub headphone_connected: AtomicBool,
     pub(crate) speaker_primed: AtomicBool,
-    pub(crate) haptics_primed: AtomicBool,
+    haptics_primed: AtomicBool,
 }
 
 impl std::fmt::Debug for SharedAudioBridge {

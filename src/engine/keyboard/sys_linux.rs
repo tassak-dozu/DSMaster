@@ -247,10 +247,10 @@ const MODIFIER_KEYS: [(u8, u16); 4] = [
     (MOD_WIN, key::LEFTMETA),
 ];
 
-/// Every evdev key the virtual keyboard may emit (registered at device creation).
+/// Every evdev key the virtual keyboard may emit (registered at device creation). The modifier
+/// keys are included through their generic VKs.
 fn all_keys() -> Vec<u16> {
     let mut keys: Vec<u16> = (0u16..=0xFF).filter_map(vk_to_evdev).collect();
-    keys.extend(MODIFIER_KEYS.iter().map(|&(_, k)| k));
     keys.sort_unstable();
     keys.dedup();
     keys
@@ -347,7 +347,7 @@ pub fn poll_recorded_hotkey() -> Option<Result<(u16, u8), ()>> {
 mod tests {
     use super::*;
     use crate::engine::profile::{MediaKey, vk_label};
-    use crate::engine::uinput::{EV_KEY, EV_SYN};
+    use crate::engine::uinput::{EV_KEY, EV_SYN, proc_input_device};
 
     /// VKs the Windows hotkey recorder can produce (0x08..=0xDF minus modifiers/Esc/Win/Apps)
     /// that have no physical key on a standard PC keyboard, and therefore no evdev mapping.
@@ -458,16 +458,9 @@ mod tests {
     }
 
     #[test]
-    fn registered_keys_cover_table_and_modifiers() {
+    fn registered_keys_include_modifiers() {
         let keys = all_keys();
-        for vk in 0u16..=0xFF {
-            if let Some(code) = vk_to_evdev(vk) {
-                assert!(keys.contains(&code));
-            }
-        }
-        for (_, code) in MODIFIER_KEYS {
-            assert!(keys.contains(&code));
-        }
+        assert!(MODIFIER_KEYS.iter().all(|(_, code)| keys.contains(code)));
     }
 
     fn keys_only(events: &[RawEvent]) -> Vec<(u16, i32)> {
@@ -521,12 +514,11 @@ mod tests {
     }
 
     /// Creates (without injecting any key) the virtual keyboard and checks the kernel lists it.
-    /// Run with `cargo test -- --ignored uinput` on a machine with `/dev/uinput` access.
     #[test]
     #[ignore = "creates a real uinput device"]
     fn uinput_keyboard_device_is_created() {
         assert!(KEYBOARD.ensure_created(), "/dev/uinput not accessible");
-        let block = crate::engine::uinput::proc_input_device("DSMaster Virtual Keyboard")
+        let block = proc_input_device("DSMaster Virtual Keyboard")
             .expect("device listed in /proc/bus/input/devices");
         assert!(block.contains("Bus=0006"), "{block}");
         assert!(block.contains("EV=3"), "{block}");

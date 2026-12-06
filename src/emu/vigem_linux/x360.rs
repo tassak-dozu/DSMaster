@@ -13,7 +13,6 @@
 
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
@@ -24,8 +23,9 @@ use tracing::{debug, trace, warn};
 use super::VigemClient;
 use super::ioctl::XusbReport;
 use super::sys::{
-    self, IOC_NONE, IOC_READ, IOC_WRITE, StopSignal, Wake, ioc, ioctl_int, ioctl_ptr, read_record,
-    wait_readable, write_record,
+    self, EV_KEY, EV_SYN, EventFd, IOC_NONE, IOC_READ, IOC_WRITE, InputEvent, SYN_REPORT,
+    UI_DEV_CREATE, UI_DEV_SETUP, UI_SET_EVBIT, UI_SET_KEYBIT, Wake, input_event, input_event_bytes,
+    ioc, ioctl_int, ioctl_ptr, read_record, wait_readable, write_record,
 };
 use crate::emu::mapping::{
     XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_DPAD_DOWN,
@@ -36,15 +36,13 @@ use crate::emu::mapping::{
 };
 use crate::emu::{EmuError, FeedbackState, VirtualController};
 use crate::engine::processing::ProcessedInput;
+use crate::hid::enumerate::sys::{BUS_USB, VIRTUAL_PHYS};
 
 // ---- Kernel ABI (linux/input.h, linux/input-event-codes.h, linux/uinput.h) ----
 
-pub(crate) const EV_SYN: u16 = 0x00;
-pub(crate) const EV_KEY: u16 = 0x01;
 pub(crate) const EV_ABS: u16 = 0x03;
 pub(crate) const EV_FF: u16 = 0x15;
 const EV_UINPUT: u16 = 0x0101;
-const SYN_REPORT: u16 = 0;
 const UI_FF_UPLOAD: u16 = 1;
 const UI_FF_ERASE: u16 = 2;
 
@@ -78,31 +76,15 @@ const FF_SAW_UP: u16 = 0x5B;
 const FF_SAW_DOWN: u16 = 0x5C;
 const FF_GAIN: u16 = 0x60;
 
-const BUS_USB: u16 = 0x03;
 pub(crate) const XPAD_NAME: &str = "Microsoft X-Box 360 pad";
 const XPAD_VENDOR: u16 = 0x045E;
 const XPAD_PRODUCT: u16 = 0x028E;
 const XPAD_VERSION: u16 = 0x0110;
-const VIRTUAL_PHYS: &str = "dsmaster-virtual";
 
 /// `ff-memless` supports at most 16 simultaneously uploaded effects (`FF_MEMLESS_EFFECTS`).
 pub(crate) const FF_MAX_EFFECTS: usize = 16;
 
 const EINVAL: i32 = 22;
-
-/// `struct input_event` (libc's definition tracks the per-architecture `timeval` layout).
-pub(crate) type InputEvent = libc::input_event;
-
-/// Builds an `input_event` with a zero timestamp (the kernel stamps injected events).
-#[inline]
-pub(crate) fn input_event(kind: u16, code: u16, value: i32) -> InputEvent {
-    // SAFETY: `input_event` is plain old data; all-zero is a valid value.
-    let mut ev: InputEvent = unsafe { std::mem::zeroed() };
-    ev.type_ = kind;
-    ev.code = code;
-    ev.value = value;
-    ev
-}
 
 /// `struct ff_effect` (libc's definition sizes the effect union per pointer width).
 pub(crate) type FfEffect = libc::ff_effect;
@@ -114,7 +96,7 @@ fn ff_union(effect: &FfEffect) -> &[u8] {
     unsafe { std::slice::from_raw_parts(effect.u.as_ptr().cast::<u8>(), size_of_val(&effect.u)) }
 }
 
-#[inline]
+#[cfg(test)]
 fn ff_union_mut(effect: &mut FfEffect) -> &mut [u8] {
     // SAFETY: as above; any byte pattern is valid for the integer storage.
     unsafe {
@@ -123,6 +105,7 @@ fn ff_union_mut(effect: &mut FfEffect) -> &mut [u8] {
 }
 
 /// A zeroed effect of the given type (`id = -1` asks the kernel to allocate a slot).
+#[cfg(test)]
 pub(crate) fn ff_effect(kind: u16, id: i16) -> FfEffect {
     // SAFETY: `ff_effect` is plain old data; all-zero is a valid value.
     let mut e: FfEffect = unsafe { std::mem::zeroed() };
@@ -132,7 +115,7 @@ pub(crate) fn ff_effect(kind: u16, id: i16) -> FfEffect {
 }
 
 /// Builds an `FF_RUMBLE` effect.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn rumble_effect(id: i16, strong: u16, weak: u16, length_ms: u16) -> FfEffect {
     let mut e = ff_effect(FF_RUMBLE, id);
     e.replay.length = length_ms;
@@ -171,12 +154,8 @@ const _: () = {
     assert!(size_of::<libc::uinput_ff_upload>() == 104);
 };
 
-const UI_DEV_CREATE: u32 = ioc(IOC_NONE, b'U', 1, 0);
 const UI_DEV_DESTROY: u32 = ioc(IOC_NONE, b'U', 2, 0);
-const UI_DEV_SETUP: u32 = ioc(IOC_WRITE, b'U', 3, size_of::<libc::uinput_setup>());
 const UI_ABS_SETUP: u32 = ioc(IOC_WRITE, b'U', 4, size_of::<libc::uinput_abs_setup>());
-const UI_SET_EVBIT: u32 = ioc(IOC_WRITE, b'U', 100, size_of::<libc::c_int>());
-const UI_SET_KEYBIT: u32 = ioc(IOC_WRITE, b'U', 101, size_of::<libc::c_int>());
 const UI_SET_ABSBIT: u32 = ioc(IOC_WRITE, b'U', 103, size_of::<libc::c_int>());
 const UI_SET_FFBIT: u32 = ioc(IOC_WRITE, b'U', 107, size_of::<libc::c_int>());
 const UI_SET_PHYS: u32 = ioc(IOC_WRITE, b'U', 108, size_of::<*const libc::c_char>());
@@ -194,8 +173,6 @@ const UI_BEGIN_FF_ERASE: u32 = ioc(
     size_of::<libc::uinput_ff_erase>(),
 );
 const UI_END_FF_ERASE: u32 = ioc(IOC_WRITE, b'U', 203, size_of::<libc::uinput_ff_erase>());
-const UI_GET_SYSNAME_LEN: usize = 64;
-const UI_GET_SYSNAME: u32 = ioc(IOC_READ, b'U', 44, UI_GET_SYSNAME_LEN);
 
 /// Keys registered by `xpad` for an Xbox 360 pad (D-pad is reported as a hat).
 const XPAD_KEYS: [(u16, u16); 11] = [
@@ -517,33 +494,29 @@ fn create_uinput_device(fd: RawFd) -> std::io::Result<()> {
     ioctl_int(fd, UI_DEV_CREATE, 0)
 }
 
-fn uinput_sysname(fd: RawFd) -> Option<String> {
-    let mut buf = [0u8; UI_GET_SYSNAME_LEN];
-    ioctl_ptr(fd, UI_GET_SYSNAME, &mut buf).ok()?;
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    std::str::from_utf8(&buf[..end]).ok().map(str::to_owned)
-}
-
 pub struct Xbox360Target {
     fd: Arc<OwnedFd>,
-    stop: Arc<StopSignal>,
+    stop: Arc<EventFd>,
     ff_thread: Option<JoinHandle<()>>,
     feedback_mailbox: Arc<AtomicU32>,
     last_values: [(u16, u16, i32); XPAD_VALUE_COUNT],
-    sysname: Option<String>,
 }
 
 impl Xbox360Target {
     pub fn new(_client: &VigemClient) -> Result<Self, EmuError> {
         let fd = sys::open_rw_nonblock(super::UINPUT_PATH).map_err(|e| {
-            warn!(error = %e, "cannot open {} for the virtual Xbox 360 pad", super::UINPUT_PATH);
+            warn!(
+                error = %e,
+                "cannot create the virtual Xbox 360 pad: {} is not writable (load the `uinput` \
+                 module and install DSMaster's udev rules)",
+                super::UINPUT_PATH
+            );
             EmuError::DriverNotFound
         })?;
         create_uinput_device(fd.as_raw_fd()).map_err(|e| os_err("uinput device setup", e))?;
-        let sysname = uinput_sysname(fd.as_raw_fd());
 
         let fd = Arc::new(fd);
-        let stop = Arc::new(StopSignal::new().map_err(|e| os_err("eventfd", e))?);
+        let stop = Arc::new(EventFd::new().map_err(|e| os_err("eventfd", e))?);
         let feedback_mailbox = Arc::new(AtomicU32::new(0));
 
         let thread_fd = Arc::clone(&fd);
@@ -554,7 +527,7 @@ impl Xbox360Target {
             .spawn(move || ff_loop(&thread_fd, &thread_stop, &thread_mailbox))
             .map_err(|e| os_err("spawn uinput ff thread", e))?;
 
-        debug!(sysname = ?sysname, "created virtual Xbox 360 pad via uinput");
+        debug!("created virtual Xbox 360 pad via uinput");
 
         // Kernel-side initial values are all zero; Y axes therefore start at 0, not `~0`.
         let mut last_values = xusb_to_evdev(&XusbReport::default());
@@ -568,7 +541,6 @@ impl Xbox360Target {
             ff_thread: Some(ff_thread),
             feedback_mailbox,
             last_values,
-            sysname,
         })
     }
 
@@ -589,21 +561,10 @@ impl Xbox360Target {
         }
         events[n] = input_event(EV_SYN, SYN_REPORT, 0);
         n += 1;
-        // SAFETY: `input_event` is `repr(C)` plain data; viewing the used prefix as bytes is sound.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(events.as_ptr().cast::<u8>(), n * size_of::<InputEvent>())
-        };
-        write_record(self.fd.as_raw_fd(), bytes).map_err(|e| os_err("write /dev/uinput", e))?;
+        write_record(self.fd.as_raw_fd(), input_event_bytes(&events[..n]))
+            .map_err(|e| os_err("write /dev/uinput", e))?;
         self.last_values = values;
         Ok(())
-    }
-
-    /// `/sys/devices/virtual/input/<sysname>` of the created input device, if known.
-    #[allow(dead_code)]
-    pub(crate) fn sys_input_dir(&self) -> Option<PathBuf> {
-        self.sysname
-            .as_ref()
-            .map(|s| PathBuf::from("/sys/devices/virtual/input").join(s))
     }
 }
 
@@ -629,7 +590,7 @@ impl VirtualController for Xbox360Target {
 
 impl Drop for Xbox360Target {
     fn drop(&mut self) {
-        self.stop.raise();
+        self.stop.signal();
         if let Some(handle) = self.ff_thread.take() {
             let _ = handle.join();
         }
@@ -668,7 +629,7 @@ fn handle_ff_erase(fd: RawFd, request_id: u32, ff: &mut FfEngine) {
 }
 
 /// Services the uinput fd: FF upload/erase requests, play/stop/gain events and replay timers.
-fn ff_loop(fd: &OwnedFd, stop: &StopSignal, mailbox: &AtomicU32) {
+fn ff_loop(fd: &OwnedFd, stop: &EventFd, mailbox: &AtomicU32) {
     let raw = fd.as_raw_fd();
     let mut ff = FfEngine::default();
     let mut last_motors = (0u8, 0u8);

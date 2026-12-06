@@ -32,19 +32,18 @@ pub(crate) const BUS_BLUETOOTH: u16 = 0x0005;
 pub(crate) const VIRTUAL_PHYS: &str = "dsmaster-virtual";
 
 /// Parsed `uevent` of a HID device directory.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct HidUevent {
-    pub bus: u16,
-    pub vendor: u16,
-    pub product: u16,
-    pub name: String,
-    pub phys: String,
-    pub uniq: String,
+#[derive(Default)]
+struct HidUevent {
+    bus: u16,
+    vendor: u16,
+    product: u16,
+    phys: String,
+    uniq: String,
 }
 
 /// Parses a HID device `uevent` (`HID_ID=0005:0000054C:00000CE6` …). Returns `None` when
 /// `HID_ID` is missing or malformed.
-pub(crate) fn parse_hid_uevent(text: &str) -> Option<HidUevent> {
+fn parse_hid_uevent(text: &str) -> Option<HidUevent> {
     let mut ev = HidUevent::default();
     let mut have_id = false;
     for line in text.lines() {
@@ -62,7 +61,6 @@ pub(crate) fn parse_hid_uevent(text: &str) -> Option<HidUevent> {
                 ev.product = product as u16;
                 have_id = true;
             }
-            "HID_NAME" => ev.name = value.to_owned(),
             "HID_PHYS" => ev.phys = value.to_owned(),
             "HID_UNIQ" => ev.uniq = value.to_owned(),
             _ => {}
@@ -71,7 +69,7 @@ pub(crate) fn parse_hid_uevent(text: &str) -> Option<HidUevent> {
     have_id.then_some(ev)
 }
 
-pub(crate) fn read_hid_uevent(hid_dir: &Path) -> Option<HidUevent> {
+fn read_hid_uevent(hid_dir: &Path) -> Option<HidUevent> {
     parse_hid_uevent(&fs::read_to_string(hid_dir.join("uevent")).ok()?)
 }
 
@@ -89,12 +87,12 @@ fn hidraw_index(name: &str) -> u32 {
 }
 
 /// Canonical sysfs HID device directory backing `hidrawN`.
-pub(crate) fn hid_dir_for_hidraw(sysfs_root: &Path, name: &str) -> Option<PathBuf> {
+fn hid_dir_for_hidraw(sysfs_root: &Path, name: &str) -> Option<PathBuf> {
     fs::canonicalize(sysfs_root.join("class/hidraw").join(name).join("device")).ok()
 }
 
 #[inline]
-pub(crate) fn is_sony_dualsense_id(ev: &HidUevent) -> bool {
+fn is_sony_dualsense_id(ev: &HidUevent) -> bool {
     ev.vendor == SONY_VID
         && (ev.product == DUALSENSE_PID || ev.product == DUALSENSE_EDGE_PID)
         && (ev.bus == BUS_USB || ev.bus == BUS_BLUETOOTH)
@@ -102,7 +100,7 @@ pub(crate) fn is_sony_dualsense_id(ev: &HidUevent) -> bool {
 
 /// `true` if the HID device at `hid_dir` (with parsed `ev`) is a DSMaster virtual device or
 /// any other non-Bluetooth device under `<sysfs_root>/devices/virtual`.
-pub(crate) fn is_virtual_hid_device(sysfs_root: &Path, hid_dir: &Path, ev: &HidUevent) -> bool {
+fn is_virtual_hid_device(sysfs_root: &Path, hid_dir: &Path, ev: &HidUevent) -> bool {
     if ev.phys.trim().eq_ignore_ascii_case(VIRTUAL_PHYS)
         || is_excluded_virtual_identifier(ev.uniq.trim())
         || is_excluded_virtual_identifier(ev.phys.trim())
@@ -119,17 +117,18 @@ pub(crate) fn is_virtual_hid_device(sysfs_root: &Path, hid_dir: &Path, ev: &HidU
 /// Returns `true` if `instance_id` identifies one of DSMaster's own virtual DualSense devices,
 /// either by identifier (static marker / dynamic registry) or by its live sysfs attributes.
 pub fn is_virtual_dualsense_instance(instance_id: &str) -> bool {
-    if instance_id.is_empty() {
-        return false;
-    }
+    !instance_id.is_empty()
+        && is_virtual_instance_in(Path::new(SYSFS_ROOT), instance_id).unwrap_or(false)
+}
+
+/// [`is_virtual_dualsense_instance`] under `sysfs_root`; `None` if the device is gone.
+pub(crate) fn is_virtual_instance_in(sysfs_root: &Path, instance_id: &str) -> Option<bool> {
     if is_excluded_virtual_identifier(instance_id) {
-        return true;
+        return Some(true);
     }
     let dir = Path::new(instance_id);
-    match read_hid_uevent(dir) {
-        Some(ev) => is_virtual_hid_device(Path::new(SYSFS_ROOT), dir, &ev),
-        None => false,
-    }
+    let ev = read_hid_uevent(dir)?;
+    Some(is_virtual_hid_device(sysfs_root, dir, &ev))
 }
 
 /// Result of inspecting one `hidrawN` node via sysfs.
@@ -198,7 +197,7 @@ pub(crate) fn probe_hidraw(sysfs_root: &Path, name: &str, device_path: &str) -> 
     })
 }
 
-pub(crate) fn inspect_hid_path_in(sysfs_root: &Path, device_path: &str) -> Option<DeviceInfo> {
+fn inspect_hid_path_in(sysfs_root: &Path, device_path: &str) -> Option<DeviceInfo> {
     let name = hidraw_name(device_path)?;
     match probe_hidraw(sysfs_root, name, device_path) {
         HidrawProbe::DualSense(info) => Some(info),
@@ -206,7 +205,7 @@ pub(crate) fn inspect_hid_path_in(sysfs_root: &Path, device_path: &str) -> Optio
     }
 }
 
-pub(crate) fn enumerate_in(sysfs_root: &Path, dev_root: &Path) -> Vec<DeviceInfo> {
+fn enumerate_in(sysfs_root: &Path, dev_root: &Path) -> Vec<DeviceInfo> {
     let Ok(entries) = fs::read_dir(sysfs_root.join("class/hidraw")) else {
         debug!("No hidraw class in sysfs; is the hidraw driver available?");
         return Vec::new();

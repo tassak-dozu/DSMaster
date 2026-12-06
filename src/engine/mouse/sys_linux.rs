@@ -38,8 +38,8 @@ static WHEEL_REMAINDER: Mutex<i32> = Mutex::new(0);
 /// positive = scroll up (away from the user), so the wheel value passes through unchanged:
 /// `REL_WHEEL_HI_RES` gets the raw 1/120-notch delta and `REL_WHEEL` the whole notches
 /// accumulated in `wheel_rem`, mirroring what the kernel's HID driver emits for hi-res wheels.
-fn mouse_events(ev: &MouseEvent, wheel_rem: &mut i32) -> Vec<RawEvent> {
-    let mut out = Vec::with_capacity(8);
+fn append_mouse_frame(out: &mut Vec<RawEvent>, ev: &MouseEvent, wheel_rem: &mut i32) {
+    let start = out.len();
     if ev.dx != 0 {
         out.push(RawEvent::rel(REL_X, ev.dx));
     }
@@ -68,30 +68,37 @@ fn mouse_events(ev: &MouseEvent, wheel_rem: &mut i32) -> Vec<RawEvent> {
     if ev.right_up {
         out.push(RawEvent::key(BTN_RIGHT, false));
     }
-    if !out.is_empty() {
+    if out.len() != start {
         out.push(RawEvent::syn());
     }
-    out
 }
 
-/// Sends several reports back to back (each followed by its own SYN_REPORT).
+/// Sends several reports (each closed by its own SYN_REPORT) in one write, so no other input
+/// can interleave with them.
 pub(super) fn send_mouse_batch(events: &[MouseEvent]) {
-    for ev in events {
-        send_mouse(ev);
+    let mut wheel_rem = WHEEL_REMAINDER.lock();
+    let mut frames = Vec::with_capacity(events.len() * 8);
+    for event in events {
+        append_mouse_frame(&mut frames, event, &mut wheel_rem);
     }
+    // Keep wheel accounting and submission in the same order across controller sessions.
+    MOUSE.emit(&frames);
 }
 
 pub(super) fn send_mouse(ev: &MouseEvent) {
-    let events = mouse_events(ev, &mut WHEEL_REMAINDER.lock());
-    if !events.is_empty() {
-        MOUSE.emit(&events);
-    }
+    send_mouse_batch(std::slice::from_ref(ev));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::uinput::{EV_KEY, EV_REL};
+    use crate::engine::uinput::{EV_KEY, EV_REL, proc_input_device};
+
+    fn mouse_events(event: &MouseEvent, wheel_rem: &mut i32) -> Vec<RawEvent> {
+        let mut frame = Vec::new();
+        append_mouse_frame(&mut frame, event, wheel_rem);
+        frame
+    }
 
     #[test]
     fn motion_and_buttons_form_one_frame() {
@@ -112,8 +119,11 @@ mod tests {
                 RawEvent::syn(),
             ]
         );
-        assert_eq!(out.iter().filter(|e| *e == &RawEvent::syn()).count(), 1);
-        assert!(mouse_events(&MouseEvent::default(), &mut rem).is_empty());
+        let mut batch = out.clone();
+        append_mouse_frame(&mut batch, &MouseEvent::default(), &mut rem);
+        assert_eq!(batch, out);
+        append_mouse_frame(&mut batch, &ev, &mut rem);
+        assert_eq!(&batch[out.len()..], out.as_slice());
     }
 
     #[test]
@@ -167,12 +177,11 @@ mod tests {
     }
 
     /// Creates (without moving the pointer) the virtual mouse and checks the kernel lists it.
-    /// Run with `cargo test -- --ignored uinput` on a machine with `/dev/uinput` access.
     #[test]
     #[ignore = "creates a real uinput device"]
     fn uinput_mouse_device_is_created() {
         assert!(MOUSE.ensure_created(), "/dev/uinput not accessible");
-        let block = crate::engine::uinput::proc_input_device("DSMaster Virtual Mouse")
+        let block = proc_input_device("DSMaster Virtual Mouse")
             .expect("device listed in /proc/bus/input/devices");
         assert!(block.contains("EV=7"), "{block}");
         // REL_X | REL_Y | REL_WHEEL | REL_WHEEL_HI_RES

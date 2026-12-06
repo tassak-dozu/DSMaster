@@ -1,9 +1,4 @@
-//! Launch-at-login on Linux via the XDG Autostart specification.
-//!
-//! Enabling writes `$XDG_CONFIG_HOME/autostart/dsmaster.desktop` launching the running binary
-//! (or `$APPIMAGE` when running from an AppImage). Disabling removes it — or, when a
-//! system-wide entry exists in `$XDG_CONFIG_DIRS/autostart`, writes a `Hidden=true` user
-//! override as the spec requires.
+//! Launch-at-login on Linux: an XDG autostart entry in `$XDG_CONFIG_HOME/autostart`.
 
 use std::fs;
 use std::io;
@@ -11,52 +6,19 @@ use std::path::{Path, PathBuf};
 
 const DESKTOP_FILE_NAME: &str = "dsmaster.desktop";
 
-/// Resolved autostart locations (overridable in tests).
-#[derive(Debug, Clone)]
-struct AutostartDirs {
-    /// `$XDG_CONFIG_HOME/autostart` (default `~/.config/autostart`).
-    user: Option<PathBuf>,
-    /// `$XDG_CONFIG_DIRS/*/autostart` (default `/etc/xdg/autostart`), most important first.
-    system: Vec<PathBuf>,
-}
-
-impl AutostartDirs {
-    fn from_env() -> Self {
-        let absolute = |p: PathBuf| p.is_absolute().then_some(p);
-        let config_home = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .and_then(absolute)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .and_then(absolute)
-                    .map(|h| h.join(".config"))
-            });
-        let config_dirs = std::env::var("XDG_CONFIG_DIRS")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "/etc/xdg".to_owned());
-        Self {
-            user: config_home.map(|d| d.join("autostart")),
-            system: config_dirs
-                .split(':')
+/// `$XDG_CONFIG_HOME/autostart/dsmaster.desktop` (default `~/.config/autostart`).
+fn autostart_file() -> Option<PathBuf> {
+    let absolute = |p: PathBuf| p.is_absolute().then_some(p);
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .and_then(absolute)
+        .or_else(|| {
+            std::env::var_os("HOME")
                 .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join("autostart"))
-                .collect(),
-        }
-    }
-
-    fn user_file(&self) -> Option<PathBuf> {
-        self.user.as_ref().map(|d| d.join(DESKTOP_FILE_NAME))
-    }
-
-    fn system_file(&self) -> Option<PathBuf> {
-        self.system
-            .iter()
-            .map(|d| d.join(DESKTOP_FILE_NAME))
-            .find(|f| f.is_file())
-    }
+                .and_then(absolute)
+                .map(|h| h.join(".config"))
+        })
+        .map(|d| d.join("autostart").join(DESKTOP_FILE_NAME))
 }
 
 /// Quotes one `Exec` argument per the Desktop Entry spec: the argument is wrapped in double
@@ -120,66 +82,30 @@ fn entry_is_enabled(contents: &str) -> bool {
     true
 }
 
-fn is_enabled_in(dirs: &AutostartDirs) -> bool {
-    // A user entry overrides a system-wide entry of the same name.
-    let file = match dirs.user_file().filter(|f| f.is_file()) {
-        Some(f) => f,
-        None => match dirs.system_file() {
-            Some(f) => f,
-            None => return false,
-        },
-    };
+fn is_enabled_at(file: &Path) -> bool {
     fs::read_to_string(file).is_ok_and(|c| entry_is_enabled(&c))
 }
 
-fn write_atomically(path: &Path, contents: &str) -> io::Result<()> {
-    let tmp = path.with_extension("desktop.tmp");
-    fs::write(&tmp, contents)?;
-    fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
-}
-
-fn set_enabled_in(dirs: &AutostartDirs, enabled: bool, exe_path: &Path) -> Result<(), String> {
-    let user_dir = dirs
-        .user
-        .as_ref()
-        .ok_or_else(|| "Cannot locate the autostart folder (HOME is not set)".to_owned())?;
-    let user_file = user_dir.join(DESKTOP_FILE_NAME);
-
-    if enabled {
-        let exec = format_startup_command(exe_path)?;
-        fs::create_dir_all(user_dir)
-            .map_err(|e| format!("Failed to create {}: {e}", user_dir.display()))?;
-        write_atomically(&user_file, &desktop_entry(&exec))
-            .map_err(|e| format!("Failed to write {}: {e}", user_file.display()))
-    } else if dirs.system_file().is_some() {
-        fs::create_dir_all(user_dir)
-            .map_err(|e| format!("Failed to create {}: {e}", user_dir.display()))?;
-        write_atomically(
-            &user_file,
-            "[Desktop Entry]\nType=Application\nName=DSMaster\nHidden=true\n",
-        )
-        .map_err(|e| format!("Failed to write {}: {e}", user_file.display()))
-    } else {
-        match fs::remove_file(&user_file) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("Failed to remove {}: {e}", user_file.display())),
-        }
+fn set_enabled_at(file: &Path, enabled: bool, exe_path: &Path) -> Result<(), String> {
+    if !enabled {
+        return match fs::remove_file(file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                Err(format!("Could not remove {}: {e}", file.display()))
+            }
+            _ => Ok(()),
+        };
     }
-}
-
-/// The binary to launch at login: the AppImage itself when running from one.
-fn startup_target() -> Result<PathBuf, String> {
-    if let Some(appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from)
-        && appimage.is_absolute()
-        && appimage.is_file()
-    {
-        return Ok(appimage);
-    }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    Ok(live_exe_path(exe))
+    let exec = format_startup_command(exe_path)?;
+    let dir = file.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    // Write to a temp file and rename, so a half-written entry is never picked up.
+    let tmp = file.with_extension("desktop.tmp");
+    fs::write(&tmp, desktop_entry(&exec))
+        .and_then(|()| fs::rename(&tmp, file))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Could not write {}: {e}", file.display())
+        })
 }
 
 /// When the running binary was replaced on disk (e.g. `install.sh` re-run or an update while
@@ -192,21 +118,25 @@ fn live_exe_path(exe: PathBuf) -> PathBuf {
     if exe.exists() || !bytes.ends_with(SUFFIX) {
         return exe;
     }
-    let original = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..bytes.len() - SUFFIX.len()]));
+    let original = PathBuf::from(std::ffi::OsStr::from_bytes(
+        &bytes[..bytes.len() - SUFFIX.len()],
+    ));
     if original.is_file() { original } else { exe }
 }
 
 pub fn is_run_at_startup_enabled() -> bool {
-    is_enabled_in(&AutostartDirs::from_env())
+    autostart_file().is_some_and(|f| is_enabled_at(&f))
 }
 
 pub fn set_run_at_startup(enabled: bool) -> Result<(), String> {
-    let target = if enabled {
-        startup_target()?
+    let file = autostart_file()
+        .ok_or_else(|| "Cannot find your autostart folder (HOME is not set)".to_owned())?;
+    let exe = if enabled {
+        live_exe_path(std::env::current_exe().map_err(|e| e.to_string())?)
     } else {
         PathBuf::new()
     };
-    set_enabled_in(&AutostartDirs::from_env(), enabled, &target)
+    set_enabled_at(&file, enabled, &exe)
 }
 
 #[cfg(test)]
@@ -227,29 +157,11 @@ mod tests {
         let _ = std::fs::remove_dir(&dir);
     }
 
-    struct TempDirs {
-        root: PathBuf,
-        dirs: AutostartDirs,
-    }
-
-    impl TempDirs {
-        fn new(tag: &str) -> Self {
-            let root = std::env::temp_dir()
-                .join(format!("dsmaster-autostart-{tag}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            fs::create_dir_all(&root).unwrap();
-            let dirs = AutostartDirs {
-                user: Some(root.join("config/autostart")),
-                system: vec![root.join("xdg/autostart")],
-            };
-            Self { root, dirs }
-        }
-    }
-
-    impl Drop for TempDirs {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
+    fn temp_file(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("dsmaster-autostart-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        root.join("autostart").join(DESKTOP_FILE_NAME)
     }
 
     #[test]
@@ -267,55 +179,33 @@ mod tests {
 
     #[test]
     fn enable_disable_roundtrip() {
-        let t = TempDirs::new("roundtrip");
-        assert!(!is_enabled_in(&t.dirs));
+        let file = temp_file("roundtrip");
+        assert!(!is_enabled_at(&file));
 
-        set_enabled_in(&t.dirs, true, Path::new("/usr/local/bin/dsmaster")).unwrap();
-        assert!(is_enabled_in(&t.dirs));
-        let written = fs::read_to_string(t.dirs.user_file().unwrap()).unwrap();
+        set_enabled_at(&file, true, Path::new("/usr/local/bin/dsmaster")).unwrap();
+        assert!(is_enabled_at(&file));
+        let written = fs::read_to_string(&file).unwrap();
         assert!(written.starts_with("[Desktop Entry]\n"));
         assert!(written.contains("Exec=\"/usr/local/bin/dsmaster\"\n"));
-        assert!(written.contains("Icon=dsmaster\n"));
 
-        set_enabled_in(&t.dirs, false, Path::new("")).unwrap();
-        assert!(!is_enabled_in(&t.dirs));
-        assert!(!t.dirs.user_file().unwrap().exists());
+        set_enabled_at(&file, false, Path::new("")).unwrap();
+        assert!(!file.exists());
         // Disabling twice is fine.
-        set_enabled_in(&t.dirs, false, Path::new("")).unwrap();
+        set_enabled_at(&file, false, Path::new("")).unwrap();
+        let _ = fs::remove_dir_all(file.parent().unwrap().parent().unwrap());
     }
 
     #[test]
     fn honors_hidden_and_gnome_enabled_keys() {
-        let t = TempDirs::new("keys");
-        let user = t.dirs.user_file().unwrap();
-        fs::create_dir_all(user.parent().unwrap()).unwrap();
-
-        fs::write(&user, "[Desktop Entry]\nType=Application\nHidden=true\n").unwrap();
-        assert!(!is_enabled_in(&t.dirs));
-        fs::write(&user, "[Desktop Entry]\nX-GNOME-Autostart-enabled=false\n").unwrap();
-        assert!(!is_enabled_in(&t.dirs));
+        assert!(!entry_is_enabled(
+            "[Desktop Entry]\nType=Application\nHidden=true\n"
+        ));
+        assert!(!entry_is_enabled(
+            "[Desktop Entry]\nX-GNOME-Autostart-enabled=false\n"
+        ));
         // Keys outside the main group don't count.
-        fs::write(
-            &user,
-            "[Desktop Entry]\nExec=x\n[Desktop Action a]\nHidden=true\n",
-        )
-        .unwrap();
-        assert!(is_enabled_in(&t.dirs));
-    }
-
-    #[test]
-    fn system_entry_is_overridden_not_deleted() {
-        let t = TempDirs::new("system");
-        let system = t.dirs.system[0].join(DESKTOP_FILE_NAME);
-        fs::create_dir_all(system.parent().unwrap()).unwrap();
-        fs::write(&system, desktop_entry("dsmaster")).unwrap();
-        assert!(is_enabled_in(&t.dirs));
-
-        set_enabled_in(&t.dirs, false, Path::new("")).unwrap();
-        assert!(system.exists());
-        assert!(!is_enabled_in(&t.dirs));
-
-        set_enabled_in(&t.dirs, true, Path::new("/opt/dsmaster")).unwrap();
-        assert!(is_enabled_in(&t.dirs));
+        assert!(entry_is_enabled(
+            "[Desktop Entry]\nExec=x\n[Desktop Action a]\nHidden=true\n"
+        ));
     }
 }

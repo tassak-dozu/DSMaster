@@ -241,12 +241,7 @@ pub fn stage_frame(from: StageKind, to: StageKind, elapsed_ms: f32) -> StageFram
         return settled_frame(to);
     }
     match (from, to) {
-        (_, StageKind::None) => StageFrame {
-            slot_h: 0.0,
-            flat: None,
-            orbit: None,
-            orbit_on_top: false,
-        },
+        (_, StageKind::None) | (StageKind::Orbit, StageKind::Orbit) => settled_frame(to),
         (StageKind::Flat(h0), StageKind::Flat(h1)) => {
             let e = ease_in_out_cubic(t / RESIZE_MS);
             let h = lerp(h0, h1, e);
@@ -330,7 +325,6 @@ pub fn stage_frame(from: StageKind, to: StageKind, elapsed_ms: f32) -> StageFram
                 orbit_on_top: true,
             }
         }
-        (StageKind::Orbit, StageKind::Orbit) => settled_frame(to),
         (StageKind::None, StageKind::Orbit) => {
             let e = ease_out_cubic(t / ENTER_MS);
             StageFrame {

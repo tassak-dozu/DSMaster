@@ -1,29 +1,24 @@
-//! Client-side window decorations for the frameless main window.
+//! Client-side window decorations for the frameless main window (Linux).
 //!
-//! On Windows the custom titlebar relies on GPUI's native caption hit-testing
-//! (`window_control_area`) and the OS draws the frame, so nothing here applies:
-//! `window_decorations()` always reports [`Decorations::Server`] there.
-//!
-//! On Linux the window requests client-side decorations (see `main.rs`). When the
-//! compositor honours that ([`Decorations::Client`]: GNOME/Mutter, KWin, wlroots, or X11 with
-//! a compositing manager) DSMaster draws its own frame: a transparent shadow inset that also
-//! serves as the resize grab area, a 1 px border, rounded corners on untiled sides, and
-//! drag / double-click / window-menu / minimize / maximize / close behaviour in the titlebar.
-//! When the compositor insists on server-side decorations (X11 without a compositor, or a
-//! Wayland compositor that forces SSD) the frame is left to it and DSMaster hides its own
+//! On Windows the OS draws the frame and the titlebar uses native caption hit-testing, so
+//! `window_decorations()` reports [`Decorations::Server`] and nothing here applies. On Linux
+//! the window requests client-side decorations (see `main.rs`); when the compositor honours
+//! that, DSMaster draws a transparent shadow inset (also the resize grab area), a 1 px border
+//! and rounded untiled corners. Under server-side decorations (X11 without a compositor, or a
+//! compositor forcing SSD) the frame is left to the compositor and DSMaster hides its own
 //! duplicate window buttons.
 
 use gpui::{
-    AnyElement, Bounds, CursorStyle, Decorations, Div, HitboxBehavior, Hsla, MouseButton, Pixels,
-    Point, ResizeEdge, Size, Tiling, Window, canvas, div, point, prelude::*, px, transparent_black,
+    AnyElement, Bounds, CursorStyle, Decorations, Div, HitboxBehavior, MouseButton, Pixels, Point,
+    ResizeEdge, Size, Tiling, Window, black, canvas, div, point, prelude::*, px, transparent_black,
 };
 
 use super::theme::{BORDER_STRONG, color};
 
 /// Width of the transparent shadow inset around the window (also the resize grab area).
-pub const SHADOW_SIZE: Pixels = px(10.0);
+const SHADOW_SIZE: Pixels = px(10.0);
 /// Corner radius of the decorated window on untiled corners.
-pub const CORNER_RADIUS: Pixels = px(10.0);
+const CORNER_RADIUS: Pixels = px(10.0);
 /// Width of the hairline border drawn around the window content.
 const BORDER_WIDTH: Pixels = px(1.0);
 /// How far along an edge (measured from the corner) the diagonal resize handles reach.
@@ -118,37 +113,17 @@ pub fn resize_edge(
     size: Size<Pixels>,
     tiling: Tiling,
 ) -> Option<ResizeEdge> {
-    let content = Bounds::new(
-        point(
-            if tiling.left { px(0.0) } else { inset },
-            if tiling.top { px(0.0) } else { inset },
-        ),
-        Size {
-            width: size.width
-                - if tiling.left { px(0.0) } else { inset }
-                - if tiling.right { px(0.0) } else { inset },
-            height: size.height
-                - if tiling.top { px(0.0) } else { inset }
-                - if tiling.bottom { px(0.0) } else { inset },
-        },
-    );
-    if content.contains(&pos)
-        || pos.x < px(0.0)
-        || pos.y < px(0.0)
-        || pos.x >= size.width
-        || pos.y >= size.height
-    {
+    if pos.x < px(0.0) || pos.y < px(0.0) || pos.x >= size.width || pos.y >= size.height {
         return None;
     }
-
     let near_top = !tiling.top && pos.y < inset + CORNER_GRAB;
     let near_bottom = !tiling.bottom && pos.y >= size.height - inset - CORNER_GRAB;
     let near_left = !tiling.left && pos.x < inset + CORNER_GRAB;
     let near_right = !tiling.right && pos.x >= size.width - inset - CORNER_GRAB;
     let on_top = !tiling.top && pos.y < inset;
-    let on_bottom = !tiling.bottom && pos.y >= size.height - inset;
+    let on_bottom = !tiling.bottom && pos.y > size.height - inset;
     let on_left = !tiling.left && pos.x < inset;
-    let on_right = !tiling.right && pos.x >= size.width - inset;
+    let on_right = !tiling.right && pos.x > size.width - inset;
 
     let edge = if (on_top && near_left) || (on_left && near_top) {
         ResizeEdge::TopLeft
@@ -213,12 +188,7 @@ pub fn decorate(content: Div, frame: WindowFrame, window: &mut Window) -> AnyEle
         .when(!tiling.right, |d| d.border_r(BORDER_WIDTH))
         .when(!tiling.is_tiled(), |d| {
             d.shadow(vec![gpui::BoxShadow {
-                color: Hsla {
-                    h: 0.0,
-                    s: 0.0,
-                    l: 0.0,
-                    a: 0.45,
-                },
+                color: black().opacity(0.45),
                 blur_radius: SHADOW_SIZE / 2.0,
                 spread_radius: px(0.0),
                 offset: point(px(0.0), px(0.0)),
@@ -298,7 +268,7 @@ mod tests {
         for (x, y) in [
             (10.0, 10.0),
             (500.0, 400.0),
-            (989.9, 789.9),
+            (990.0, 790.0),
             (10.0, 789.0),
             (989.0, 10.0),
         ] {

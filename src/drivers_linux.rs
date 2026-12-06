@@ -1,20 +1,9 @@
 //! Device-permission setup on Linux (the counterpart of the Windows driver installers).
 //!
-//! Linux needs no third-party kernel drivers: the in-tree `uinput` and `uhid` modules provide
-//! virtual devices and the DualSense is a plain hidraw/evdev device. What a desktop user lacks
-//! is *access*, so "installing a driver" means installing DSMaster's udev rules (granting the
-//! active seat user `uaccess` to `/dev/uinput`, `/dev/uhid` and the DualSense hidraw/evdev
-//! nodes) plus a modules-load.d entry, through one interactive `pkexec` (polkit) prompt.
-//!
-//! The Windows driver kinds are kept so the UI stays backend-agnostic:
-//!
-//! | `DriverKind`  | Linux capability                                          |
-//! |---------------|-----------------------------------------------------------|
-//! | `VigemBus`    | uinput — virtual Xbox 360 / DualShock 4, mouse & keyboard |
-//! | `UsbipWin2`   | UHID — virtual DualSense                                  |
-//! | `HidHide`     | controller access — hidraw + evdev (cloaking)            |
-//!
-//! Every kind installs the same rule set, so one prompt fixes all three.
+//! Linux needs no extra kernel drivers, only access: one `pkexec` prompt installs DSMaster's
+//! udev rules (`uaccess` on `/dev/uinput`, `/dev/uhid` and the DualSense hidraw/evdev nodes)
+//! plus a modules-load.d entry. The Windows `DriverKind`s are kept so the UI stays
+//! backend-agnostic; every kind installs the same rule set, so one prompt fixes all three.
 
 use std::io;
 use std::process::{Command, Stdio};
@@ -23,10 +12,8 @@ use std::thread;
 
 use parking_lot::Mutex;
 
-/// udev rules granting device access (installed to `/etc/udev/rules.d`).
-pub const UDEV_RULES: &str = include_str!("../packaging/linux/70-dsmaster.rules");
-/// modules-load.d entry loading `uinput` and `uhid` at boot.
-pub const MODULES_LOAD_CONF: &str = include_str!("../packaging/linux/dsmaster-modules.conf");
+const UDEV_RULES: &str = include_str!("../packaging/linux/70-dsmaster.rules");
+const MODULES_LOAD_CONF: &str = include_str!("../packaging/linux/dsmaster-modules.conf");
 
 const UDEV_RULES_DEST: &str = "/etc/udev/rules.d/70-dsmaster.rules";
 const MODULES_LOAD_DEST: &str = "/etc/modules-load.d/dsmaster-modules.conf";
@@ -56,9 +43,9 @@ pub fn device_rules_installed() -> bool {
 impl DriverKind {
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::VigemBus => "uinput",
+            Self::VigemBus => "Virtual controllers",
             Self::HidHide => "Controller access",
-            Self::UsbipWin2 => "UHID",
+            Self::UsbipWin2 => "Virtual DualSense",
         }
     }
 }
@@ -83,14 +70,14 @@ impl DriverInstallJob {
         let spawned = thread::Builder::new()
             .name("ds-drv-perms".to_owned())
             .spawn(move || {
-                // Nothing to download: the rules ship inside the binary.
                 *phase_bg.lock() = DriverInstallPhase::RunningInstaller;
                 let result = install_device_permissions();
                 *phase_bg.lock() = DriverInstallPhase::Finished(result);
             });
         if let Err(err) = spawned {
-            *phase.lock() =
-                DriverInstallPhase::Finished(Err(format!("Failed to start installer: {err}")));
+            *phase.lock() = DriverInstallPhase::Finished(Err(format!(
+                "Could not start the permission setup ({err})"
+            )));
         }
 
         Self { kind, phase }
@@ -151,40 +138,37 @@ fn build_install_script_to(rules_dest: &str, modules_dest: &str) -> String {
     script
 }
 
+const TERMINAL_HINT: &str =
+    "run ./install.sh --system from the DSMaster download folder in a terminal instead";
+
 /// Maps a failed `pkexec` run to a user-facing message.
 fn describe_pkexec_failure(code: Option<i32>, stderr: &str) -> String {
     let stderr = stderr.trim();
     if stderr.contains("No authentication agent found") {
-        return "No polkit authentication agent is running — install the udev rules with \
-                packaging/linux/install.sh from a terminal (sudo)"
-            .to_owned();
+        return format!("No password prompt is available on this desktop; {TERMINAL_HINT}");
     }
     match code {
-        Some(126) => "Authorization was canceled".to_owned(),
-        Some(127) => "Authorization failed or was not granted".to_owned(),
-        _ if stderr.is_empty() => format!("Permission setup failed (exit {code:?})"),
-        _ => format!(
-            "Permission setup failed: {}",
-            stderr.lines().last().unwrap_or(stderr)
-        ),
+        Some(126) => "Canceled".to_owned(),
+        Some(127) => "Not authorized (wrong password or no administrator rights)".to_owned(),
+        _ => match stderr.lines().last() {
+            Some(detail) => format!("{detail}; {TERMINAL_HINT}"),
+            None => format!("unexpected error; {TERMINAL_HINT}"),
+        },
     }
 }
 
 fn install_device_permissions() -> Result<(), String> {
-    let script = build_install_script();
     let out = Command::new(PKEXEC)
         .arg(SHELL)
         .arg("-c")
-        .arg(&script)
+        .arg(build_install_script())
         .stdin(Stdio::null())
         .output()
         .map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
-                "pkexec (polkit) is not installed — install the udev rules with \
-                 packaging/linux/install.sh from a terminal (sudo)"
-                    .to_owned()
+                format!("polkit (pkexec) is not installed; {TERMINAL_HINT}")
             } else {
-                format!("Failed to run pkexec: {e}")
+                format!("Could not run pkexec ({e}); {TERMINAL_HINT}")
             }
         })?;
     if out.status.success() {
@@ -223,26 +207,13 @@ mod tests {
         assert_eq!(modules, ["uinput", "uhid"]);
     }
 
-    #[test]
-    fn install_script_embeds_files_verbatim() {
-        assert!(!UDEV_RULES.contains(HEREDOC_MARKER));
-        assert!(!MODULES_LOAD_CONF.contains(HEREDOC_MARKER));
-        let script = build_install_script();
-        assert!(script.contains(UDEV_RULES));
-        assert!(script.contains(MODULES_LOAD_CONF));
-        assert!(
-            script.contains(
-                "install -D -m 0644 \"$tmp/rules\" '/etc/udev/rules.d/70-dsmaster.rules'"
-            )
-        );
-        assert!(script.contains("udevadm control --reload-rules"));
-        assert!(script.contains("udevadm trigger"));
-    }
-
     /// Runs the generated script with a stubbed root filesystem: every absolute destination
     /// and privileged tool is redirected so it can execute unprivileged.
     #[test]
     fn install_script_runs_in_sandbox() {
+        assert!(
+            !UDEV_RULES.contains(HEREDOC_MARKER) && !MODULES_LOAD_CONF.contains(HEREDOC_MARKER)
+        );
         let root = std::env::temp_dir().join(format!("dsmaster-drv-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let bin = root.join("bin");
@@ -301,30 +272,15 @@ mod tests {
 
     #[test]
     fn pkexec_failures_are_friendly() {
-        assert_eq!(
-            describe_pkexec_failure(Some(126), ""),
-            "Authorization was canceled"
-        );
-        assert_eq!(
-            describe_pkexec_failure(
-                Some(127),
-                "Error executing command as another user: Not authorized"
-            ),
-            "Authorization failed or was not granted"
+        assert_eq!(describe_pkexec_failure(Some(126), ""), "Canceled");
+        assert!(describe_pkexec_failure(Some(127), "Not authorized").starts_with("Not authorized"));
+        assert!(
+            describe_pkexec_failure(Some(127), "No authentication agent found.")
+                .contains("./install.sh --system")
         );
         assert!(
-            describe_pkexec_failure(Some(127), "No authentication agent found.").contains("polkit")
+            describe_pkexec_failure(Some(1), "line1\nudevadm: boom\n")
+                .starts_with("udevadm: boom;")
         );
-        assert_eq!(
-            describe_pkexec_failure(Some(1), "line1\nudevadm: boom\n"),
-            "Permission setup failed: udevadm: boom"
-        );
-    }
-
-    #[test]
-    fn linux_display_names() {
-        assert_eq!(DriverKind::VigemBus.display_name(), "uinput");
-        assert_eq!(DriverKind::UsbipWin2.display_name(), "UHID");
-        assert_eq!(DriverKind::HidHide.display_name(), "Controller access");
     }
 }
