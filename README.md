@@ -4,7 +4,7 @@
 </h1>
 
 <p align="center">
-  Fast, lightweight Windows app for PlayStation 5 DualSense and DualSense Edge controllers, built in Rust with a GPU-accelerated <a href="https://gpui.rs/">GPUI</a> interface.
+  Fast, lightweight Windows &amp; Linux app for PlayStation 5 DualSense and DualSense Edge controllers, built in Rust with a GPU-accelerated <a href="https://gpui.rs/">GPUI</a> interface.
 </p>
 
 ![DSMaster Overview](assets/screenshot.jpg)
@@ -12,11 +12,11 @@
 ## Features
 
 - **USB & Bluetooth DualSense / DualSense Edge:** Plug-and-play support over USB or Bluetooth with live input monitoring, battery level, and hardware/firmware diagnostics.
-- **Controller Emulation:** Emulate an **Xbox 360** or **DualShock 4** controller (via ViGEmBus), or a **Virtual DualSense** (via `usbip-win2`) so games get native adaptive triggers, lightbar RGB, player LEDs, and rumble even over Bluetooth.
-- **Double-Input Protection:** Built-in **HidHide** cloaking hides your physical controller from games so you never get duplicate inputs.
+- **Controller Emulation:** Emulate an **Xbox 360** or **DualShock 4** controller (ViGEmBus on Windows, `uinput` on Linux), or a **Virtual DualSense** (`usbip-win2` on Windows, `UHID` on Linux) so games get native adaptive triggers, lightbar RGB, player LEDs, and rumble even over Bluetooth.
+- **Double-Input Protection:** Built-in cloaking hides your physical controller from games so you never get duplicate inputs (**HidHide** on Windows, an exclusive evdev grab on Linux — see the [Linux notes](#linux)).
 - **Adaptive Triggers & Rumble:** Independent L2/R2 trigger presets (`Off`, `Soft`, `Rigid`, `Weapon`, `Bow`, `Slope`, `Pulse`, `Machine`, `Galloping`, `Custom`), custom force/position tuning, and rumble intensity scaling with live motor testing.
 - **Lighting & LEDs:** Full RGB color picker, lightbar animations (`Static`, `Breathing`, `Rainbow`, `Battery`, `Trigger`), brightness control, player LEDs, mic mute LED override, low-battery red flash, and idle dim timer.
-- **Bluetooth Audio, Mic & Audio-to-Haptics:** Stream PC audio to the controller's built-in speaker or 3.5 mm headphone jack over Bluetooth, use the controller's microphone as a Windows input device, and turn PC or controller audio into live HD haptics.
+- **Bluetooth Audio, Mic & Audio-to-Haptics:** Stream PC audio to the controller's built-in speaker or 3.5 mm headphone jack over Bluetooth, use the controller's microphone as a system input device (Windows Sound, or PipeWire / PulseAudio on Linux), and turn PC or controller audio into live HD haptics.
 - **Sticks, Triggers, Remapping & Hotkeys:** Radial/Axial deadzones, anti-deadzone, outer deadzone, response curves, hair-triggers, full button-to-button remapping, Turbo rapid-fire, and **keyboard hotkeys, media keys, and multi-step macros** (e.g. bind the controller's Mic button to mute Discord).
 - **Touchpad Mouse, Gyro Aim & Flick Stick:** Use the touchpad as a desktop mouse (2-finger scroll, tap-to-click, split L/R click), aim with calibrated gyro (mouse or right stick), and snap-turn with **Flick Stick**.
 - **Emulator & Mod Support:** Built-in **CemuHook / DSU** motion server (port `26760`) for Cemu, Dolphin, Ryujinx, and RPCS3, plus a **DSX-compatible UDP mod server** (port `6969`) for game mods that drive adaptive triggers and LEDs.
@@ -24,44 +24,116 @@
 
 ## Requirements
 
+### Windows
+
 - Windows 10 or Windows 11 (x64)
 - [Nefarius ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) driver for Xbox 360 and DualShock 4 emulation
 - [Nefarius HidHide](https://github.com/nefarius/HidHide/releases) driver (optional) for hiding the physical controller
 - [vadimgrn/usbip-win2](https://github.com/vadimgrn/usbip-win2/releases) (BSD-2-Clause, optional) for Virtual DualSense emulation. *Anti-cheat note:* Virtual USB/IP emulation is intended for single-player and native-DualSense PC titles; switch DSMaster to **Passthrough** mode (and avoid running `usbip-win2`) when playing competitive titles with strict kernel anti-cheat (e.g., FACEIT, Vanguard, Ricochet).
 
+### Linux
+
+- x86_64 desktop on Wayland or X11, with a Vulkan driver (Mesa or the proprietary NVIDIA driver)
+- Kernel with the in-tree `hid-playstation` driver (5.12+; the DualSense Edge needs a recent kernel) and the `uinput` and `uhid` modules (enabled on every mainstream distribution kernel)
+- PipeWire (with `pipewire-pulse`) or PulseAudio, plus the `pactl` and `parec` tools (Fedora/Debian/Ubuntu: `pulseaudio-utils`; Arch: `libpulse`) for Bluetooth audio, the virtual speaker/microphone and microphone mute
+- BlueZ for Bluetooth controllers (pairing, idle auto-disconnect)
+- polkit (`pkexec`) for the in-app permission setup, or `sudo` for `install.sh --system`
+- A StatusNotifierItem tray host for the tray icon: KDE Plasma, Cinnamon, XFCE, LXQt, Budgie, wlroots bars (e.g. Waybar)… On GNOME install the *AppIndicator and KStatusNotifierItem Support* extension.
+
+#### Install
+
+Download `DSMaster-<version>-linux-x86_64.tar.gz` from [Releases](https://github.com/tassak-dozu/DSMaster/releases), then:
+
+```sh
+tar xzf DSMaster-*-linux-x86_64.tar.gz
+cd DSMaster-*-linux-x86_64
+./install.sh --system   # per-user app install + device permissions (asks for sudo)
+```
+
+`./install.sh` alone installs only the app (`~/.local/bin/dsmaster`, the app-menu entry and icon); `./install.sh --uninstall [--system]` removes it again.
+
+#### Permissions
+
+DSMaster needs no extra kernel drivers on Linux, only access to a few device nodes. The udev rules in [`packaging/linux/70-dsmaster.rules`](packaging/linux/70-dsmaster.rules) grant the logged-in user (`uaccess`) access to `/dev/uinput`, `/dev/uhid` and the DualSense `hidraw` / `evdev` nodes (USB and Bluetooth, DualSense and DualSense Edge), and [`dsmaster-modules.conf`](packaging/linux/dsmaster-modules.conf) loads `uinput` and `uhid` at boot. Install them with `./install.sh --system`, or from **Settings → System permissions → Set up permissions** inside the app (one `pkexec` prompt). Reconnect the controller afterwards. If Steam is installed, its own udev rules may already grant some of this access.
+
+#### Linux feature matrix
+
+| Feature | Linux | Notes |
+| --- | --- | --- |
+| USB & Bluetooth DualSense / Edge input, output, battery, firmware info | Yes | Through `hidraw` alongside the kernel `hid-playstation` driver |
+| Xbox 360 / DualShock 4 emulation | Yes | `uinput` virtual gamepads |
+| Virtual DualSense | Yes | `UHID` virtual device. It has no USB audio interface: speaker and microphone go through the PipeWire / PulseAudio virtual devices instead |
+| Cloak (double-input protection) | Partial | Exclusive `EVIOCGRAB` on the controller's evdev nodes hides it from evdev / SDL-evdev games. It cannot hide the `hidraw` node, so Steam Input and SDL's HIDAPI backend still see the physical controller — disable Steam's PlayStation controller support (or use the virtual controller through Steam) when that causes double input |
+| Bluetooth speaker / headphone audio, Audio-to-Haptics | Yes | Captures the default output's monitor via `parec` (or `pw-record`) |
+| Virtual speaker & microphone devices | Yes | PipeWire / PulseAudio virtual sink and source |
+| Mic button controls the system microphone | Yes | Default PipeWire / PulseAudio source mute |
+| Keyboard hotkeys, media keys, macros, touchpad mouse, gyro mouse | Yes | `uinput` virtual keyboard / mouse. Hotkey **recording** works while the DSMaster window is focused (Windows records globally) |
+| Per-app profile switching | Partial | Reads the focused X11 / XWayland window. Wine / Proton games appear as their `.exe` name (e.g. `eldenring.exe`), native games by process name (e.g. `hl2_linux`). Native Wayland windows cannot be detected |
+| CemuHook DSU & DSX UDP servers | Yes | Same ports as on Windows |
+| Tray icon & desktop notifications | Yes | StatusNotifierItem + freedesktop notifications |
+| Hide to tray / Start minimized | Partial | X11: the window is fully hidden. Wayland does not let apps hide their own window, so DSMaster minimizes instead (it also minimizes when no tray host is running). Run with `WAYLAND_DISPLAY=` (XWayland) for true hide-to-tray |
+| Launch at login | Yes | XDG autostart entry |
+| Bluetooth idle auto-disconnect | Yes | BlueZ |
+| Auto-updater | Yes | Verifies the release tarball against `SHA256SUMS.txt` |
+
 ## Building
 
-### MSVC (with Windows 11 SDK)
+### Windows: MSVC (with Windows 11 SDK)
 
 ```powershell
 cargo build --release
 ```
 
-### MinGW / GNU (`x86_64-pc-windows-gnu`)
+### Windows: MinGW / GNU (`x86_64-pc-windows-gnu`)
 
 ```powershell
 cargo build --profile gui
 ```
 
-Run unit tests:
+### Linux
 
-```powershell
+Install a C/C++ toolchain and the GPUI windowing libraries:
+
+```sh
+# Fedora
+sudo dnf install gcc gcc-c++ libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel wayland-devel vulkan-loader
+# Debian / Ubuntu
+sudo apt install build-essential libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan1
+# Arch
+sudo pacman -S --needed base-devel libxkbcommon libxkbcommon-x11 libxcb wayland vulkan-icd-loader
+```
+
+Then build and install from the checkout:
+
+```sh
+cargo build --release
+packaging/linux/install.sh --system
+```
+
+Set `RUST_LOG` (e.g. `RUST_LOG=dsmaster=debug`) to change the log level; Linux builds log warnings and DSMaster's own info messages to stderr by default.
+
+### Tests
+
+```sh
 cargo test
 ```
 
 ## Architecture
 
+Platform-independent code (protocol, processing, profiles, UI) is shared; every OS-specific module has a Windows and a Linux implementation with an identical API, selected at compile time with `#[cfg_attr(windows, path = …)]` / `#[cfg_attr(target_os = "linux", path = …)]` (Linux files are named `*_linux.rs`, `linux.rs` or `sys_linux.rs`).
+
 - `src/protocol/` — Zero-allocation DualSense USB/Bluetooth report parser & encoder, output parser/encoder, IMU calibration, adaptive trigger payloads, synthetic feature reports (`0x05`, `0x09`, `0x20`), and clean-room USB/HID descriptors.
-- `src/hid/` — Overlapped Win32 HID transport, 3-layer virtual-device self-exclusion, PnP device arrival/removal monitor, and Bluetooth power disconnect (`IOCTL_BTH_DISCONNECT_DEVICE`).
-- `src/emu/` — DualSense-to-XUSB/DS4 mapping, pure-Rust `ViGEmBus` IOCTL client, and clean-room USB/IP v1.1.1 Virtual DualSense & UAC audio backend (`usbip-win2`).
-- `src/cloak/` — Direct `HidHide` IOCTL client, virtual-device safety guards, and NT path translation.
-- `src/engine/` — MMCSS `"Games"` per-controller I/O loop, input processing, mouse/Flick Stick & keyboard/macro injection, CemuHook DSU & DSX UDP servers, `ArcSwap` profiles, foreground app watcher, and wait-free `SeqLock` telemetry.
-- `src/tray.rs`, `src/startup.rs`, `src/drivers.rs`, `src/updater.rs` — Dynamic battery system tray & notifications, single-instance guard, Windows startup registration, driver installer, and GitHub Releases updater.
-- `src/ui/` — GPUI interface (`theme`, `widgets`, `icons`, `controller_view`, `DsMasterView`).
+- `src/hid/` — HID transport (`device.rs`: overlapped Win32 HID · `device_linux.rs`: `hidraw`), enumeration (`enumerate/sys_*.rs`), device arrival/removal monitor (`hotplug.rs` PnP · `hotplug_linux.rs` udev/sysfs), virtual-device self-exclusion, and Bluetooth power disconnect (`bt_power.rs` `IOCTL_BTH_DISCONNECT_DEVICE` · `bt_power_linux.rs` BlueZ).
+- `src/emu/` — DualSense-to-XUSB/DS4 mapping; Xbox 360 / DS4 backends (`vigem/` pure-Rust `ViGEmBus` IOCTL client · `vigem_linux/` `uinput`); Virtual DualSense (`dualsense/` clean-room USB/IP v1.1.1 for `usbip-win2` · `dualsense_linux/` `UHID`); virtual speaker/mic (`audio_device.rs` UAC over USB/IP · `audio_device_linux.rs` PipeWire / PulseAudio).
+- `src/cloak/` — Physical-controller cloaking (`mod.rs`: direct `HidHide` IOCTL client with NT path translation · `linux.rs`: `EVIOCGRAB` on the controller's evdev nodes), with virtual-device safety guards.
+- `src/engine/` — Per-controller I/O loop (MMCSS `"Games"` on Windows), input processing, mouse/Flick Stick & keyboard/macro injection (`mouse/`, `keyboard/`: `SendInput` · `uinput`), Bluetooth audio (`bt_audio/`: WASAPI · PipeWire/PulseAudio), system mic mute (`win_mic*.rs`), foreground app watcher (`app_watcher*.rs`), CemuHook DSU & DSX UDP servers, `ArcSwap` profiles, and wait-free `SeqLock` telemetry.
+- `src/tray/`, `src/startup*.rs`, `src/drivers*.rs`, `src/updater*.rs` — System tray & notifications (Shell notify icon · StatusNotifierItem + freedesktop notifications), single-instance guard, launch at startup (registry · XDG autostart), driver installers (official installers · udev permission rules via `pkexec`), and GitHub Releases updater.
+- `src/ui/` — GPUI interface (`theme`, `widgets`, `icons`, `controller_view`, `sidebar`, `DsMasterView`), plus `platform_text.rs` (per-platform wording), `window_chrome.rs` (Linux client-side decorations: shadow, resize edges, window buttons), `native_window_*.rs` (hide-to-tray: `ShowWindow` · X11 withdraw / Wayland minimize), and `vk_map.rs` (GPUI key names → Windows virtual-key codes for hotkey recording on Linux).
+- `packaging/linux/` — udev rules, modules-load.d entry, desktop entry, icon, and `install.sh`.
 
 ## Disclaimer
 
-DSMaster is an independent, clean-room open-source project and is not affiliated with, endorsed by, or sponsored by Sony Interactive Entertainment LLC, Microsoft Corporation, or Valve Corporation. PlayStation, DualSense, DualShock, and Xbox are trademarks of their respective owners, used strictly for interoperability identification.
+DSMaster is an independent, clean-room open-source project and is not affiliated with, endorsed by, or sponsored by Sony Interactive Entertainment LLC, Microsoft Corporation, or Valve Corporation. Linux is a registered trademark of Linus Torvalds. PlayStation, DualSense, DualShock, and Xbox are trademarks of their respective owners, used strictly for interoperability identification.
 
 ## License
 

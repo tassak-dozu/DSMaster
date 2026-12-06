@@ -56,12 +56,15 @@ pub enum EmuError {
     #[error("ViGEmBus driver not found; install Nefarius ViGEmBus")]
     DriverNotFound,
     #[error("ViGEmBus version mismatch or rejected")]
+    #[cfg_attr(not(windows), allow(dead_code))]
     IncompatibleVersion,
     #[error("no free ViGEmBus target serial slot")]
+    #[cfg_attr(not(windows), allow(dead_code))]
     NoFreeSlot,
     #[error("virtual DualSense backend error: {0}")]
     VirtualDualSense(String),
     #[error("Win32 API {0} failed with code 0x{1:08X}")]
+    #[cfg_attr(not(windows), allow(dead_code))]
     Win32(&'static str, u32),
     #[error("OS error in {0}: code {1}")]
     Os(&'static str, u32),

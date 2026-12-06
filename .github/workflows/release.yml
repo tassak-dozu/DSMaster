@@ -32,7 +32,7 @@ jobs:
         shell: pwsh
         run: cargo build --release --locked
 
-      - name: Package release archive, installer & checksums
+      - name: Package release archive, installer & partial checksums
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") {
@@ -92,11 +92,12 @@ jobs:
           $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $setupHash = (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $exeHash = (Get-FileHash "target\release\dsmaster.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          # Merged with the Linux checksums into SHA256SUMS.txt by the publish job.
           @(
             "$zipHash  $zipName"
             "$setupHash  $setupName"
             "$exeHash  dsmaster.exe"
-          ) | Set-Content -Path (Join-Path "dist" "SHA256SUMS.txt") -Encoding utf8
+          ) | Set-Content -Path (Join-Path "dist" "SHA256SUMS-windows.txt") -Encoding utf8
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -105,6 +106,111 @@ jobs:
           path: |
             dist/DSMaster-*.zip
             dist/DSMaster-*.exe
+            dist/SHA256SUMS-windows.txt
+
+  release-linux:
+    name: Release (Linux x86_64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libwayland-dev libvulkan-dev libfontconfig-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package release tarball & partial checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="dev-${GITHUB_SHA:0:7}"
+          fi
+
+          name="DSMaster-${tag}-linux-x86_64"
+          stage="dist/${name}"
+          mkdir -p "$stage"
+          install -m 0755 target/release/dsmaster "$stage/dsmaster"
+          install -m 0755 packaging/linux/install.sh "$stage/install.sh"
+          install -m 0644 packaging/linux/70-dsmaster.rules "$stage/70-dsmaster.rules"
+          install -m 0644 packaging/linux/dsmaster-modules.conf "$stage/dsmaster-modules.conf"
+          install -m 0644 packaging/linux/dsmaster.desktop "$stage/dsmaster.desktop"
+          install -m 0644 packaging/linux/dsmaster.svg "$stage/dsmaster.svg"
+          install -m 0644 LICENSE "$stage/LICENSE"
+          install -m 0644 README.md "$stage/README.md"
+
+          tarball="${name}.tar.gz"
+          tar -C dist --owner=0 --group=0 --numeric-owner --sort=name \
+            -czf "dist/${tarball}" "${name}"
+
+          # Merged with the Windows checksums into SHA256SUMS.txt by the publish job.
+          (
+            cd dist
+            sha256sum "${tarball}"
+            (cd "${name}" && sha256sum dsmaster)
+          ) > dist/SHA256SUMS-linux.txt
+          cat dist/SHA256SUMS-linux.txt
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsmaster-release-linux-x86_64
+          path: |
+            dist/DSMaster-*.tar.gz
+            dist/SHA256SUMS-linux.txt
+
+  publish:
+    name: Publish release
+    needs: [release-windows, release-linux]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dsmaster-release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Merge checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          # One combined file for both platforms (LF line endings, no BOM, sorted by name).
+          cat dist/SHA256SUMS-windows.txt dist/SHA256SUMS-linux.txt \
+            | sed -e 's/^\xEF\xBB\xBF//' -e 's/\r$//' -e '/^[[:space:]]*$/d' \
+            | sort -k2 > dist/SHA256SUMS.txt
+          rm dist/SHA256SUMS-windows.txt dist/SHA256SUMS-linux.txt
+          cat dist/SHA256SUMS.txt
+          (cd dist && grep -v -E '  dsmaster(\.exe)?$' SHA256SUMS.txt | sha256sum -c -)
+
+      - name: Upload combined release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsmaster-release
+          path: |
+            dist/DSMaster-*.zip
+            dist/DSMaster-*.exe
+            dist/DSMaster-*.tar.gz
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -115,4 +221,5 @@ jobs:
           files: |
             dist/DSMaster-*.zip
             dist/DSMaster-*.exe
+            dist/DSMaster-*.tar.gz
             dist/SHA256SUMS.txt

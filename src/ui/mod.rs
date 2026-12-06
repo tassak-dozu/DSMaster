@@ -3,11 +3,14 @@ mod dualsense_paths;
 mod icons;
 #[cfg_attr(windows, path = "native_window_windows.rs")]
 #[cfg_attr(target_os = "linux", path = "native_window_linux.rs")]
-mod native_window;
+pub(crate) mod native_window;
+mod platform_text;
 mod sidebar;
 pub mod theme;
 mod toast;
+mod vk_map;
 mod widgets;
+mod window_chrome;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -20,9 +23,9 @@ const NOTICE_TTL: Duration = Duration::from_secs(4);
 const NOTICE_ERROR_TTL: Duration = Duration::from_secs(7);
 
 use gpui::{
-    Bounds, ClipboardItem, Context, Div, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
-    PathBuilder, Pixels, ScrollHandle, SharedString, Subscription, Task, Window, WindowControlArea,
-    canvas, div, point, prelude::*, px, relative,
+    Bounds, ClipboardItem, Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, ScrollHandle, SharedString, Subscription,
+    Task, Window, WindowControlArea, canvas, div, point, prelude::*, px, relative,
 };
 
 use self::controller_view::{ControllerPreviewState, HighlightZone, virtual_dualsense};
@@ -45,6 +48,7 @@ use self::widgets::{
     segmented_button, setting_row, slider_bar, status_info_pill, status_inset_pill, subtle_button,
     sv_color_pad, text_tooltip, toggle_switch, trigger_travel_gauge,
 };
+use self::window_chrome::WindowFrame;
 use crate::cloak::HidHideManager;
 use crate::drivers::{DriverInstallJob, DriverInstallPhase, DriverKind};
 use crate::emu::EmulationMode;
@@ -257,6 +261,16 @@ enum HotkeyRecordTarget {
     MacroStep(RemappableButton),
 }
 
+/// Whether hotkeys are recorded from GPUI key-down events in the DSMaster window.
+/// Windows polls the global key state instead (`poll_recorded_hotkey`), which also works
+/// while another window is focused; Linux has no portable equivalent.
+const KEY_EVENT_HOTKEY_RECORDING: bool = !cfg!(windows);
+
+/// Whether closing the main window must explicitly quit the app. GPUI on Linux keeps the
+/// event loop alive while any window exists (e.g. a toast popup), so a real close quits
+/// explicitly; Windows keeps its existing behaviour.
+const QUIT_ON_MAIN_WINDOW_CLOSE: bool = !cfg!(windows);
+
 const CONNECT_NOTIFY_BATTERY_WAIT: Duration = Duration::from_secs(3);
 const LOW_BATTERY_AFTER_CONNECT_DELAY: Duration = Duration::from_secs(4);
 
@@ -337,6 +351,12 @@ pub struct DsMasterView {
     trigger_dropdown_bounds: Rc<RefCell<[Bounds<Pixels>; 2]>>,
     picker_hsv: (f32, f32, f32),
     main_scroll: ScrollHandle,
+    /// Root focus target; key-down events reach the hotkey recorder through it on platforms
+    /// without global key-state polling (see [`KEY_EVENT_HOTKEY_RECORDING`]).
+    focus_handle: FocusHandle,
+    /// Left button went down on the custom titlebar; the next drag starts a compositor move
+    /// (client-side decorations only).
+    titlebar_move_pending: bool,
     _window_activation_sub: Subscription,
     _watch_task: Task<()>,
     _tray_task: Task<()>,
@@ -370,9 +390,22 @@ impl DsMasterView {
             (init_h, init_s, init_v)
         };
 
-        let window_activation_sub = cx.observe_window_activation(window, |_view, _window, cx| {
+        let window_activation_sub = cx.observe_window_activation(window, |view, window, cx| {
+            // On Linux "hide to tray" may fall back to minimizing (Wayland, or no tray host),
+            // and the user can restore the window from the taskbar / dock instead of the tray.
+            // Becoming active proves the window is visible again, so resync the hidden flag.
+            if window.is_window_active() && view.window_ctl.window_hidden.load(Ordering::Acquire) {
+                view.window_ctl
+                    .window_hidden
+                    .store(false, Ordering::Release);
+                view.sync_tray_state();
+            }
             cx.notify();
         });
+        let focus_handle = cx.focus_handle();
+        if KEY_EVENT_HOTKEY_RECORDING {
+            window.focus(&focus_handle);
+        }
 
         let mut this = Self {
             engine,
@@ -416,6 +449,8 @@ impl DsMasterView {
             trigger_dropdown_bounds: Rc::new(RefCell::new([Bounds::default(); 2])),
             picker_hsv: initial_hsv,
             main_scroll: ScrollHandle::new(),
+            focus_handle,
+            titlebar_move_pending: false,
             _window_activation_sub: window_activation_sub,
             _watch_task: Task::ready(()),
             _tray_task: Task::ready(()),
@@ -544,13 +579,63 @@ impl DsMasterView {
     }
 
     fn poll_hotkey_recording(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(target) = self.recording_hotkey else {
+        if self.recording_hotkey.is_none() {
             return false;
-        };
+        }
         let Some(res) = poll_recorded_hotkey() else {
             return false;
         };
-        self.recording_hotkey = None;
+        self.finish_hotkey_recording(res, cx)
+    }
+
+    /// Starts recording a hotkey for `target`, or stops if it is already being recorded.
+    fn toggle_hotkey_recording(
+        &mut self,
+        target: HotkeyRecordTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.recording_hotkey = if self.recording_hotkey == Some(target) {
+            None
+        } else {
+            if KEY_EVENT_HOTKEY_RECORDING {
+                // Key events are delivered along the focus path; make sure the root has it.
+                window.focus(&self.focus_handle);
+            }
+            Some(target)
+        };
+        cx.notify();
+    }
+
+    /// Key-down handler on the root element: records hotkeys from in-window key presses on
+    /// platforms without global key-state polling (Linux).
+    fn on_root_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !KEY_EVENT_HOTKEY_RECORDING || self.recording_hotkey.is_none() || ev.is_held {
+            return;
+        }
+        let Some(res) = vk_map::recorded_hotkey_from_keystroke(&ev.keystroke) else {
+            return;
+        };
+        cx.stop_propagation();
+        if self.finish_hotkey_recording(res, cx) {
+            cx.notify();
+        }
+    }
+
+    /// Applies a recorder result (`Err` = cancelled) to the active recording target.
+    fn finish_hotkey_recording(
+        &mut self,
+        res: Result<(u16, u8), ()>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = self.recording_hotkey.take() else {
+            return false;
+        };
         match res {
             Err(()) => {
                 self.set_status_notice("Hotkey recording cancelled", Some(NOTICE_TTL));
@@ -889,17 +974,11 @@ impl DsMasterView {
         self.commit_config(cx);
         match mode {
             EmulationMode::DualSense if !self.vds_available => {
-                self.set_status_notice(
-                    "usbip-win2 not detected — install vadimgrn/usbip-win2 for Virtual DualSense",
-                    Some(NOTICE_ERROR_TTL),
-                );
+                self.set_status_notice(platform_text::VDS_MISSING_NOTICE, Some(NOTICE_ERROR_TTL));
                 cx.notify();
             }
             EmulationMode::Xbox360 | EmulationMode::DualShock4 if !self.vigem_available => {
-                self.set_status_notice(
-                    "ViGEmBus not detected — install Nefarius ViGEmBus",
-                    Some(NOTICE_ERROR_TTL),
-                );
+                self.set_status_notice(platform_text::VIGEM_MISSING_NOTICE, Some(NOTICE_ERROR_TTL));
                 cx.notify();
             }
             _ => {}
@@ -908,7 +987,10 @@ impl DsMasterView {
 
     fn toggle_cloak(&mut self, cx: &mut Context<Self>) {
         if !self.hidhide_available {
-            self.set_status_notice("HidHide driver is not installed", Some(NOTICE_ERROR_TTL));
+            self.set_status_notice(
+                platform_text::CLOAK_UNAVAILABLE_NOTICE,
+                Some(NOTICE_ERROR_TTL),
+            );
             cx.notify();
             return;
         }
@@ -921,7 +1003,10 @@ impl DsMasterView {
                     let _ = save_config(&self.config);
                 }
                 Err(e) => {
-                    self.set_status_notice(format!("HidHide error: {e}"), Some(NOTICE_ERROR_TTL));
+                    self.set_status_notice(
+                        format!("{}: {e}", platform_text::CLOAK_ERROR_PREFIX),
+                        Some(NOTICE_ERROR_TTL),
+                    );
                 }
             }
         }
@@ -982,9 +1067,16 @@ impl DsMasterView {
         native_window::is_minimized_or_hidden(self.window_ctl.raw_hwnd)
     }
 
-    pub fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
+    /// Hides the main window to the tray. Where the platform cannot hide a window natively
+    /// (Wayland), or no tray host exists to bring it back, the window is minimized instead so
+    /// it always stays reachable from the taskbar / dock.
+    pub fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_ctl.window_hidden.store(true, Ordering::Release);
-        native_window::hide(self.window_ctl.raw_hwnd);
+        let hidden =
+            native_window::tray_host_available() && native_window::hide(self.window_ctl.raw_hwnd);
+        if !hidden {
+            window.minimize_window();
+        }
         self.sync_tray_state();
         cx.notify();
     }
@@ -997,6 +1089,25 @@ impl DsMasterView {
         window.activate_window();
         self.sync_tray_state();
         cx.notify();
+    }
+
+    /// Handles a request to close the main window (title bar close button, Alt+F4, compositor
+    /// close). With "Work in background" enabled the window is hidden to the tray instead.
+    /// Returns `true` when the window should really close; the engine is already shut down
+    /// by then.
+    pub fn handle_close_request(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let bg = self.window_ctl.work_in_background.load(Ordering::Acquire);
+        let quitting = self.window_ctl.force_quit.load(Ordering::Acquire);
+        if bg && !quitting {
+            self.hide_to_tray(window, cx);
+            false
+        } else {
+            self.shutdown_all();
+            if QUIT_ON_MAIN_WINDOW_CLOSE {
+                cx.quit();
+            }
+            true
+        }
     }
 
     pub fn shutdown_all(&mut self) {
@@ -1024,7 +1135,7 @@ impl DsMasterView {
                 if self.window_ctl.window_hidden.load(Ordering::Acquire) {
                     self.show_window(window, cx);
                 } else {
-                    self.hide_to_tray(cx);
+                    self.hide_to_tray(window, cx);
                 }
             }
             TrayAction::SetEmulation(mode) => {
@@ -1048,7 +1159,10 @@ impl DsMasterView {
         }
         self.driver_install = Some(DriverInstallJob::spawn(kind));
         self.last_install_phase = Some(DriverInstallPhase::Downloading);
-        self.set_status_notice(format!("Downloading {} installer...", kind.display_name()), None);
+        self.set_status_notice(
+            platform_text::driver_install_started(kind.display_name()),
+            None,
+        );
         cx.notify();
     }
 
@@ -1066,11 +1180,11 @@ impl DsMasterView {
         match phase {
             DriverInstallPhase::Downloading => {
                 self.last_install_phase = Some(DriverInstallPhase::Downloading);
-                self.set_status_notice(format!("Downloading {name} installer..."), None);
+                self.set_status_notice(platform_text::driver_install_started(name), None);
             }
             DriverInstallPhase::RunningInstaller => {
                 self.last_install_phase = Some(DriverInstallPhase::RunningInstaller);
-                self.set_status_notice(format!("Running {name} installer..."), None);
+                self.set_status_notice(platform_text::driver_install_running(name), None);
             }
             DriverInstallPhase::Finished(res) => {
                 self.driver_install = None;
@@ -1086,22 +1200,21 @@ impl DsMasterView {
                     Ok(()) if now_installed => {
                         if kind == DriverKind::VigemBus && !was_vigem {
                             (
-                                format!(
-                                    "{name} installed — restart DSMaster to enable Xbox 360 / DS4"
-                                ),
+                                platform_text::driver_installed_restart(name),
                                 NOTICE_ERROR_TTL,
                             )
                         } else {
-                            (format!("{name} installed"), NOTICE_TTL)
+                            (platform_text::driver_installed(name), NOTICE_TTL)
                         }
                     }
                     Ok(()) => (
-                        format!(
-                            "{name} installer closed — click Recheck or reboot if prompted"
-                        ),
+                        platform_text::driver_install_incomplete(name),
                         NOTICE_ERROR_TTL,
                     ),
-                    Err(err) => (format!("{name} install failed: {err}"), NOTICE_ERROR_TTL),
+                    Err(err) => (
+                        platform_text::driver_install_failed(name, &err),
+                        NOTICE_ERROR_TTL,
+                    ),
                 };
                 self.set_status_notice(msg, Some(ttl));
                 self.sync_tray_state();
@@ -1761,8 +1874,14 @@ impl DsMasterView {
             )
     }
 
-    /// Custom frameless dark Windows 11 titlebar (`#101214`, 40px tall, zero status dots)
-    fn render_titlebar(&self) -> Div {
+    /// Custom frameless dark Windows 11 titlebar (`#101214`, 40px tall, zero status dots).
+    ///
+    /// On Windows the drag area and window buttons are native caption hit-test regions
+    /// (`WindowControlArea`). On Linux with client-side decorations DSMaster handles them
+    /// itself: drag to move, double-click to maximize, right-click for the window menu, and
+    /// its own minimize / maximize / close buttons. When the compositor draws server-side
+    /// decorations the duplicate buttons are hidden.
+    fn render_titlebar(&self, frame: WindowFrame, window: &Window, cx: &mut Context<Self>) -> Div {
         let low_batt_msg = self.selected_snapshot().and_then(|s| {
             if !self.handles.is_empty()
                 && is_low_battery_alert(&self.config.active_settings(), s.battery_percent, s.battery_status)
@@ -1783,6 +1902,58 @@ impl DsMasterView {
             })
             .or_else(|| low_batt_msg.map(|m| (m, WARN, WARN_SURFACE, WARN_BORDER)));
 
+        let title = div()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(color(TEXT))
+            .child("DSMaster");
+        let radius = frame.inner_radius();
+
+        let mut drag_area = div()
+            .id("titlebar-drag")
+            .flex_1()
+            .h_full()
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(title);
+        if window_chrome::NATIVE_CAPTION_HIT_TEST {
+            drag_area = drag_area.window_control_area(WindowControlArea::Drag);
+        } else if frame.custom_window_controls() {
+            // Start the compositor-driven move on the first drag motion (not on press), so a
+            // plain click or double-click on the title bar does not begin a move grab.
+            drag_area = drag_area
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, _| {
+                        this.titlebar_move_pending = true;
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        this.titlebar_move_pending = false;
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _| {
+                    if this.titlebar_move_pending {
+                        this.titlebar_move_pending = false;
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            window.start_window_move();
+                        }
+                    }
+                }))
+                .on_click(|ev, window, _| {
+                    if ev.click_count() == 2 {
+                        window.zoom_window();
+                    }
+                })
+                .on_mouse_down(MouseButton::Right, |ev: &MouseDownEvent, window, _| {
+                    window.show_window_menu(ev.position);
+                });
+        }
+
         let mut bar = div()
             .w_full()
             .h(px(40.0))
@@ -1790,27 +1961,12 @@ impl DsMasterView {
             .bg(color(RAIL_BG))
             .border_b_1()
             .border_color(color(BORDER))
+            .when(frame.round_top_left(), |d| d.rounded_tl(radius))
+            .when(frame.round_top_right(), |d| d.rounded_tr(radius))
             .flex()
             .items_center()
             .justify_between()
-            .child(
-                div()
-                    .id("titlebar-drag")
-                    .flex_1()
-                    .h_full()
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(color(TEXT))
-                            .child("DSMaster"),
-                    ),
-            );
+            .child(drag_area);
 
         if let Some((msg, col, bg_col, border_col)) = notice {
             bar = bar.child(
@@ -1831,53 +1987,70 @@ impl DsMasterView {
             );
         }
 
-        // Native Windows control areas (uniform 48px width)
-        bar.child(
+        if !frame.show_window_controls() {
+            return bar;
+        }
+
+        // Window buttons (uniform 48px width): native Windows control areas, or DSMaster's
+        // own handlers under client-side decorations on Linux.
+        let button = |id: &'static str, hover_bg: u32| {
             div()
+                .id(id)
+                .w(px(48.0))
+                .h_full()
                 .flex()
                 .items_center()
-                .h_full()
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .id("win-min")
-                        .w(px(48.0))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .window_control_area(WindowControlArea::Min)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(color(SURFACE_ALT)))
-                        .child(win_min_icon(TEXT_SECONDARY)),
-                )
-                .child(
-                    div()
-                        .id("win-max")
-                        .w(px(48.0))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .window_control_area(WindowControlArea::Max)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(color(SURFACE_ALT)))
-                        .child(win_max_icon(TEXT_SECONDARY)),
-                )
-                .child(
-                    div()
-                        .id("win-close")
-                        .w(px(48.0))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .window_control_area(WindowControlArea::Close)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(color(CLOSE_HOVER)))
-                        .child(win_close_icon(TEXT_SECONDARY)),
-                ),
-        )
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(color(hover_bg)))
+        };
+        let mut min_btn = button("win-min", SURFACE_ALT).child(win_min_icon(TEXT_SECONDARY));
+        let mut max_btn = button("win-max", SURFACE_ALT).child(win_max_icon(TEXT_SECONDARY));
+        let mut close_btn = button("win-close", CLOSE_HOVER)
+            .when(frame.round_top_right(), |d| d.rounded_tr(radius))
+            .child(win_close_icon(TEXT_SECONDARY));
+        let (show_min, show_max) = if window_chrome::NATIVE_CAPTION_HIT_TEST {
+            min_btn = min_btn.window_control_area(WindowControlArea::Min);
+            max_btn = max_btn.window_control_area(WindowControlArea::Max);
+            close_btn = close_btn.window_control_area(WindowControlArea::Close);
+            (true, true)
+        } else {
+            // Keep presses on the buttons from reaching the drag / resize handlers.
+            let swallow_press =
+                |_: &MouseDownEvent, _: &mut Window, cx: &mut gpui::App| cx.stop_propagation();
+            min_btn = min_btn
+                .on_mouse_down(MouseButton::Left, swallow_press)
+                .on_click(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.minimize_window();
+                });
+            max_btn = max_btn
+                .on_mouse_down(MouseButton::Left, swallow_press)
+                .on_click(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.zoom_window();
+                });
+            close_btn = close_btn
+                .on_mouse_down(MouseButton::Left, swallow_press)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    // Same path as a compositor close request (`on_window_should_close`).
+                    if this.handle_close_request(window, cx) {
+                        window.remove_window();
+                    }
+                }));
+            let controls = window.window_controls();
+            (controls.minimize, controls.maximize)
+        };
+
+        let mut buttons = div().flex().items_center().h_full().flex_shrink_0();
+        if show_min {
+            buttons = buttons.child(min_btn);
+        }
+        if show_max {
+            buttons = buttons.child(max_btn);
+        }
+        bar.child(buttons.child(close_btn))
     }
 
     /// Top profile & emulation bar (flat surface, quiet segmented tray, single primary CTA)
@@ -2021,9 +2194,9 @@ impl DsMasterView {
                     profile.emulation == EmulationMode::DualSense,
                 )
                 .tooltip(text_tooltip(if self.vds_available {
-                    "Emulate a virtual USB DualSense via usbip-win2"
+                    platform_text::VDS_TOOLTIP_READY
                 } else {
-                    "Requires user-installed usbip-win2 driver (vadimgrn/usbip-win2)"
+                    platform_text::VDS_TOOLTIP_MISSING
                 }))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_emulation_mode(EmulationMode::DualSense, cx);
@@ -2052,9 +2225,9 @@ impl DsMasterView {
             .child(
                 toggle_switch("top-cloak-sw", cloak_on)
                     .tooltip(text_tooltip(if cloak_on {
-                        "Physical DualSense hidden via HidHide — click to uncloak"
+                        platform_text::CLOAK_TOOLTIP_ON
                     } else {
-                        "Hide physical DualSense via HidHide to prevent double input"
+                        platform_text::CLOAK_TOOLTIP_OFF
                     }))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_cloak(cx);
@@ -4073,9 +4246,9 @@ impl DsMasterView {
             .as_ref()
             .is_some_and(Engine::is_cloak_enabled);
 
-        let mut virtual_audio_card = section_card("Windows audio device (Speaker & Mic)");
+        let mut virtual_audio_card = section_card(platform_text::AUDIO_DEVICE_CARD_TITLE);
 
-        if !self.vds_available {
+        if platform_text::VIRTUAL_AUDIO_REQUIRES_VDS && !self.vds_available {
             virtual_audio_card = virtual_audio_card.child(
                 div()
                     .flex()
@@ -4091,15 +4264,14 @@ impl DsMasterView {
                         div()
                             .text_xs()
                             .text_color(color(TEXT_SECONDARY))
-                            .child("usbip-win2 driver is required to register virtual Windows audio endpoints."),
+                            .child(platform_text::AUDIO_DEVICE_REQUIREMENT),
                     )
                     .child(
-                        subtle_button("va-open-settings", "Open driver settings").on_click(
-                            cx.listener(|this, _, _, cx| {
+                        subtle_button("va-open-settings", platform_text::OPEN_DRIVER_SETTINGS)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.page = ActivePage::Settings;
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     ),
             );
         }
@@ -4120,7 +4292,7 @@ impl DsMasterView {
                     div()
                         .text_xs()
                         .text_color(color(WARN))
-                        .child("Enable HidHide cloaking (with a virtual controller) to activate the Bluetooth microphone without triggering Steam ghost inputs."),
+                        .child(platform_text::AUDIO_CLOAK_WARNING),
                 );
             if can_cloak_now {
                 cloak_warn = cloak_warn.child(
@@ -4160,7 +4332,7 @@ impl DsMasterView {
                                 .border_color(color(BORDER))
                                 .child(setting_row(
                                     "Enable DualSense speaker",
-                                    "Registers Speakers endpoint in Windows Sound",
+                                    platform_text::AUDIO_SPEAKER_DESC,
                                     toggle_switch(
                                         "va-speaker-toggle",
                                         profile.virtual_speaker_device,
@@ -4218,7 +4390,7 @@ impl DsMasterView {
                                 .border_color(color(BORDER))
                                 .child(setting_row(
                                     "Enable DualSense microphone",
-                                    "Registers Microphone endpoint in Windows Sound",
+                                    platform_text::AUDIO_MIC_DESC,
                                     toggle_switch("va-mic-toggle", profile.virtual_mic_device)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             let next_on = {
@@ -4997,7 +5169,7 @@ impl DsMasterView {
             }
             let is_sel = self.selected_remap_src == Some(src);
             let badge_text = if win_mic_locked {
-                "Win Mic".to_owned()
+                platform_text::SYS_MIC_BADGE.to_owned()
             } else if has_act {
                 act.format_label()
             } else if dst != src {
@@ -5140,8 +5312,8 @@ impl DsMasterView {
                 .border_b_1()
                 .border_color(color(BORDER))
                 .child(setting_row(
-                    "Mic button controls Windows mic",
-                    "Toggle default Windows microphone mute & sync the orange Mic LED (disables custom Mic Mute remap)",
+                    platform_text::SYS_MIC_TOGGLE_TITLE,
+                    platform_text::SYS_MIC_TOGGLE_DESC,
                     toggle_switch(
                         "mr-win-mic-sw",
                         profile.mic_button_controls_windows_mic,
@@ -5174,9 +5346,7 @@ impl DsMasterView {
 
         if let Some(src) = self.selected_remap_src {
             if src == RemappableButton::MicMute && profile.mic_button_controls_windows_mic {
-                remap_card = remap_card.child(status_info_pill(
-                    "Mic Mute is currently controlling your Windows microphone — turn off \"Mic button controls Windows mic\" above to customize its remap or hotkey",
-                ));
+                remap_card = remap_card.child(status_info_pill(platform_text::SYS_MIC_LOCKED_INFO));
             } else {
             let cur_dst = profile.button_map.get(src);
             let mut dst_pills = div().flex().flex_wrap().gap_1().child(
@@ -5236,21 +5406,14 @@ impl DsMasterView {
                 pill_button(
                     "mr-act-rec",
                     if recording_single {
-                        "Press any key… (Esc cancels)"
+                        platform_text::HOTKEY_RECORD_PROMPT
                     } else {
                         "Record hotkey"
                     },
                     recording_single,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.recording_hotkey = if this.recording_hotkey
-                        == Some(HotkeyRecordTarget::SingleKey(src))
-                    {
-                        None
-                    } else {
-                        Some(HotkeyRecordTarget::SingleKey(src))
-                    };
-                    cx.notify();
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_hotkey_recording(HotkeyRecordTarget::SingleKey(src), window, cx);
                 })),
             );
 
@@ -5316,8 +5479,8 @@ impl DsMasterView {
                 ("RCtrl", 0xA3, 0),
                 ("LShift", 0xA0, 0),
                 ("RShift", 0xA1, 0),
-                ("Win", 0x5B, 0),
-                ("RWin", 0x5C, 0),
+                (platform_text::QUICK_KEY_LEFT_META, 0x5B, 0),
+                (platform_text::QUICK_KEY_RIGHT_META, 0x5C, 0),
             ];
             let mut quick_hk_row = div().flex().flex_wrap().gap_1();
             for (label, vk, mods) in quick_hotkeys {
@@ -5408,21 +5571,18 @@ impl DsMasterView {
                     pill_button(
                         "mr-macro-add",
                         if recording_macro {
-                            "Press step key… (Esc cancels)"
+                            platform_text::MACRO_STEP_RECORD_PROMPT
                         } else {
                             "+ Record step"
                         },
                         recording_macro,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.recording_hotkey = if this.recording_hotkey
-                            == Some(HotkeyRecordTarget::MacroStep(src))
-                        {
-                            None
-                        } else {
-                            Some(HotkeyRecordTarget::MacroStep(src))
-                        };
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_hotkey_recording(
+                            HotkeyRecordTarget::MacroStep(src),
+                            window,
+                            cx,
+                        );
                     })),
                 )
                 .child(delay_pills);
@@ -6731,9 +6891,7 @@ impl DsMasterView {
                 format!("Last detected foreground app: {exe}"),
                 self.config.auto_switch_profiles,
             ),
-            None => status_info_pill(
-                "Focus any game or application window, then return here to link it to a profile",
-            ),
+            None => status_info_pill(platform_text::FOREGROUND_APP_HINT),
         };
 
         div()
@@ -6808,7 +6966,7 @@ impl DsMasterView {
                     ))
                     .child(setting_row(
                         "Separate battery tray icon",
-                        "Show the live battery as a separate tray icon only while a controller is connected (pin it once to auto-hide when disconnected)",
+                        platform_text::SEPARATE_BATTERY_TRAY_DESC,
                         toggle_switch("set-sep-batt-tray-sw", sep_batt_tray_on).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.config.separate_battery_tray_icon =
@@ -6818,8 +6976,8 @@ impl DsMasterView {
                         ),
                     ))
                     .child(setting_row(
-                        "Launch at Windows startup",
-                        "Start DSMaster automatically when signing in to Windows",
+                        platform_text::RUN_AT_STARTUP_TITLE,
+                        platform_text::RUN_AT_STARTUP_DESC,
                         toggle_switch("set-startup-sw", startup_on).on_click(cx.listener(
                             |this, _, _, cx| {
                                 let next = !this.run_at_startup;
@@ -6830,7 +6988,10 @@ impl DsMasterView {
                                     }
                                     Err(e) => {
                                         this.set_status_notice(
-                                            format!("Startup registry error: {e}"),
+                                            format!(
+                                                "{}: {e}",
+                                                platform_text::RUN_AT_STARTUP_ERROR_PREFIX
+                                            ),
                                             Some(NOTICE_ERROR_TTL),
                                         );
                                     }
@@ -6852,8 +7013,8 @@ impl DsMasterView {
                     .border_color(color(BORDER))
                     .child(
                         subtle_button("set-hide-tray", "Hide to tray").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.hide_to_tray(cx);
+                            |this, _, window, cx| {
+                                this.hide_to_tray(window, cx);
                             },
                         )),
                     )
@@ -6883,8 +7044,8 @@ impl DsMasterView {
                 && *active_kind == kind
             {
                 let label = match phase {
-                    DriverInstallPhase::Downloading => "Downloading…",
-                    DriverInstallPhase::RunningInstaller => "Installing…",
+                    DriverInstallPhase::Downloading => platform_text::DRIVER_PHASE_DOWNLOADING,
+                    DriverInstallPhase::RunningInstaller => platform_text::DRIVER_PHASE_RUNNING,
                     DriverInstallPhase::Finished(_) => "Finishing…",
                 };
                 return div()
@@ -6930,7 +7091,7 @@ impl DsMasterView {
                     ACCENT_FG
                 }))
                 .whitespace_nowrap()
-                .child("Install");
+                .child(platform_text::DRIVER_INSTALL_BUTTON);
 
             if !any_installing {
                 install_btn = install_btn
@@ -6956,12 +7117,11 @@ impl DsMasterView {
         let drivers_footer = if let Some((kind, phase)) = active_install.as_ref() {
             let msg = match phase {
                 DriverInstallPhase::Downloading => {
-                    format!("Downloading official {} installer...", kind.display_name())
+                    platform_text::driver_footer_downloading(kind.display_name())
                 }
-                DriverInstallPhase::RunningInstaller => format!(
-                    "Complete the {} installer window to continue",
-                    kind.display_name()
-                ),
+                DriverInstallPhase::RunningInstaller => {
+                    platform_text::driver_footer_running(kind.display_name())
+                }
                 DriverInstallPhase::Finished(_) => {
                     format!("Refreshing {} status...", kind.display_name())
                 }
@@ -6970,17 +7130,15 @@ impl DsMasterView {
         } else if all_drivers_ok {
             None
         } else {
-            Some(status_info_pill(
-                "Click Install on any missing driver to run its official installer",
-            ))
+            Some(status_info_pill(platform_text::DRIVERS_MISSING_HINT))
         };
 
         let mut drivers_card = section_card_with_action(
-            "System drivers",
+            platform_text::DRIVERS_CARD_TITLE,
             subtle_button("set-recheck-drv", "Recheck").on_click(cx.listener(|this, _, _, cx| {
                 this.recheck_drivers();
                 this.sync_tray_state();
-                this.set_status_notice("Driver status refreshed", Some(NOTICE_TTL));
+                this.set_status_notice(platform_text::DRIVERS_REFRESHED_NOTICE, Some(NOTICE_TTL));
                 cx.notify();
             })),
         )
@@ -6991,18 +7149,18 @@ impl DsMasterView {
                 .flex_col()
                 .gap_2()
                 .child(setting_row(
-                    "ViGEmBus",
-                    "Emulates virtual Xbox 360 and DualShock 4 controllers",
+                    platform_text::VIGEM_ROW_TITLE,
+                    platform_text::VIGEM_ROW_DESC,
                     driver_row_control(DriverKind::VigemBus, self.vigem_available, "drv-inst-vigem"),
                 ))
                 .child(setting_row(
-                    "HidHide",
-                    "Cloaks the physical DualSense to prevent double input",
+                    platform_text::HIDHIDE_ROW_TITLE,
+                    platform_text::HIDHIDE_ROW_DESC,
                     driver_row_control(DriverKind::HidHide, self.hidhide_available, "drv-inst-hidhide"),
                 ))
                 .child(setting_row(
-                    "usbip-win2",
-                    "Virtual USB host for DualSense emulation · use Passthrough for strict anti-cheat",
+                    platform_text::VDS_ROW_TITLE,
+                    platform_text::VDS_ROW_DESC,
                     driver_row_control(DriverKind::UsbipWin2, self.vds_available, "drv-inst-usbip"),
                 ))
                 .child(setting_row(
@@ -7039,7 +7197,7 @@ impl DsMasterView {
 
         let cfg_path_str = config_path()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "%APPDATA%\\DSMaster\\profiles.toml".to_owned());
+            .unwrap_or_else(|| platform_text::CONFIG_PATH_FALLBACK.to_owned());
 
         let config_card = section_card("Configuration & data")
             .child(
@@ -7404,7 +7562,7 @@ impl DsMasterView {
                     ))
                     .child(setting_row(
                         "Custom popup notifications",
-                        "Use the modern controller overlay popup instead of default Windows notifications",
+                        platform_text::CUSTOM_POPUP_DESC,
                         toggle_switch("set-notif-custom-sw", notif_on && custom_popup_on).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.config.custom_popup_notifications =
@@ -7678,7 +7836,7 @@ impl DsMasterView {
                             .text_sm()
                             .text_color(color(TEXT_MUTED))
                             .child(
-                                "Application startup, notifications, integrations, system drivers, and local configuration",
+                                platform_text::SETTINGS_SUBTITLE,
                             ),
                     ),
             )
@@ -7714,7 +7872,8 @@ impl Render for DsMasterView {
             window.request_animation_frame();
         }
 
-        let titlebar = self.render_titlebar();
+        let frame = WindowFrame::from_window(window);
+        let titlebar = self.render_titlebar(frame, window, cx);
 
         let page_content = match self.page {
             ActivePage::QuickSettings => self.render_quick_settings(cx),
@@ -7812,7 +7971,12 @@ impl Render for DsMasterView {
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .child(self.render_sidebar(cx))
+            .child(
+                self.render_sidebar(cx)
+                    .when(frame.round_bottom_left(), |d| {
+                        d.rounded_bl(frame.inner_radius())
+                    }),
+            )
             .child(
             div()
                 .relative()
@@ -7822,6 +7986,9 @@ impl Render for DsMasterView {
                 .min_w(px(0.0))
                 .h_full()
                 .bg(color(CANVAS_BG))
+                .when(frame.round_bottom_right(), |d| {
+                    d.rounded_br(frame.inner_radius())
+                })
                 .child(canvas_inner)
                 .child(scrollbar_overlay),
         );
@@ -7832,8 +7999,14 @@ impl Render for DsMasterView {
             .flex_col()
             .size_full()
             .font_family(FONT_SANS)
-            .bg(color(CANVAS_BG))
+            // Under client-side decorations the rounded children paint the background, so the
+            // square root background must not show through the rounded corners.
+            .when(!frame.client, |d| d.bg(color(CANVAS_BG)))
             .text_color(color(TEXT))
+            .when(KEY_EVENT_HOTKEY_RECORDING, |d| {
+                d.track_focus(&self.focus_handle)
+                    .on_key_down(cx.listener(Self::on_root_key_down))
+            })
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if let Some((slider, origin_x, width)) = this.active_slider {
                     if ev.pressed_button == Some(MouseButton::Left) {
@@ -7876,13 +8049,16 @@ impl Render for DsMasterView {
             };
             let anchor = self.trigger_dropdown_bounds.borrow()[slot];
             let vp = window.viewport_size();
+            // The menu is positioned relative to `root`, which sits inside the client-side
+            // decoration inset on Linux; convert window coordinates into root coordinates.
+            let (inset_t, inset_r, inset_b, inset_l) = frame.content_insets();
             let menu_w = f32::from(anchor.size.width).max(232.0);
             const MENU_EST_H: f32 = 196.0;
-            let anchor_x = f32::from(anchor.origin.x);
-            let anchor_y = f32::from(anchor.origin.y);
+            let anchor_x = f32::from(anchor.origin.x) - f32::from(inset_l);
+            let anchor_y = f32::from(anchor.origin.y) - f32::from(inset_t);
             let anchor_h = f32::from(anchor.size.height);
-            let vp_w = f32::from(vp.width);
-            let vp_h = f32::from(vp.height);
+            let vp_w = f32::from(vp.width) - f32::from(inset_l) - f32::from(inset_r);
+            let vp_h = f32::from(vp.height) - f32::from(inset_t) - f32::from(inset_b);
             let left = anchor_x.min((vp_w - menu_w - 12.0).max(8.0)).max(8.0);
             let top = if anchor_y + anchor_h + 6.0 + MENU_EST_H <= vp_h - 8.0 {
                 anchor_y + anchor_h + 6.0
@@ -8000,7 +8176,7 @@ impl Render for DsMasterView {
                 .child(menu);
         }
 
-        root
+        window_chrome::decorate(root, frame, window)
     }
 }
 

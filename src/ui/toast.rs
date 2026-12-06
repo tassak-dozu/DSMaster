@@ -118,6 +118,7 @@ pub struct ToastPayload {
     pub scale_percent: u16,
 }
 
+#[cfg(windows)]
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }

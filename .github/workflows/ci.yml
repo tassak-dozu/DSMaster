@@ -40,3 +40,43 @@ jobs:
           name: dsmaster-windows-x64
           path: target/release/dsmaster.exe
           retention-days: 14
+
+  build-linux:
+    name: Build & Test (Linux x86_64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libwayland-dev libvulkan-dev libfontconfig-dev desktop-file-utils
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Validate desktop entry & installer
+        run: |
+          desktop-file-validate packaging/linux/dsmaster.desktop
+          sh -n packaging/linux/install.sh
+
+      - name: Upload dsmaster artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsmaster-linux-x86_64
+          path: target/release/dsmaster
+          retention-days: 14

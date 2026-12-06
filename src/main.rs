@@ -12,17 +12,15 @@ mod protocol;
 mod startup;
 mod tray;
 mod ui;
-#[cfg_attr(target_os = "linux", path = "updater_linux.rs")]
 mod updater;
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use gpui::{
     App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::cloak::HidHideManager;
 use crate::emu::dualsense::is_usbip_win2_installed;
@@ -31,9 +29,77 @@ use crate::engine::Engine;
 use crate::engine::profiles_store::load_config;
 use crate::ui::{DsMasterView, WindowControlState};
 
+/// Main window title (also used to identify the window on X11).
+const WINDOW_TITLE: &str = "DSMaster";
+
+/// Desktop identity on Linux: Wayland `app_id`, X11 `WM_CLASS`, and the desktop file id
+/// (`packaging/linux/dsmaster.desktop`, icon name `dsmaster`).
+#[cfg(target_os = "linux")]
+const LINUX_APP_ID: &str = "dsmaster";
+
+/// Log filter used when `RUST_LOG` is unset. Windows builds have no console, so they keep
+/// tracing's default (errors only); on Linux the app is often started from a terminal or
+/// under systemd/journald, where warnings and DSMaster's own info messages are useful.
+fn default_log_filter() -> tracing_subscriber::EnvFilter {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(tracing_subscriber::EnvFilter::DEFAULT_ENV).is_none() {
+        return tracing_subscriber::EnvFilter::new("warn,dsmaster=info");
+    }
+    tracing_subscriber::EnvFilter::from_default_env()
+}
+
+/// Platform-specific additions to the main window options.
+///
+/// Linux: request client-side decorations so the custom dark titlebar (with its own window
+/// buttons, rounded corners and shadow) is the only one — otherwise KWin / wlroots would add
+/// a second, server-drawn titlebar. Compositors without CSD support (X11 without a
+/// compositing manager) fall back to server decorations and the UI hides its duplicate
+/// buttons. The background is transparent so the shadow inset around the frame is
+/// see-through; the UI paints every pixel of the content itself.
+#[cfg(target_os = "linux")]
+fn platform_window_options(options: WindowOptions) -> WindowOptions {
+    WindowOptions {
+        app_id: Some(LINUX_APP_ID.to_owned()),
+        window_decorations: Some(gpui::WindowDecorations::Client),
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
+        ..options
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn platform_window_options(options: WindowOptions) -> WindowOptions {
+    options
+}
+
+/// Raw native window id used for hide-to-tray and the window icon: the `HWND` on Windows.
+#[cfg(not(target_os = "linux"))]
+fn native_window_id(window: &gpui::Window, _cx: &App) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    HasWindowHandle::window_handle(window)
+        .ok()
+        .and_then(|h| match h.as_raw() {
+            RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+/// Raw native window id on Linux: the X11 window id, or 0 on Wayland (surfaces have no
+/// global id). GPUI's X11 backend panics in `HasWindowHandle::window_handle`, so the id is
+/// looked up through the X server instead.
+#[cfg(target_os = "linux")]
+fn native_window_id(_window: &gpui::Window, cx: &App) -> isize {
+    if cx.compositor_name() == "X11" {
+        ui::native_window::find_own_x11_window(LINUX_APP_ID, WINDOW_TITLE)
+    } else {
+        0
+    }
+}
+
 fn main() {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(default_log_filter())
         .try_init();
 
     updater::wait_for_parent_exit_if_requested();
@@ -66,28 +132,20 @@ fn main() {
             window_min_size: Some(size(px(1120.0), px(700.0))),
             show: !start_hidden,
             titlebar: Some(TitlebarOptions {
-                title: Some("DSMaster".into()),
+                title: Some(WINDOW_TITLE.into()),
                 appears_transparent: true,
                 ..Default::default()
             }),
             ..Default::default()
         };
+        let options = platform_window_options(options);
 
         let engine_res = engine_opt
             .take()
             .unwrap_or_else(|| Err("Engine already initialized".to_owned()));
 
         let _ = cx.open_window(options, move |window, cx| {
-            let raw_hwnd = HasWindowHandle::window_handle(window)
-                .ok()
-                .and_then(|h| match h.as_raw() {
-                    RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
-                    // X11 window id; Wayland surfaces have no global id and stay 0.
-                    RawWindowHandle::Xcb(w) => Some(w.window.get() as isize),
-                    RawWindowHandle::Xlib(w) => Some(w.window as isize),
-                    _ => None,
-                })
-                .unwrap_or(0);
+            let raw_hwnd = native_window_id(window, cx);
 
             tray::apply_window_icon(raw_hwnd);
 
@@ -97,7 +155,6 @@ fn main() {
                 window_hidden: Arc::new(AtomicBool::new(start_hidden)),
                 force_quit: Arc::new(AtomicBool::new(false)),
             };
-            let ctl_for_close = ctl.clone();
 
             let view = cx.new(|cx| {
                 DsMasterView::new(
@@ -113,17 +170,17 @@ fn main() {
             });
 
             let view_for_close = view.clone();
-            window.on_window_should_close(cx, move |_window, cx| {
-                let bg = ctl_for_close.work_in_background.load(Ordering::Acquire);
-                let quitting = ctl_for_close.force_quit.load(Ordering::Acquire);
-                if bg && !quitting {
-                    view_for_close.update(cx, |v, cx| v.hide_to_tray(cx));
-                    false
-                } else {
-                    view_for_close.update(cx, |v, _| v.shutdown_all());
-                    true
-                }
+            window.on_window_should_close(cx, move |window, cx| {
+                view_for_close.update(cx, |v, cx| v.handle_close_request(window, cx))
             });
+
+            // GPUI on Linux ignores `show: false`; hide (or minimize) once the window exists.
+            if start_hidden && cfg!(target_os = "linux") {
+                let view_for_hide = view.clone();
+                window.on_next_frame(move |window, cx| {
+                    view_for_hide.update(cx, |v, cx| v.hide_to_tray(window, cx));
+                });
+            }
 
             view
         });

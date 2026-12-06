@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, PWSTR};
 
-use super::{TrayAction, TrayState};
+use super::{TrayAction, TrayState, render_battery_icon_rgba};
 use crate::emu::EmulationMode;
 
 const TRAY_CLASS_NAME: &str = "DSMasterTrayWindow";
@@ -353,7 +353,12 @@ impl SystemTray {
         }
     }
 
-    pub fn show_notification(&self, title: impl Into<String>, body: impl Into<String>, warning: bool) {
+    pub fn show_notification(
+        &self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        warning: bool,
+    ) {
         {
             let mut q = self.pending_notifications.lock();
             if q.len() >= 8 {
@@ -438,8 +443,7 @@ fn run_tray_loop(
         }
     };
 
-    let Some(app_hicon) = create_tray_icon()
-        .or_else(|| create_battery_tray_icon(None, false))
+    let Some(app_hicon) = create_tray_icon().or_else(|| create_battery_tray_icon(None, false))
     else {
         unsafe {
             let _ = DestroyWindow(hwnd);
@@ -937,17 +941,15 @@ fn create_tray_icon() -> Option<HICON> {
 
 /// Renders a crisp 32-bit BGRA Windows ICO DIB for a horizontal battery tray icon.
 ///
-/// - `battery_percent = None` renders a muted outline (disconnected / idle).
-/// - `battery_percent = Some(pct)` fills proportionally with green (>40%), amber (21–40%),
-///   or red (<=20%), and overlays a white lightning bolt when `charging` is true.
+/// The glyph itself comes from the platform-neutral [`render_battery_icon_rgba`]; this
+/// only repacks it as a bottom-up BGRA XOR bitmap followed by an all-zero AND mask.
 fn build_battery_ico_dib(
     width: usize,
     height: usize,
     battery_percent: Option<u8>,
     charging: bool,
 ) -> Vec<u8> {
-    let w = width.clamp(16, 64);
-    let h = height.clamp(16, 64);
+    let (w, h, rgba) = render_battery_icon_rgba(width, height, battery_percent, charging);
     let xor_len = w * h * 4;
     let and_stride = w.div_ceil(32) * 4;
     let and_len = and_stride * h;
@@ -961,124 +963,16 @@ fn build_battery_ico_dib(
     buf[14..16].copy_from_slice(&32u16.to_le_bytes()); // 32-bit BGRA
     buf[20..24].copy_from_slice(&((xor_len + and_len) as u32).to_le_bytes());
 
-    let set_px = |buf: &mut [u8], x: usize, y: usize, r: u8, g: u8, b: u8, a: u8| {
-        if x >= w || y >= h {
-            return;
-        }
+    for y in 0..h {
         // Bottom-up row order for DIB
         let dib_y = h - 1 - y;
-        let off = 40 + (dib_y * w + x) * 4;
-        buf[off] = b;
-        buf[off + 1] = g;
-        buf[off + 2] = r;
-        buf[off + 3] = a;
-    };
-
-    // Scale coordinates cleanly from a 16x16 logical grid
-    let sx = |v: f32| ((v / 16.0) * (w as f32)).round() as usize;
-    let sy = |v: f32| ((v / 16.0) * (h as f32)).round() as usize;
-
-    let x0 = sx(1.0);
-    let x1 = sx(13.0).min(w - 2);
-    let y0 = sy(4.0);
-    let y1 = sy(12.0).min(h - 1);
-    let border = (w / 16).max(1);
-
-    let (or, og, ob, oa) = if battery_percent.is_some() {
-        (235u8, 240u8, 248u8, 255u8)
-    } else {
-        (140u8, 148u8, 162u8, 210u8)
-    };
-
-    // Battery body outline (slightly rounded outer corners)
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let is_corner = (x == x0 || x == x1) && (y == y0 || y == y1);
-            if is_corner {
-                continue;
-            }
-            let on_edge = x < x0 + border
-                || x + border > x1
-                || y < y0 + border
-                || y + border > y1;
-            if on_edge {
-                set_px(&mut buf, x, y, or, og, ob, oa);
-            } else {
-                // Dark translucent interior for contrast on both light and dark taskbars
-                set_px(&mut buf, x, y, 20, 24, 30, 190);
-            }
-        }
-    }
-
-    // Positive battery terminal nub on the right
-    let nub_x0 = (x1 + 1).min(w - 1);
-    let nub_x1 = (x1 + border.max(1) + 1).min(w - 1);
-    let nub_y0 = sy(6.0);
-    let nub_y1 = sy(10.0).min(h - 1);
-    for y in nub_y0..=nub_y1 {
-        for x in nub_x0..=nub_x1 {
-            set_px(&mut buf, x, y, or, og, ob, oa);
-        }
-    }
-
-    // Fill level
-    if let Some(pct) = battery_percent {
-        let clamped = pct.min(100);
-        let pad = border + (w / 16).max(1);
-        let fx0 = x0 + pad;
-        let fx1 = x1.saturating_sub(pad);
-        let fy0 = y0 + pad;
-        let fy1 = y1.saturating_sub(pad);
-        if fx1 >= fx0 && fy1 >= fy0 {
-            let max_w = fx1 - fx0 + 1;
-            let fill_w = if clamped == 0 {
-                0
-            } else {
-                (((max_w as f32) * (clamped as f32) / 100.0).round() as usize).clamp(1, max_w)
-            };
-            let (fr, fg, fb) = if charging {
-                (52, 211, 153) // Emerald green
-            } else if clamped > 40 {
-                (74, 222, 128) // Crisp green
-            } else if clamped > 20 {
-                (251, 191, 36) // Warm amber
-            } else {
-                (248, 113, 113) // Alert red
-            };
-            for y in fy0..=fy1 {
-                for x in fx0..(fx0 + fill_w) {
-                    set_px(&mut buf, x, y, fr, fg, fb, 255);
-                }
-            }
-        }
-    }
-
-    // Charging lightning bolt overlay in center of the battery
-    if charging {
-        let cx = (x0 + x1) as f32 * 0.5;
-        let cy = (y0 + y1) as f32 * 0.5;
-        let scale = (h as f32) / 16.0;
-        let bolt_pts: [(f32, f32); 7] = [
-            (0.8, -3.5),
-            (-1.8, 0.2),
-            (0.2, 0.2),
-            (-0.8, 3.5),
-            (1.8, -0.2),
-            (-0.2, -0.2),
-            (0.0, 0.0),
-        ];
-        for &(bx, by) in &bolt_pts {
-            let px_x = (cx + bx * scale).round() as isize;
-            let px_y = (cy + by * scale).round() as isize;
-            for dy in 0..border.max(1) as isize {
-                for dx in 0..border.max(1) as isize {
-                    let tx = px_x + dx;
-                    let ty = px_y + dy;
-                    if tx >= 0 && ty >= 0 {
-                        set_px(&mut buf, tx as usize, ty as usize, 255, 255, 255, 255);
-                    }
-                }
-            }
+        for x in 0..w {
+            let src = (y * w + x) * 4;
+            let off = 40 + (dib_y * w + x) * 4;
+            buf[off] = rgba[src + 2];
+            buf[off + 1] = rgba[src + 1];
+            buf[off + 2] = rgba[src];
+            buf[off + 3] = rgba[src + 3];
         }
     }
 

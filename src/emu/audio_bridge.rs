@@ -170,6 +170,7 @@ impl SharedAudioBridge {
     }
 
     /// Batched stereo push across all ISO packet slices in a single URB (1 mutex lock per URB).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn push_speaker_i16_stereo_urb(
         &self,
         out_buf: &[u8],
@@ -202,6 +203,7 @@ impl SharedAudioBridge {
 
     /// Batched 4-channel Quadraphonic DualSense push across all ISO packet slices in a single URB.
     /// Locks `speaker_ring` once for FL/FR, releases it, then locks `haptics_ring` once for RL/RR.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn push_speaker_i16_quad_urb(
         &self,
         out_buf: &[u8],
@@ -391,6 +393,8 @@ impl Default for SharedAudioBridge {
     }
 }
 
+/// Converts a UAC Q8.8 dB volume to a linear gain (USB/IP UAC endpoints on Windows).
+#[cfg_attr(not(windows), allow(dead_code))]
 #[inline]
 pub(crate) fn db_q8_to_linear(vol_q8: i16) -> f32 {
     if vol_q8 <= -0x4000 {
