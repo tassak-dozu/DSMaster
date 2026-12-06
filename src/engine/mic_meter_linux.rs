@@ -1,10 +1,6 @@
-//! Live input level of a USB-connected controller's microphone (Linux).
-//!
-//! Over USB the DualSense microphone is a regular USB audio device owned by the sound server,
-//! so the controller session never sees its samples. The Audio page meter opens a low-rate
-//! capture stream on the controller's PipeWire / PulseAudio source instead (`parec`, falling
-//! back to `pw-record`). The UI keeps a [`UsbMicMeter`] alive only while that page is on
-//! screen, because an open capture stream turns on the desktop's "microphone in use" indicator.
+//! The Linux Audio page reads the selected controller's sound-server source. Over USB
+//! this is the hardware microphone. Opening the virtual Bluetooth source requests
+//! microphone packets through the same path a recording application uses.
 
 use std::collections::HashMap;
 use std::io::{self, Read};
@@ -29,9 +25,17 @@ const DECAY_PER_CHUNK: f32 = 0.87;
 /// Wait before looking for the source again (not plugged in yet, or the stream ended).
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 
-/// Measures one controller's USB microphone until dropped. Dropping it kills the capture
+pub enum MicSource {
+    Usb {
+        instance_id: String,
+        product_id: u16,
+    },
+    Bluetooth,
+}
+
+/// Measures one controller's microphone until dropped. Dropping it kills the capture
 /// process without blocking; the worker thread reaps it and exits on its own.
-pub struct UsbMicMeter {
+pub struct MicMeter {
     session_id: u64,
     shared: Arc<Shared>,
 }
@@ -43,9 +47,8 @@ struct Shared {
     recorder: Mutex<Option<Child>>,
 }
 
-impl UsbMicMeter {
-    /// Starts measuring the controller whose HID sysfs directory is `instance_id`.
-    pub fn start(session_id: u64, instance_id: String, product_id: u16) -> Self {
+impl MicMeter {
+    pub fn start(session_id: u64, source: MicSource) -> Self {
         let shared = Arc::new(Shared {
             level: AtomicU8::new(0),
             stop: AtomicBool::new(false),
@@ -53,10 +56,10 @@ impl UsbMicMeter {
         });
         let worker = Arc::clone(&shared);
         if let Err(e) = thread::Builder::new()
-            .name("ds-usb-mic-meter".to_owned())
-            .spawn(move || run(&worker, &instance_id, product_id))
+            .name("ds-mic-meter".to_owned())
+            .spawn(move || run(&worker, session_id, source))
         {
-            debug!(error = %e, "Could not start the USB microphone meter");
+            debug!(error = %e, "Could not start the microphone meter");
         }
         Self { session_id, shared }
     }
@@ -70,7 +73,7 @@ impl UsbMicMeter {
     }
 }
 
-impl Drop for UsbMicMeter {
+impl Drop for MicMeter {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         if let Some(child) = self.shared.recorder.lock().as_mut() {
@@ -79,16 +82,25 @@ impl Drop for UsbMicMeter {
     }
 }
 
-fn run(shared: &Shared, instance_id: &str, product_id: u16) {
-    let usb_device = usb_device_dir(instance_id);
+fn run(shared: &Shared, session_id: u64, source: MicSource) {
     while !shared.stop.load(Ordering::Acquire) {
-        let sources = run_pactl(&["list", "sources"]).map(|out| parse_sources(&out));
-        match sources
-            .as_deref()
-            .and_then(|s| pick_source(s, usb_device.as_deref(), product_id))
-        {
-            Some(source) => capture(shared, source),
-            None => debug!("USB microphone source not found yet"),
+        let name = match &source {
+            MicSource::Usb {
+                instance_id,
+                product_id,
+            } => {
+                let device = usb_device_dir(instance_id);
+                run_pactl(&["list", "sources"]).and_then(|out| {
+                    pick_source(&parse_sources(&out), device.as_deref(), *product_id)
+                        .map(str::to_owned)
+                })
+            }
+            MicSource::Bluetooth => {
+                crate::emu::audio_device::microphone_source_for_session(session_id)
+            }
+        };
+        if let Some(name) = name {
+            capture(shared, &name);
         }
         shared.level.store(0, Ordering::Release);
         let until = Instant::now() + RETRY_DELAY;
@@ -117,7 +129,7 @@ fn capture(shared: &Shared, source: &str) {
         }
         *slot = Some(child);
     }
-    debug!(source, "Measuring the USB microphone level");
+    debug!(source, "Measuring the controller microphone level");
     let mut meter = LevelMeter::default();
     let mut chunk = [0u8; CHUNK_BYTES];
     while stdout.read_exact(&mut chunk).is_ok() {
@@ -256,7 +268,7 @@ fn parse_sources(out: &str) -> Vec<Source> {
 
 /// Picks the controller's microphone source. A source whose `sysfs.path` lies under the
 /// controller's USB device wins; sources on another USB device are never used. Without
-/// sysfs information the first DualSense source of the same model is taken.
+/// sysfs information, use a model match only when it identifies a single source.
 fn pick_source<'a>(
     sources: &'a [Source],
     usb_device: Option<&str>,
@@ -265,17 +277,19 @@ fn pick_source<'a>(
     if !matches!(product_id, DUALSENSE_PID | DUALSENSE_EDGE_PID) {
         return None;
     }
-    let mut fallback = None;
-    for source in sources.iter().filter(|s| s.matches_model(product_id)) {
-        if let (Some(device), Some(path)) = (usb_device, source.prop("sysfs.path")) {
-            if is_under(path, device) {
-                return Some(source.name.as_str());
-            }
-        } else if fallback.is_none() {
-            fallback = Some(source.name.as_str());
-        }
+    let candidates = sources.iter().filter(|s| s.matches_model(product_id));
+    if let Some(device) = usb_device
+        && let Some(source) = candidates.clone().find(|s| {
+            s.prop("sysfs.path")
+                .is_some_and(|path| is_under(path, device))
+        })
+    {
+        return Some(&source.name);
     }
-    fallback
+    let mut fallback =
+        candidates.filter(|s| usb_device.is_none() || s.prop("sysfs.path").is_none());
+    let source = fallback.next()?;
+    fallback.next().is_none().then_some(source.name.as_str())
 }
 
 /// The USB device directory (relative to `/sys`, as in `sysfs.path`) above a hidraw
@@ -388,6 +402,28 @@ Source #9900
     }
 
     #[test]
+    fn two_controllers_of_the_same_model_need_an_exact_match() {
+        let mut sources = parse_sources(PACTL);
+        let first = sources.iter().find(|s| s.name == DS_SOURCE).unwrap();
+        let mut second = Source {
+            name: "second_controller_mic".into(),
+            props: first.props.clone(),
+        };
+        second.props.remove("sysfs.path");
+        sources.insert(0, second);
+        assert_eq!(pick_source(&sources, None, DUALSENSE_PID), None);
+        let device = Some("/devices/pci0000:00/0000:06:00.3/usb1/1-1");
+        assert_eq!(
+            pick_source(&sources, device, DUALSENSE_PID),
+            Some(DS_SOURCE)
+        );
+        for source in &mut sources {
+            source.props.remove("sysfs.path");
+        }
+        assert_eq!(pick_source(&sources, device, DUALSENSE_PID), None);
+    }
+
+    #[test]
     fn level_attacks_instantly_and_releases_smoothly() {
         let chunk = |v: i16| v.to_le_bytes().repeat(CHUNK_BYTES / 2);
         let mut m = LevelMeter::default();
@@ -405,17 +441,56 @@ Source #9900
         assert_eq!(m.feed(&chunk(-16384)), 128);
     }
 
+    #[test]
+    #[ignore = "creates virtual microphone sources on the current sound server"]
+    fn live_bluetooth_meter_opens_and_releases_only_its_own_source() {
+        use crate::emu::audio_device::{SharedAudioBridge, VirtualAudioDevice, VirtualAudioMode};
+
+        let first = Arc::new(SharedAudioBridge::for_session(11));
+        let selected = Arc::new(SharedAudioBridge::for_session(12));
+        let _first_device =
+            VirtualAudioDevice::spawn(Arc::clone(&first), VirtualAudioMode::MicOnly).unwrap();
+        let _selected_device =
+            VirtualAudioDevice::spawn(Arc::clone(&selected), VirtualAudioMode::MicOnly).unwrap();
+        let meter = MicMeter::start(12, MicSource::Bluetooth);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // A 1 kHz tone survives the sound server's resampling to the meter's 16 kHz.
+        let tone: Vec<f32> = (0..480)
+            .map(|i| 0.5 * (i as f32 * std::f32::consts::TAU / 48.0).sin())
+            .collect();
+        while meter.level() < 80 {
+            assert!(
+                Instant::now() < deadline,
+                "selected source never reached the meter"
+            );
+            assert!(!first.mic_endpoint_open.load(Ordering::Acquire));
+            if selected.mic_endpoint_open.load(Ordering::Acquire) {
+                selected.push_mic_mono_f32(&tone);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(meter);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while selected.mic_endpoint_open.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "meter kept the source open");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Captures the real USB controller microphone (ambient noise is enough).
     /// Run with `cargo test usb_mic -- --ignored` while a DualSense is connected over USB.
     #[test]
     #[ignore = "opens the connected controller's microphone"]
     fn live_usb_mic_meter_reads_levels() {
-        let instance_id = std::fs::read_dir("/sys/class/hidraw")
+        // USB audio remains available when hid-playstation binds input over Bluetooth.
+        let instance_id = std::fs::read_dir("/sys/bus/hid/devices")
             .unwrap()
-            .filter_map(|e| std::fs::canonicalize(e.ok()?.path().join("device")).ok())
+            .filter_map(|e| std::fs::canonicalize(e.ok()?.path()).ok())
             .map(|p| p.to_string_lossy().into_owned())
-            .find(|p| p.contains(":054C:0CE6.") || p.contains(":054C:0DF2."))
-            .and_then(|p| usb_device_dir(&p).map(|_| p))
+            .find(|p| {
+                (p.contains(":054C:0CE6.") || p.contains(":054C:0DF2."))
+                    && usb_device_dir(p).is_some()
+            })
             .expect("no DualSense connected over USB");
         let product_id = if instance_id.contains(":0DF2.") {
             0x0df2
@@ -423,7 +498,13 @@ Source #9900
             0x0ce6
         };
 
-        let meter = UsbMicMeter::start(1, instance_id, product_id);
+        let meter = MicMeter::start(
+            1,
+            MicSource::Usb {
+                instance_id,
+                product_id,
+            },
+        );
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut max = 0;
         while Instant::now() < deadline {

@@ -385,9 +385,69 @@ impl AudioThreadInit {
     }
 }
 
+/// Older hid-playstation drivers interpret Bluetooth Opus bytes as gamepad buttons.
+/// Detect repeated hardware mute changes following those packets, but allow the real mic button.
+#[derive(Default)]
+pub(crate) struct MicMuteGuard {
+    audio_button_at: Option<Instant>,
+    real_button_at: Option<Instant>,
+    last_muted: Option<bool>,
+    unexpected_change_at: Option<Instant>,
+}
+
+impl MicMuteGuard {
+    pub fn audio_packet(&mut self, now: Instant, kernel_sees_press: bool) {
+        if kernel_sees_press {
+            self.audio_button_at = Some(now);
+        }
+    }
+
+    pub fn state_report(&mut self, now: Instant, pressed: bool, muted: bool) -> bool {
+        const WINDOW: Duration = Duration::from_millis(250);
+        if pressed {
+            self.real_button_at = Some(now);
+            self.unexpected_change_at = None;
+        }
+        if !self
+            .last_muted
+            .replace(muted)
+            .is_some_and(|previous| previous != muted)
+            || self
+                .real_button_at
+                .is_some_and(|t| now.duration_since(t) < WINDOW)
+            || !self
+                .audio_button_at
+                .is_some_and(|t| now.duration_since(t) < WINDOW)
+        {
+            return false;
+        }
+        self.unexpected_change_at
+            .replace(now)
+            .is_some_and(|t| now.duration_since(t) < WINDOW)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_uncommanded_mute_flapping_during_mic_packets_trips_the_guard() {
+        let mut guard = MicMuteGuard::default();
+        let t = Instant::now();
+        assert!(!guard.state_report(t, false, false));
+        assert!(!guard.state_report(t, false, true));
+        assert!(!guard.state_report(t, false, false));
+        guard.audio_packet(t, true);
+        assert!(!guard.state_report(t, true, false));
+        assert!(!guard.state_report(t, false, true));
+        let t = t + Duration::from_secs(1);
+        guard.audio_packet(t, true);
+        assert!(!guard.state_report(t, false, false));
+        guard.audio_packet(t + Duration::from_millis(20), true);
+        assert!(guard.state_report(t + Duration::from_millis(21), false, true));
+    }
+
     use std::io::Write;
 
     fn frame_bytes(l: f32, r: f32) -> Vec<u8> {

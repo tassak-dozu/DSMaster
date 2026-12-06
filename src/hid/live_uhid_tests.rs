@@ -180,6 +180,10 @@ fn send_input_0x31(uhid: &OwnedFd, counter: u8, l2: u8) -> [u8; 78] {
     report[6] = l2;
     report[8] = counter;
     report[9] = 0x08; // d-pad neutral
+    send_bt_report(uhid, report)
+}
+
+fn send_bt_report(uhid: &OwnedFd, mut report: [u8; 78]) -> [u8; 78] {
     let crc = crc32_with_seed(PS_INPUT_CRC32_SEED, &report[..74]);
     report[74..78].copy_from_slice(&crc.to_le_bytes());
     let mut ev = [0u8; UHID_EVENT_SIZE];
@@ -265,6 +269,65 @@ fn grab_probe(path: &Path) -> Result<(), i32> {
 /// Live tests share `TEST_MAC` (hid-playstation rejects duplicate controller MACs) and
 /// system-wide hot-plug events, so they must not run concurrently.
 static LIVE_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Driver compatibility test. Run with DSMaster closed so every output comes from the kernel.
+#[test]
+#[ignore = "requires hid-playstation with Bluetooth microphone packet support"]
+fn live_driver_passes_mic_packets_without_toggling_hardware_mute() {
+    let _serial = LIVE_TEST_LOCK.lock();
+    let fake = FakeDualSense::create().expect("writable /dev/uhid");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut dev = loop {
+        if let Some(info) = super::enumerate_dualsense_devices()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.mac_address == Some(TEST_MAC))
+            && let Ok(device) = DualSenseDevice::open(info)
+        {
+            break device;
+        }
+        assert!(Instant::now() < deadline, "test controller did not bind");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut report = send_input_0x31(&fake.fd, 0, 0);
+    // The same bit is a mute button in a state report and arbitrary Opus data in a mic report.
+    report[1] = 0x02;
+    report[11] = 0x04;
+    while fake.outputs.try_recv().is_ok() {}
+    let expected = send_bt_report(&fake.fd, report);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        if let ReadOutcome::Report(data) = dev.read_report(100).unwrap()
+            && data == expected
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mic packet did not reach hidraw intact"
+        );
+    }
+    let mute_command = |r: &Vec<u8>| r.len() == 78 && r[0] == 0x31 && r[4] & 1 != 0;
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        !fake.outputs.try_iter().any(|r| mute_command(&r)),
+        "kernel issued a mute LED command for an audio packet"
+    );
+    send_input_0x31(&fake.fd, 1, 0);
+    report[1] = 0x01;
+    send_bt_report(&fake.fd, report);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let r = fake
+            .outputs
+            .recv_deadline(deadline)
+            .expect("real mute button did not produce a hardware command");
+        if mute_command(&r) {
+            assert_eq!(r[11], 1, "real mute button lights the LED");
+            break;
+        }
+    }
+}
 
 #[test]
 #[ignore = "creates a system-visible UHID DualSense; run manually"]

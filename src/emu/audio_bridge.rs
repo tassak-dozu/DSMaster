@@ -47,6 +47,10 @@ const MIC_TRIM_TARGET: usize = 960;
 
 /// Thread-safe audio bridge shared between the virtual USB/IP audio device and the Bluetooth worker.
 pub struct SharedAudioBridge {
+    #[cfg(target_os = "linux")]
+    pub(crate) session_id: Option<u64>,
+    #[cfg(target_os = "linux")]
+    pub(crate) mic_driver_conflict: AtomicBool,
     pub speaker_ring: Mutex<VecDeque<(f32, f32)>>,
     pub haptics_ring: Mutex<VecDeque<(f32, f32)>>,
     pub mic_ring: Mutex<VecDeque<f32>>,
@@ -80,9 +84,21 @@ impl std::fmt::Debug for SharedAudioBridge {
 }
 
 impl SharedAudioBridge {
+    #[cfg(target_os = "linux")]
+    pub fn for_session(session_id: u64) -> Self {
+        Self {
+            session_id: Some(session_id),
+            ..Self::new()
+        }
+    }
+
     pub fn new() -> Self {
         let (mic_opus_tx, mic_opus_rx) = bounded(32);
         Self {
+            #[cfg(target_os = "linux")]
+            session_id: None,
+            #[cfg(target_os = "linux")]
+            mic_driver_conflict: AtomicBool::new(false),
             speaker_ring: Mutex::new(VecDeque::with_capacity(RING_CAP_FRAMES)),
             haptics_ring: Mutex::new(VecDeque::with_capacity(RING_CAP_FRAMES)),
             mic_ring: Mutex::new(VecDeque::with_capacity(RING_CAP_FRAMES)),
@@ -95,6 +111,14 @@ impl SharedAudioBridge {
             speaker_primed: AtomicBool::new(false),
             haptics_primed: AtomicBool::new(false),
         }
+    }
+
+    pub fn mic_requested(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.mic_driver_conflict.load(Ordering::Acquire) {
+            return false;
+        }
+        self.mic_endpoint_open.load(Ordering::Acquire)
     }
 
     pub fn clear_speaker(&self) {

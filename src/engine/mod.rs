@@ -16,7 +16,8 @@ pub mod telemetry;
 #[cfg(target_os = "linux")]
 mod uinput;
 #[cfg(target_os = "linux")]
-pub mod usb_mic_meter;
+#[path = "mic_meter_linux.rs"]
+pub mod mic_meter;
 #[cfg_attr(target_os = "linux", path = "win_mic_linux.rs")]
 pub mod win_mic;
 

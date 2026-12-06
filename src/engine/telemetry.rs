@@ -45,6 +45,8 @@ pub struct TelemetrySnapshot {
     #[allow(dead_code)]
     pub bt_mic_streaming: bool,
     pub bt_mic_level: u8,
+    #[cfg(target_os = "linux")]
+    pub bt_mic_driver_conflict: bool,
     #[allow(dead_code)]
     pub virtual_audio_attached: bool,
     #[allow(dead_code)]
@@ -95,6 +97,8 @@ impl Default for TelemetrySnapshot {
             bt_haptics_level: 0,
             bt_mic_streaming: false,
             bt_mic_level: 0,
+            #[cfg(target_os = "linux")]
+            bt_mic_driver_conflict: false,
             virtual_audio_attached: false,
             virtual_speaker_active: false,
             virtual_mic_active: false,

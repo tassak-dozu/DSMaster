@@ -43,6 +43,7 @@ const SPEAKER_NAME_BASE: &str = "dsmaster_dualsense_speaker";
 const MIC_NAME_BASE: &str = "dsmaster_dualsense_mic";
 /// Module-argument property identifying the owning DSMaster process (stale-module cleanup).
 const OWNER_PID_PROP: &str = "dsmaster.owner_pid";
+const OWNER_START_PROP: &str = "dsmaster.owner_start";
 
 const SAMPLE_RATE: u32 = 48_000;
 /// Mic feeder period: 10 ms (480 frames).
@@ -198,9 +199,10 @@ fn has_active_stream(streams: &[StreamInfo], index: u32) -> bool {
         .any(|s| s.target == index && !s.corked && !s.peak_detect)
 }
 
-/// Extracts `(module index, owner pid)` of DSMaster modules from `pactl list short modules`.
-fn parse_owned_modules(listing: &str) -> Vec<(u32, u32)> {
-    let needle = format!("{OWNER_PID_PROP}=");
+/// The start time is absent on modules created by older versions.
+fn parse_owned_modules(listing: &str) -> Vec<(u32, u32, Option<u64>)> {
+    let pid_key = format!("{OWNER_PID_PROP}=");
+    let start_key = format!("{OWNER_START_PROP}=");
     listing
         .lines()
         .filter_map(|line| {
@@ -211,20 +213,33 @@ fn parse_owned_modules(listing: &str) -> Vec<(u32, u32)> {
                 return None;
             }
             let args = cols.next()?;
-            let pos = args.find(&needle)? + needle.len();
-            let pid: String = args[pos..]
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .collect();
-            Some((idx, pid.parse().ok()?))
+            let number = |key: &str| {
+                let value = args.split_once(key)?.1;
+                Some(&value[..value.bytes().take_while(u8::is_ascii_digit).count()])
+            };
+            Some((
+                idx,
+                number(&pid_key)?.parse().ok()?,
+                number(&start_key).and_then(|n| n.parse().ok()),
+            ))
         })
         .collect()
 }
 
-fn process_comm(pid: u32) -> Option<String> {
-    fs::read_to_string(format!("/proc/{pid}/comm"))
-        .ok()
-        .map(|s| s.trim().to_owned())
+/// Field 22 of proc_pid_stat is the process start time in clock ticks since boot.
+fn process_start(pid: u32) -> std::io::Result<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    stat.rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_ascii_whitespace().nth(19))
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))
+}
+
+fn owner_is_gone(pid: u32, recorded_start: Option<u64>) -> bool {
+    match process_start(pid) {
+        Ok(start) => recorded_start.is_some_and(|recorded| recorded != start),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Blocks for at most `timeout` until every virtual audio instance has unloaded its modules
@@ -248,11 +263,8 @@ pub fn cleanup_stale_endpoints() {
         return;
     };
     let own_pid = std::process::id();
-    let own_comm = process_comm(own_pid);
-    for (idx, pid) in parse_owned_modules(&listing) {
-        // A recycled pid running some other program does not count as the owner.
-        let alive = pid == own_pid || (own_comm.is_some() && process_comm(pid) == own_comm);
-        if alive {
+    for (idx, pid, start) in parse_owned_modules(&listing) {
+        if pid == own_pid || !owner_is_gone(pid, start) {
             continue;
         }
         match pactl(&["unload-module", &idx.to_string()]) {
@@ -337,6 +349,17 @@ fn name_registry() -> &'static (Mutex<HashMap<String, Arc<Lifecycle>>>, Condvar)
     REG.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()))
 }
 
+/// The selected controller can own a suffixed source when several controllers are connected.
+pub(crate) fn microphone_source_for_session(session_id: u64) -> Option<String> {
+    name_registry().0.lock().iter().find_map(|(name, owner)| {
+        (name.starts_with(MIC_NAME_BASE)
+            && owner.bridge.session_id == Some(session_id)
+            && !owner.is_stopped()
+            && owner.bridge.virtual_audio_attached.load(Ordering::Acquire))
+        .then(|| name.clone())
+    })
+}
+
 /// How long a new instance waits for a stopping predecessor to release the base name.
 const NAME_HANDOVER_WAIT: Duration = Duration::from_secs(8);
 
@@ -375,10 +398,13 @@ const fn channel_map(channels: u8) -> &'static str {
 
 /// `extra` is appended verbatim inside the property list.
 fn properties_arg(key: &str, extra: &str) -> String {
+    let pid = std::process::id();
+    let start = process_start(pid)
+        .map(|ticks| format!(" {OWNER_START_PROP}={ticks}"))
+        .unwrap_or_default();
     format!(
         "{key}='device.description=\"{ENDPOINT_DESCRIPTION}\" device.icon_name=input-gaming \
-         {OWNER_PID_PROP}={}{extra}'",
-        std::process::id()
+         {OWNER_PID_PROP}={pid}{start}{extra}'"
     )
 }
 
@@ -1095,13 +1121,23 @@ Sink Input #7750
     #[test]
     fn parses_owned_modules_including_multiline_listing() {
         let listing = "1\tlibpipewire-module-rt\t{\n            nice.level    = -11\n        }\t\n\
-            536870919\tmodule-null-sink\tsink_name=dsmaster_dualsense_speaker sink_properties='device.description=\"DualSense Wireless Controller\" dsmaster.owner_pid=4242' channels=2\t\n\
+            536870919\tmodule-null-sink\tsink_name=dsmaster_dualsense_speaker sink_properties='device.description=\"DualSense Wireless Controller\" dsmaster.owner_pid=4242 dsmaster.owner_start=12345' channels=2\t\n\
             536870920\tmodule-pipe-source\tsource_name=dsmaster_dualsense_mic file=/run/user/1000/x.fifo source_properties='dsmaster.owner_pid=77'\t\n\
             536870921\tmodule-null-sink\tsink_name=other\t\n";
         assert_eq!(
             parse_owned_modules(listing),
-            vec![(536_870_919, 4242), (536_870_920, 77)]
+            vec![(536_870_919, 4242, Some(12345)), (536_870_920, 77, None)]
         );
+    }
+
+    #[test]
+    fn stale_cleanup_preserves_live_owners_including_legacy_modules() {
+        let pid = std::process::id();
+        let start = process_start(pid).unwrap();
+        assert!(!owner_is_gone(pid, Some(start)));
+        assert!(!owner_is_gone(pid, None));
+        assert!(owner_is_gone(pid, Some(start + 1)));
+        assert!(owner_is_gone(u32::MAX, None));
     }
 
     #[test]

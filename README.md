@@ -76,6 +76,7 @@ Like Steam's input rules, this lets any program running as you inject keyboard/m
 | Cloak (double-input protection) | Partial | Exclusive `EVIOCGRAB` on the controller's evdev nodes hides it from evdev / SDL-evdev games. It cannot hide the `hidraw` node, so Steam Input and SDL's HIDAPI backend still see the physical controller — disable Steam's PlayStation controller support (or use the virtual controller through Steam) when that causes double input |
 | Bluetooth speaker / headphone audio, Audio-to-Haptics | Yes | Captures the default output's monitor via `parec` (or `pw-record`) |
 | Virtual speaker & microphone devices | Yes | PipeWire / PulseAudio virtual sink and source |
+| Bluetooth microphone | Driver-dependent | Choose **Test microphone** on **Audio & mic** or select the virtual microphone in a recording app. Some versions of `hid-playstation` interpret audio packets as mute-button presses. If DSMaster detects this, it pauses Bluetooth mic capture for that connection. Use USB for microphone input on affected kernels. |
 | Mic button controls the system microphone | Yes | Default PipeWire / PulseAudio source mute |
 | Keyboard hotkeys, media keys, macros, touchpad mouse, gyro mouse | Yes | `uinput` virtual keyboard / mouse. Hotkey **recording** works while the DSMaster window is focused (Windows records globally) |
 | Per-app profile switching | Partial | Reads the focused X11 / XWayland window. Wine / Proton games appear as their `.exe` name (e.g. `eldenring.exe`), native games by process name (e.g. `hl2_linux`). Native Wayland windows cannot be detected |
@@ -85,6 +86,8 @@ Like Steam's input rules, this lets any program running as you inject keyboard/m
 | Launch at login | Yes | XDG autostart entry |
 | Bluetooth idle auto-disconnect | Yes | BlueZ |
 | Auto-updater | Yes | Verifies the release tarball against `SHA256SUMS.txt` |
+
+If DSMaster still shows Bluetooth after you plug in the USB cable, disconnect the controller in Bluetooth settings, then unplug and reconnect the cable. On some kernels, `hid-playstation` keeps the first input connection for a controller even when its USB microphone is available.
 
 ## Building
 

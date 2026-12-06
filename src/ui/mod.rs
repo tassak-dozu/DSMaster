@@ -346,9 +346,9 @@ pub struct DsMasterView {
     /// Outcome of the last permission setup that did not fully succeed, shown on the
     /// first-run setup banner (Linux).
     setup_banner_note: Option<String>,
-    /// Captures the selected USB controller's microphone while the Audio page is visible.
+    /// Captures the selected controller's microphone while the Audio page is visible.
     #[cfg(target_os = "linux")]
-    usb_mic_meter: Option<crate::engine::usb_mic_meter::UsbMicMeter>,
+    mic_meter: Option<crate::engine::mic_meter::MicMeter>,
     config: AppConfig,
     page: ActivePage,
     /// Page the last frame showed; differs from `page` right after a page switch.
@@ -455,7 +455,7 @@ impl DsMasterView {
             update_status_text: None,
             setup_banner_note: None,
             #[cfg(target_os = "linux")]
-            usb_mic_meter: None,
+            mic_meter: None,
             config,
             page: ActivePage::QuickSettings,
             shown_page: ActivePage::QuickSettings,
@@ -510,7 +510,6 @@ impl DsMasterView {
                     let update_check_changed = view.poll_update_check();
                     let update_install_changed = view.poll_update_install(cx);
                     let notice_expired = view.expire_status_notice();
-                    let usb_mic_live = view.sync_usb_mic_meter();
                     if eng_changed || !view.handles.is_empty() {
                         view.read_snapshots();
                         if view.snapshots.iter().any(|s| !s.active) {
@@ -524,6 +523,7 @@ impl DsMasterView {
                             }
                         }
                     }
+                    let mic_meter_live = view.sync_mic_meter();
                     view.check_notifications(cx);
                     let cur_tray_batt = view.current_tray_battery();
                     if eng_changed || cur_tray_batt != view.last_tray_battery {
@@ -540,7 +540,7 @@ impl DsMasterView {
                             || update_install_changed
                             || notice_expired
                             || integrations_live
-                            || usb_mic_live)
+                            || mic_meter_live)
                     {
                         cx.notify();
                     }
@@ -1110,7 +1110,7 @@ impl DsMasterView {
         if !hidden {
             window.minimize_window();
         }
-        self.sync_usb_mic_meter();
+        self.sync_mic_meter();
         self.sync_tray_state();
         cx.notify();
     }
@@ -1148,7 +1148,7 @@ impl DsMasterView {
         self.tray = None;
         #[cfg(target_os = "linux")]
         {
-            self.usb_mic_meter = None;
+            self.mic_meter = None;
         }
         if let Some(mut engine) = self.engine.take() {
             engine.shutdown();
@@ -1549,34 +1549,45 @@ impl DsMasterView {
         self.snapshots.get(self.selected_idx)
     }
 
-    /// Starts or stops the USB microphone meter (Linux): it runs only while the Audio page is
-    /// on screen with a USB controller selected, because an open capture stream turns on the
-    /// desktop's "microphone in use" indicator. Returns whether it is running.
-    fn sync_usb_mic_meter(&mut self) -> bool {
+    /// Keep the selected microphone open while its meter is on screen.
+    fn sync_mic_meter(&mut self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            use crate::engine::usb_mic_meter::UsbMicMeter;
+            use crate::engine::mic_meter::{MicMeter, MicSource};
 
-            let wanted = self
-                .selected_snapshot()
-                .filter(|s| s.active && s.transport == Transport::Usb)
-                .filter(|_| self.page == ActivePage::Audio && !self.is_window_minimized_or_hidden())
-                .map(|s| (s.session_id, s.product_id));
-            if self.usb_mic_meter.as_ref().map(UsbMicMeter::session_id) != wanted.map(|w| w.0) {
-                self.usb_mic_meter = wanted.and_then(|(session_id, product_id)| {
-                    let instance_id = self.engine.as_ref()?.instance_id_for_session(session_id)?;
-                    Some(UsbMicMeter::start(session_id, instance_id, product_id))
+            let visible = self.page == ActivePage::Audio && !self.is_window_minimized_or_hidden();
+            let selected = self.selected_snapshot().filter(|s| visible && s.active);
+            let bluetooth_page = selected.is_some_and(|s| s.transport == Transport::Bluetooth);
+            let wanted = selected
+                .filter(|s| {
+                    s.transport == Transport::Usb
+                        || (self.mic_meter.as_ref().is_some_and(|meter| meter.session_id() == s.session_id)
+                            && !s.bt_mic_driver_conflict
+                            && self.config.active_settings().virtual_mic_device
+                            && self.engine.as_ref().is_some_and(Engine::is_cloak_enabled))
+                })
+                .map(|s| (s.session_id, s.transport, s.product_id));
+            if self.mic_meter.as_ref().map(MicMeter::session_id) != wanted.map(|w| w.0) {
+                self.mic_meter = wanted.and_then(|(session_id, transport, product_id)| {
+                    let source = match transport {
+                        Transport::Usb => MicSource::Usb {
+                            instance_id: self.engine.as_ref()?.instance_id_for_session(session_id)?,
+                            product_id,
+                        },
+                        Transport::Bluetooth => MicSource::Bluetooth,
+                    };
+                    Some(MicMeter::start(session_id, source))
                 });
             }
-            self.usb_mic_meter.is_some()
+            self.mic_meter.is_some() || bluetooth_page
         }
         #[cfg(not(target_os = "linux"))]
         false
     }
 
-    fn usb_mic_level(&self) -> Option<u8> {
+    fn mic_meter_level(&self) -> Option<u8> {
         #[cfg(target_os = "linux")]
-        return self.usb_mic_meter.as_ref().map(|m| m.level());
+        return self.mic_meter.as_ref().map(|m| m.level());
         #[cfg(not(target_os = "linux"))]
         None
     }
@@ -4510,6 +4521,45 @@ impl DsMasterView {
             .as_ref()
             .is_some_and(Engine::is_cloak_enabled);
 
+        let mic_hint = if snap.mic_muted_hw {
+            "Muted on controller — press the mute button to unmute."
+        } else if snap.mic_connected {
+            "3.5 mm headset microphone detected."
+        } else {
+            "Opens automatically when an app records from the DualSense microphone."
+        };
+        #[cfg(target_os = "linux")]
+        let mic_hint = if snap.active && snap.transport == Transport::Bluetooth {
+            if snap.bt_mic_driver_conflict {
+                "Bluetooth mic paused: the Linux controller driver treats audio as mute-button presses. Use USB for the microphone."
+            } else if !profile.virtual_mic_device {
+                "Enable the virtual microphone to see its input level."
+            } else if !cloak_on {
+                "Enable controller cloaking to use the Bluetooth microphone."
+            } else if snap.mic_muted_hw || snap.mic_connected || snap.bt_mic_streaming {
+                mic_hint
+            } else {
+                "Start a mic test or select the DualSense microphone in your recording app."
+            }
+        } else {
+            mic_hint
+        };
+        #[cfg(target_os = "linux")]
+        let mic_test = (snap.active && snap.transport == Transport::Bluetooth && profile.virtual_mic_device
+            && cloak_on && !snap.bt_mic_driver_conflict).then(|| {
+            use crate::engine::mic_meter::{MicMeter, MicSource};
+            let id = snap.session_id;
+            let testing = self.mic_meter.as_ref().is_some_and(|m| m.session_id() == id);
+            div().flex().justify_end().child(
+                subtle_button("bt-test-mic", if testing { "Stop mic test" } else { "Test microphone" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.mic_meter = if testing { None } else { Some(MicMeter::start(id, MicSource::Bluetooth)) };
+                        cx.notify();
+                    })),
+            )
+        });
+        #[cfg(not(target_os = "linux"))]
+        let mic_test: Option<Div> = None;
         let mut virtual_audio_card = section_card(platform_text::AUDIO_DEVICE_CARD_TITLE);
 
         if platform_text::VIRTUAL_AUDIO_REQUIRES_VDS && !self.vds_available {
@@ -4696,9 +4746,10 @@ impl DsMasterView {
                         .child(mic_gain_row)
                         .child(meter_row(
                             "Microphone input",
-                            self.usb_mic_level().unwrap_or(snap.bt_mic_level),
+                            self.mic_meter_level().unwrap_or(snap.bt_mic_level),
                             SUCCESS,
                         ))
+                        .children(mic_test)
                         .when(snap.transport == Transport::Usb, |d| {
                             d.child(
                                 div()
@@ -4720,13 +4771,7 @@ impl DsMasterView {
                                         } else {
                                             TEXT_MUTED
                                         }))
-                                        .child(if snap.mic_muted_hw {
-                                            "Muted on controller — press the mute button to unmute."
-                                        } else if snap.mic_connected {
-                                            "3.5 mm headset microphone detected."
-                                        } else {
-                                            "Opens automatically when an app records from the DualSense microphone."
-                                        }),
+                                        .child(mic_hint),
                                 ),
                         ),
                 ),
@@ -8154,7 +8199,7 @@ impl Render for DsMasterView {
         if transition.is_none() {
             self.page_transition = None;
         }
-        self.sync_usb_mic_meter();
+        self.sync_mic_meter();
         let hidden = self.is_window_minimized_or_hidden();
 
         let should_animate = !hidden

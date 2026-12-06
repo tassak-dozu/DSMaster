@@ -258,6 +258,9 @@ fn session_loop(
     let mut last_bt_activate = Instant::now();
 
     let (bt_audio_bridge, mut bt_audio_worker) = if info.transport == Transport::Bluetooth {
+        #[cfg(target_os = "linux")]
+        let bridge = Arc::new(SharedAudioBridge::for_session(session_id));
+        #[cfg(not(target_os = "linux"))]
         let bridge = Arc::new(SharedAudioBridge::new());
         let worker = BtAudioWorkerHandle::spawn(
             info.device_path.clone(),
@@ -295,6 +298,8 @@ fn session_loop(
     let mut mouse = MouseInjector::default();
     let mut keyboard = KeyboardInjector::default();
     let win_mic = WindowsMicControl::new();
+    #[cfg(target_os = "linux")]
+    let mut mic_guard = super::bt_audio::MicMuteGuard::default();
     let mut prev_mic_btn = false;
     let mut last_win_mic_poll = Instant::now() - Duration::from_secs(1);
     let mut win_mic_muted: Option<bool> = None;
@@ -443,6 +448,8 @@ fn session_loop(
                     if let (Some(br), Some(pkt)) =
                         (bt_audio_bridge.as_ref(), extract_bt_mic_opus(bytes))
                     {
+                        #[cfg(target_os = "linux")]
+                        mic_guard.audio_packet(last_report_at, bytes[11] & 0x04 != 0);
                         let _ = br.mic_opus_tx.try_send(pkt);
                     }
                     continue;
@@ -458,6 +465,15 @@ fn session_loop(
                     }
                     Err(_) => continue,
                 };
+
+                #[cfg(target_os = "linux")]
+                if let Some(br) = &bt_audio_bridge
+                    && !br.mic_driver_conflict.load(Ordering::Relaxed)
+                    && mic_guard.state_report(last_report_at, raw.buttons.contains(DualSenseButtons::MIC_MUTE), raw.mic_muted_hw)
+                {
+                    br.mic_driver_conflict.store(true, Ordering::Release);
+                    warn!("Bluetooth microphone stopped: the controller driver is treating audio packets as mute-button presses");
+                }
 
                 if !bt_link_active {
                     if let Some(fresh_mac) = device.read_feature_pairing_mac() {
@@ -677,7 +693,7 @@ fn session_loop(
                     && cloak_enabled.load(Ordering::Acquire)
                     && bt_audio_bridge
                         .as_ref()
-                        .is_some_and(|b| b.mic_endpoint_open.load(Ordering::Acquire));
+                        .is_some_and(|b| b.mic_requested());
                 let bt_any_audio = bt_spk_active || bt_hap_active || bt_mic_active;
                 sync_virtual_audio(
                     &bt_audio_bridge,
@@ -1402,6 +1418,8 @@ fn session_loop(
             bt_haptics_level,
             bt_mic_streaming,
             bt_mic_level,
+            #[cfg(target_os = "linux")]
+            bt_mic_driver_conflict: bt_audio_bridge.as_ref().is_some_and(|br| br.mic_driver_conflict.load(Ordering::Acquire)),
             virtual_audio_attached,
             virtual_speaker_active,
             virtual_mic_active,

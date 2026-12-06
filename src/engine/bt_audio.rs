@@ -18,6 +18,8 @@ use crate::emu::audio_device::SharedAudioBridge;
 #[cfg_attr(windows, path = "bt_audio/sys_windows.rs")]
 #[cfg_attr(target_os = "linux", path = "bt_audio/sys_linux.rs")]
 mod sys;
+#[cfg(target_os = "linux")]
+pub(crate) use self::sys::MicMuteGuard;
 use self::sys::{HighResTimer, LoopbackCapture, WakeEvent};
 use crate::hid::DualSenseWriteHandle;
 use crate::protocol::constants::{
@@ -583,7 +585,7 @@ fn bt_audio_worker_loop(
             .store(hap_test_on, Ordering::Release);
 
         let want_mic = prof.virtual_mic_device
-            && bridge.mic_endpoint_open.load(Ordering::Acquire)
+            && bridge.mic_requested()
             && cloak_enabled.load(Ordering::Acquire);
 
         // Drain incoming BT microphone Opus packets regardless of speaker/haptics idle state.
