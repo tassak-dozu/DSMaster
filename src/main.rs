@@ -1,14 +1,18 @@
-#![cfg_attr(not(test), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+#[cfg_attr(target_os = "linux", path = "cloak/linux.rs")]
 mod cloak;
+#[cfg_attr(target_os = "linux", path = "drivers_linux.rs")]
 mod drivers;
 mod emu;
 mod engine;
 mod hid;
 mod protocol;
+#[cfg_attr(target_os = "linux", path = "startup_linux.rs")]
 mod startup;
 mod tray;
 mod ui;
+#[cfg_attr(target_os = "linux", path = "updater_linux.rs")]
 mod updater;
 
 use std::borrow::Cow;
@@ -78,6 +82,9 @@ fn main() {
                 .ok()
                 .and_then(|h| match h.as_raw() {
                     RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                    // X11 window id; Wayland surfaces have no global id and stay 0.
+                    RawWindowHandle::Xcb(w) => Some(w.window.get() as isize),
+                    RawWindowHandle::Xlib(w) => Some(w.window as isize),
                     _ => None,
                 })
                 .unwrap_or(0);

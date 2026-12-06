@@ -7,9 +7,6 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
-use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
-};
 
 use super::bt_audio::{BtAudioTestSignal, BtAudioWorkerHandle};
 use super::dsx_udp::DsxOverrideState;
@@ -213,9 +210,7 @@ fn session_loop(
     dsx_override: Arc<ArcSwap<DsxOverrideState>>,
     active_usb_macs: Arc<Mutex<HashMap<u64, [u8; 6]>>>,
 ) {
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    }
+    super::rt::boost_current_thread(super::rt::ThreadPriority::Highest);
     let info = device.info().clone();
     let _usb_mac_guard = if info.transport == Transport::Usb {
         Some(UsbMacRegistration {

@@ -8,34 +8,10 @@ use windows::Win32::Devices::Bluetooth::{
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::IO::DeviceIoControl;
 
+use super::mac::{format_mac, mac_to_bth_addr};
+
 /// `CTL_CODE(FILE_DEVICE_BLUETOOTH, 0x003, METHOD_BUFFERED, FILE_ANY_ACCESS)`
 const IOCTL_BTH_DISCONNECT_DEVICE: u32 = 0x0041_000C;
-
-/// Converts a standard MSB-first 6-byte MAC address (`[b0, b1, b2, b3, b4, b5]`)
-/// into Windows' `BTH_ADDR` (`u64`) representation.
-#[inline]
-pub fn mac_to_bth_addr(mac: [u8; 6]) -> u64 {
-    ((mac[0] as u64) << 40)
-        | ((mac[1] as u64) << 32)
-        | ((mac[2] as u64) << 24)
-        | ((mac[3] as u64) << 16)
-        | ((mac[4] as u64) << 8)
-        | (mac[5] as u64)
-}
-
-/// Converts Windows' `BTH_ADDR` (`u64`) representation back into a standard MSB-first
-/// 6-byte MAC address (`[b0, b1, b2, b3, b4, b5]`).
-#[inline]
-pub fn bth_addr_to_mac(addr: u64) -> [u8; 6] {
-    [
-        ((addr >> 40) & 0xFF) as u8,
-        ((addr >> 32) & 0xFF) as u8,
-        ((addr >> 24) & 0xFF) as u8,
-        ((addr >> 16) & 0xFF) as u8,
-        ((addr >> 8) & 0xFF) as u8,
-        (addr & 0xFF) as u8,
-    ]
-}
 
 /// Disconnects a Bluetooth device by its 6-byte MAC address via `IOCTL_BTH_DISCONNECT_DEVICE`
 /// on every local Windows Bluetooth radio.
@@ -87,10 +63,7 @@ fn disconnect_bluetooth_device_inner(mac: [u8; 6], warn_on_failure: bool) -> Res
             if ok.is_ok() {
                 disconnected = true;
                 info!(
-                    mac = format!(
-                        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-                    ),
+                    mac = format_mac(mac),
                     "Disconnected Bluetooth controller via IOCTL_BTH_DISCONNECT_DEVICE"
                 );
                 break;
@@ -110,10 +83,7 @@ fn disconnect_bluetooth_device_inner(mac: [u8; 6], warn_on_failure: bool) -> Res
     if disconnected {
         Ok(())
     } else {
-        let mac_str = format!(
-            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-        );
+        let mac_str = format_mac(mac);
         if warn_on_failure {
             warn!(
                 mac = %mac_str,
@@ -132,15 +102,6 @@ fn disconnect_bluetooth_device_inner(mac: [u8; 6], warn_on_failure: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mac_to_bth_addr_packs_msb_first() {
-        let mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
-        let packed = mac_to_bth_addr(mac);
-        assert_eq!(packed, 0x0000_AABB_CCDD_EEFF);
-        assert_eq!(bth_addr_to_mac(packed), mac);
-        assert_eq!(bth_addr_to_mac(mac_to_bth_addr([0; 6])), [0; 6]);
-    }
 
     #[test]
     fn zero_mac_is_rejected() {

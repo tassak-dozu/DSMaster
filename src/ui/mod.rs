@@ -1,6 +1,9 @@
 mod controller_view;
 mod dualsense_paths;
 mod icons;
+#[cfg_attr(windows, path = "native_window_windows.rs")]
+#[cfg_attr(target_os = "linux", path = "native_window_linux.rs")]
+mod native_window;
 mod sidebar;
 pub mod theme;
 mod toast;
@@ -20,10 +23,6 @@ use gpui::{
     Bounds, ClipboardItem, Context, Div, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
     PathBuilder, Pixels, ScrollHandle, SharedString, Subscription, Task, Window, WindowControlArea,
     canvas, div, point, prelude::*, px, relative,
-};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, IsWindowVisible, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow,
 };
 
 use self::controller_view::{ControllerPreviewState, HighlightZone, virtual_dualsense};
@@ -980,25 +979,12 @@ impl DsMasterView {
         if self.window_ctl.window_hidden.load(Ordering::Acquire) {
             return true;
         }
-        if self.window_ctl.raw_hwnd != 0 {
-            let hwnd = HWND(self.window_ctl.raw_hwnd as *mut core::ffi::c_void);
-            unsafe {
-                if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                    return true;
-                }
-            }
-        }
-        false
+        native_window::is_minimized_or_hidden(self.window_ctl.raw_hwnd)
     }
 
     pub fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
         self.window_ctl.window_hidden.store(true, Ordering::Release);
-        if self.window_ctl.raw_hwnd != 0 {
-            let hwnd = HWND(self.window_ctl.raw_hwnd as *mut core::ffi::c_void);
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-        }
+        native_window::hide(self.window_ctl.raw_hwnd);
         self.sync_tray_state();
         cx.notify();
     }
@@ -1007,13 +993,7 @@ impl DsMasterView {
         self.window_ctl
             .window_hidden
             .store(false, Ordering::Release);
-        if self.window_ctl.raw_hwnd != 0 {
-            let hwnd = HWND(self.window_ctl.raw_hwnd as *mut core::ffi::c_void);
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(hwnd);
-            }
-        }
+        native_window::show(self.window_ctl.raw_hwnd);
         window.activate_window();
         self.sync_tray_state();
         cx.notify();

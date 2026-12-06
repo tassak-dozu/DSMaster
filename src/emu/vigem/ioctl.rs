@@ -1,6 +1,8 @@
+#[cfg(windows)]
 use windows::core::GUID;
 
 /// `{96E42B22-F5E9-42F8-B043-ED0F932F014F}`
+#[cfg(windows)]
 pub const GUID_DEVINTERFACE_BUSENUM_VIGEM: GUID = GUID::from_values(
     0x96E42B22,
     0xF5E9,

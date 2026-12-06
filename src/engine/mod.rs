@@ -1,3 +1,4 @@
+#[cfg_attr(target_os = "linux", path = "app_watcher_linux.rs")]
 pub mod app_watcher;
 pub mod bt_audio;
 pub mod dsu;
@@ -7,9 +8,11 @@ pub mod mouse;
 pub mod processing;
 pub mod profile;
 pub mod profiles_store;
+pub mod rt;
 pub mod seqlock;
 pub mod session;
 pub mod telemetry;
+#[cfg_attr(target_os = "linux", path = "win_mic_linux.rs")]
 pub mod win_mic;
 
 pub use dsu::{DsuServer, DsuStatus};
