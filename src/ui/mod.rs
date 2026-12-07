@@ -10,11 +10,12 @@ mod sidebar;
 mod stage_transition;
 pub mod theme;
 mod toast;
+mod tray_flyout;
 mod vk_map;
 mod widgets;
 mod window_chrome;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -419,6 +420,8 @@ pub struct DsMasterView {
     run_at_startup: bool,
     tray_tx: crossbeam_channel::Sender<TrayAction>,
     tray: Option<SystemTray>,
+    /// When the tray flyout last closed (see `tray_flyout::toggle`).
+    flyout_closed_at: Rc<Cell<Option<Instant>>>,
     active_slider: Option<(ActiveSlider, f32, f32)>,
     slider_bounds: Rc<RefCell<[Bounds<Pixels>; SLIDER_SLOTS]>>,
     active_sv_pad: Option<(f32, f32, f32, f32)>,
@@ -527,6 +530,7 @@ impl DsMasterView {
             run_at_startup,
             tray_tx,
             tray: None,
+            flyout_closed_at: Rc::default(),
             active_slider: None,
             slider_bounds: Rc::new(RefCell::new([Bounds::default(); SLIDER_SLOTS])),
             active_sv_pad: None,
@@ -1316,6 +1320,10 @@ impl DsMasterView {
             }
             TrayAction::ToggleCloak => self.toggle_cloak(cx),
             TrayAction::Quit => self.quit_app(cx),
+            TrayAction::OpenFlyout { x, y } => {
+                let closed_at = Rc::clone(&self.flyout_closed_at);
+                tray_flyout::toggle((x, y), &closed_at, cx);
+            }
         }
     }
 

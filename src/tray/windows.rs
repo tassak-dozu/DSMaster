@@ -23,21 +23,17 @@ use windows::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW, SetCurrentProcessExplicitAppUserModelID, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, ICON_BIG, ICON_SMALL,
-    IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_RESTORE,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
-    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-    WM_SETICON, WNDCLASSW, WS_OVERLAPPED,
+    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, FindWindowW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
+    LoadImageW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_RESTORE, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, PWSTR};
 
 use super::{TrayAction, TrayState, render_battery_icon_rgba};
-use crate::emu::EmulationMode;
 
 const TRAY_CLASS_NAME: &str = "DSMasterTrayWindow";
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\DSMaster_SingleInstance_v1";
@@ -50,14 +46,6 @@ const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_TRAY_UPDATE_TIP: u32 = WM_APP + 2;
 const WM_TRAY_WAKE_EXISTING: u32 = WM_APP + 3;
 const WM_TRAY_NOTIFY: u32 = WM_APP + 4;
-
-const ID_TOGGLE_SHOW: usize = 1001;
-const ID_EMU_NONE: usize = 1002;
-const ID_EMU_X360: usize = 1003;
-const ID_EMU_DS4: usize = 1004;
-const ID_EMU_DS5: usize = 1007;
-const ID_TOGGLE_CLOAK: usize = 1005;
-const ID_QUIT: usize = 1006;
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -577,7 +565,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                     let _ = ctx.tx.try_send(TrayAction::ShowWindow);
                 } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
-                    show_context_menu(hwnd, ctx);
+                    // The UI opens its own flyout window next to the cursor (the tray icon).
+                    let mut pt = POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut pt);
+                    }
+                    let _ = ctx.tx.try_send(TrayAction::OpenFlyout { x: pt.x, y: pt.y });
                 }
                 return LRESULT(0);
             }
@@ -694,114 +687,6 @@ fn remove_tray_icon(hwnd: HWND, id: u32) {
     };
     unsafe {
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-    }
-}
-
-fn show_context_menu(hwnd: HWND, ctx: &TrayWindowCtx) {
-    let snapshot = ctx.state.lock().clone();
-    let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
-        return;
-    };
-
-    let show_label = if snapshot.window_visible {
-        to_wide_null("Hide to Tray")
-    } else {
-        to_wide_null("Show DSMaster")
-    };
-    let mode_none = to_wide_null("Mode: Off (Passthrough)");
-    let mode_x360 = to_wide_null("Mode: Xbox 360");
-    let mode_ds4 = to_wide_null("Mode: DualShock 4");
-    let mode_ds5 = to_wide_null("Mode: DualSense");
-    let cloak_label = to_wide_null("Cloak Physical Controller");
-    let quit_label = to_wide_null("Quit DSMaster");
-
-    let check_flag = |active: bool| if active { MF_CHECKED } else { MF_UNCHECKED };
-    let cloak_flags = MF_STRING
-        | check_flag(snapshot.cloak_enabled)
-        | if snapshot.hidhide_available {
-            MF_UNCHECKED
-        } else {
-            MF_GRAYED
-        };
-
-    unsafe {
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            ID_TOGGLE_SHOW,
-            PCWSTR(show_label.as_ptr()),
-        );
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING | check_flag(snapshot.emulation == EmulationMode::None),
-            ID_EMU_NONE,
-            PCWSTR(mode_none.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING | check_flag(snapshot.emulation == EmulationMode::Xbox360),
-            ID_EMU_X360,
-            PCWSTR(mode_x360.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING | check_flag(snapshot.emulation == EmulationMode::DualShock4),
-            ID_EMU_DS4,
-            PCWSTR(mode_ds4.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING | check_flag(snapshot.emulation == EmulationMode::DualSense),
-            ID_EMU_DS5,
-            PCWSTR(mode_ds5.as_ptr()),
-        );
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            hmenu,
-            cloak_flags,
-            ID_TOGGLE_CLOAK,
-            PCWSTR(cloak_label.as_ptr()),
-        );
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(hmenu, MF_STRING, ID_QUIT, PCWSTR(quit_label.as_ptr()));
-    }
-
-    let mut pt = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-    }
-
-    let cmd = unsafe {
-        TrackPopupMenu(
-            hmenu,
-            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            None,
-            hwnd,
-            None,
-        )
-    };
-
-    unsafe {
-        let _ = DestroyMenu(hmenu);
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-    }
-
-    let action = match cmd.0 as usize {
-        ID_TOGGLE_SHOW => Some(TrayAction::ToggleVisibility),
-        ID_EMU_NONE => Some(TrayAction::SetEmulation(EmulationMode::None)),
-        ID_EMU_X360 => Some(TrayAction::SetEmulation(EmulationMode::Xbox360)),
-        ID_EMU_DS4 => Some(TrayAction::SetEmulation(EmulationMode::DualShock4)),
-        ID_EMU_DS5 => Some(TrayAction::SetEmulation(EmulationMode::DualSense)),
-        ID_TOGGLE_CLOAK => Some(TrayAction::ToggleCloak),
-        ID_QUIT => Some(TrayAction::Quit),
-        _ => None,
-    };
-    if let Some(act) = action {
-        let _ = ctx.tx.try_send(act);
     }
 }
 
@@ -989,6 +874,7 @@ fn create_battery_tray_icon(battery_percent: Option<u8>, charging: bool) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emu::EmulationMode;
 
     #[test]
     fn tooltip_stays_within_win32_limit() {

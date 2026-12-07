@@ -40,6 +40,11 @@ fn x11_window(raw: isize) -> Option<u32> {
 /// Whether a system-tray host (StatusNotifierWatcher) is available to bring a hidden window
 /// back. When it is not, hiding falls back to minimizing so the window stays reachable from
 /// the taskbar / dock.
+/// The tray flyout is Windows-only (Linux keeps the StatusNotifierItem menu).
+pub fn place_flyout(_raw: isize, _anchor: (i32, i32), _w: f32, _h: f32, _border_rgb: u32) -> bool {
+    false
+}
+
 pub fn tray_host_available() -> bool {
     crate::tray::tray_host_available()
 }

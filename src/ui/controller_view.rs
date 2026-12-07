@@ -1,7 +1,9 @@
 //! The flat controller stage shown above most pages: the 3D model face-on (see
 //! `gyro_view::paint_flat_model`) between the L2/R2 travel gauges, on a 430×228 logical canvas.
 
-use gpui::{Background, Div, PathBuilder, Pixels, Point, Window, canvas, div, point, prelude::*, px};
+use gpui::{
+    Background, Div, PathBuilder, Pixels, Point, Window, canvas, div, point, prelude::*, px,
+};
 
 use super::gyro_view::paint_flat_model;
 use super::theme::{ACCENT, BORDER_STRONG, WELL_BG, color};
@@ -59,7 +61,6 @@ impl CanvasXform {
     fn len(&self, v: f32) -> Pixels {
         px((v * self.s).max(0.75))
     }
-
 }
 
 pub fn resolve_lightbar_preview(state: &ControllerPreviewState) -> Option<([u8; 3], bool)> {

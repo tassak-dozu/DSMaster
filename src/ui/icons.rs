@@ -202,6 +202,14 @@ pub fn settings_icon(size: f32, col: u32) -> Div {
     })
 }
 
+pub fn chevron_down_icon(size: f32, col: u32) -> Div {
+    stroke_icon(size, col, MICRO_STROKE, |b, xf| {
+        b.move_to(xf.pt(7.0, 10.0));
+        b.line_to(xf.pt(12.0, 15.0));
+        b.line_to(xf.pt(17.0, 10.0));
+    })
+}
+
 pub fn check_icon(size: f32, col: u32) -> Div {
     let w = if size <= 13.0 {
         MICRO_STROKE

@@ -73,7 +73,7 @@ fn platform_window_options(options: WindowOptions) -> WindowOptions {
 
 /// Raw native window id used for hide-to-tray and the window icon: the `HWND` on Windows.
 #[cfg(not(target_os = "linux"))]
-fn native_window_id(window: &gpui::Window, _cx: &App) -> isize {
+pub(crate) fn native_window_id(window: &gpui::Window, _cx: &App) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     HasWindowHandle::window_handle(window)
@@ -89,7 +89,7 @@ fn native_window_id(window: &gpui::Window, _cx: &App) -> isize {
 /// global id). GPUI's X11 backend panics in `HasWindowHandle::window_handle`, so the id is
 /// looked up through the X server instead.
 #[cfg(target_os = "linux")]
-fn native_window_id(_window: &gpui::Window, cx: &App) -> isize {
+pub(crate) fn native_window_id(_window: &gpui::Window, cx: &App) -> isize {
     if cx.compositor_name() == "X11" {
         ui::native_window::find_own_x11_window(LINUX_APP_ID, WINDOW_TITLE)
     } else {

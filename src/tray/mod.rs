@@ -13,10 +13,20 @@ use crate::emu::EmulationMode;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ShowWindow,
+    /// Linux tray menu only (Windows: left-click shows, right-click opens the flyout).
+    #[cfg_attr(windows, allow(dead_code))]
     ToggleVisibility,
     SetEmulation(EmulationMode),
+    /// Linux tray menu only.
+    #[cfg_attr(windows, allow(dead_code))]
     ToggleCloak,
     Quit,
+    /// Open the tray flyout anchored at this screen point (physical pixels; Windows only,
+    /// Linux keeps the StatusNotifierItem menu).
+    OpenFlyout {
+        x: i32,
+        y: i32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

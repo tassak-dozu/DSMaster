@@ -56,7 +56,12 @@ const DEFAULT_LIGHTBAR: [u8; 3] = [0, 112, 255];
 fn same_pose(a: &Pose, b: &Pose) -> bool {
     let (qa, qb) = (a.orientation, b.orientation);
     let d = (qa.w * qb.w + qa.x * qb.x + qa.y * qb.y + qa.z * qb.z).abs();
-    d >= SAME_POSE_DOT && *a == Pose { orientation: qa, ..*b }
+    d >= SAME_POSE_DOT
+        && *a
+            == Pose {
+                orientation: qa,
+                ..*b
+            }
 }
 
 /// Rasterization runs on a dedicated thread so a slow frame (debug builds, large windows)
@@ -285,7 +290,11 @@ fn pose_from(snap: &TelemetrySnapshot, raw_sticks: bool) -> Pose {
 /// The flat stage's controller: the model face-on with live inputs and the page's zone
 /// glowing. `drawing` is the stage's 430×228 drawing rect; the model is framed exactly like
 /// the face-on Motion stage scaled to it, so page transitions line up.
-pub fn paint_flat_model(drawing: Bounds<Pixels>, state: &ControllerPreviewState, window: &mut Window) {
+pub fn paint_flat_model(
+    drawing: Bounds<Pixels>,
+    state: &ControllerPreviewState,
+    window: &mut Window,
+) {
     let flat_h = f32::from(drawing.size.height);
     let vh = flat_h / ORBIT_MATCH_RATIO;
     // The camera frames by height at any aspect ≥ ~1.04, so this is just enough width.
