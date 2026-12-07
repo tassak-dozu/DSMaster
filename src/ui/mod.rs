@@ -72,7 +72,56 @@ use crate::engine::profiles_store::{
 };
 use crate::engine::session::is_low_battery_alert;
 use crate::engine::{Engine, SeqLock, TelemetrySnapshot};
-use crate::protocol::{BatteryStatus, BtAudioRoute, BtMicRoute, LedBrightness, Transport};
+use crate::protocol::{
+    BatteryStatus, BtAudioRoute, BtMicRoute, DPad, DualSenseButtons, LedBrightness, Transport,
+};
+
+/// Bitmask over `RemappableButton::TURBO_TARGETS` (`bit i` corresponds to `TURBO_TARGETS[i]`).
+fn turbo_targets_pressed_mask(snap: &TelemetrySnapshot) -> u16 {
+    let mut mask = 0u16;
+    for (i, &btn) in RemappableButton::TURBO_TARGETS.iter().enumerate() {
+        let pressed = match btn {
+            RemappableButton::Cross => snap.buttons.contains(DualSenseButtons::CROSS),
+            RemappableButton::Circle => snap.buttons.contains(DualSenseButtons::CIRCLE),
+            RemappableButton::Square => snap.buttons.contains(DualSenseButtons::SQUARE),
+            RemappableButton::Triangle => snap.buttons.contains(DualSenseButtons::TRIANGLE),
+            RemappableButton::L1 => snap.buttons.contains(DualSenseButtons::L1),
+            RemappableButton::R1 => snap.buttons.contains(DualSenseButtons::R1),
+            RemappableButton::L2 => snap.l2_analog >= 64,
+            RemappableButton::R2 => snap.r2_analog >= 64,
+            RemappableButton::L3 => snap.buttons.contains(DualSenseButtons::L3),
+            RemappableButton::R3 => snap.buttons.contains(DualSenseButtons::R3),
+            RemappableButton::DpadUp => {
+                matches!(snap.dpad, DPad::North | DPad::NorthEast | DPad::NorthWest)
+            }
+            RemappableButton::DpadDown => {
+                matches!(snap.dpad, DPad::South | DPad::SouthEast | DPad::SouthWest)
+            }
+            RemappableButton::DpadLeft => {
+                matches!(snap.dpad, DPad::West | DPad::NorthWest | DPad::SouthWest)
+            }
+            RemappableButton::DpadRight => {
+                matches!(snap.dpad, DPad::East | DPad::NorthEast | DPad::SouthEast)
+            }
+            _ => false,
+        };
+        if pressed {
+            mask |= 1u16 << i;
+        }
+    }
+    mask
+}
+
+/// Returns the first `TURBO_TARGETS` button that transitioned from released to pressed.
+fn detect_newly_pressed_turbo_target(prev_mask: u16, cur_mask: u16) -> Option<RemappableButton> {
+    let newly_pressed = cur_mask & !prev_mask;
+    if newly_pressed == 0 {
+        return None;
+    }
+    RemappableButton::TURBO_TARGETS
+        .get(newly_pressed.trailing_zeros() as usize)
+        .copied()
+}
 use crate::startup::{is_run_at_startup_enabled, set_run_at_startup};
 use crate::tray::{SystemTray, TrayAction, TrayState};
 use crate::updater::{
@@ -376,6 +425,9 @@ pub struct DsMasterView {
     sv_pad_bounds: Rc<RefCell<Bounds<Pixels>>>,
     open_trigger_dropdown: Option<TriggerDropdown>,
     trigger_dropdown_bounds: Rc<RefCell<[Bounds<Pixels>; 2]>>,
+    open_turbo_dropdown: bool,
+    turbo_dropdown_bounds: Rc<RefCell<Bounds<Pixels>>>,
+    capturing_turbo_button: Option<u16>,
     picker_hsv: (f32, f32, f32),
     main_scroll: ScrollHandle,
     /// Root focus target; key-down events reach the hotkey recorder through it on platforms
@@ -481,6 +533,9 @@ impl DsMasterView {
             sv_pad_bounds: Rc::new(RefCell::new(Bounds::default())),
             open_trigger_dropdown: None,
             trigger_dropdown_bounds: Rc::new(RefCell::new([Bounds::default(); 2])),
+            open_turbo_dropdown: false,
+            turbo_dropdown_bounds: Rc::new(RefCell::new(Bounds::default())),
+            capturing_turbo_button: None,
             picker_hsv: initial_hsv,
             main_scroll: ScrollHandle::new(),
             focus_handle,
@@ -497,11 +552,19 @@ impl DsMasterView {
 
         this._watch_task = cx.spawn(async move |weak_this, cx| {
             loop {
-                let fast = weak_this
-                    .read_with(cx, |view, _| view.recording_hotkey.is_some())
-                    .unwrap_or(false);
+                let poll_ms = weak_this
+                    .read_with(cx, |view, _| {
+                        if view.capturing_turbo_button.is_some() {
+                            16
+                        } else if view.recording_hotkey.is_some() {
+                            30
+                        } else {
+                            250
+                        }
+                    })
+                    .unwrap_or(250);
                 cx.background_executor()
-                    .timer(Duration::from_millis(if fast { 30 } else { 250 }))
+                    .timer(Duration::from_millis(poll_ms))
                     .await;
                 let res = weak_this.update(cx, |view, cx| {
                     let hotkey_changed = view.poll_hotkey_recording(cx);
@@ -523,6 +586,7 @@ impl DsMasterView {
                             }
                         }
                     }
+                    let turbo_capture_changed = view.poll_turbo_button_capture(cx);
                     let mic_meter_live = view.sync_mic_meter();
                     view.check_notifications(cx);
                     let cur_tray_batt = view.current_tray_battery();
@@ -534,6 +598,7 @@ impl DsMasterView {
                         && (view.config.dsu_enabled || view.config.dsx_udp_enabled);
                     if !view.is_window_minimized_or_hidden()
                         && (hotkey_changed
+                            || turbo_capture_changed
                             || eng_changed
                             || install_changed
                             || update_check_changed
@@ -624,6 +689,53 @@ impl DsMasterView {
         self.finish_hotkey_recording(res, cx)
     }
 
+    /// Starts or cancels listening for a controller button press to pick the Turbo target.
+    fn toggle_turbo_button_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_turbo_dropdown = false;
+        self.recording_hotkey = None;
+        if self.capturing_turbo_button.is_some() {
+            self.capturing_turbo_button = None;
+            cx.notify();
+            return;
+        }
+        let Some(snap) = self.selected_snapshot().copied().filter(|s| s.active) else {
+            self.set_status_notice("Connect a controller first", Some(NOTICE_ERROR_TTL));
+            cx.notify();
+            return;
+        };
+        self.capturing_turbo_button = Some(turbo_targets_pressed_mask(&snap));
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn poll_turbo_button_capture(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(prev_mask) = self.capturing_turbo_button else {
+            return false;
+        };
+        if self.page != ActivePage::MotionRemap {
+            self.capturing_turbo_button = None;
+            return true;
+        }
+        let Some(snap) = self.selected_snapshot().copied().filter(|s| s.active) else {
+            self.capturing_turbo_button = None;
+            self.set_status_notice("Controller disconnected", Some(NOTICE_ERROR_TTL));
+            return true;
+        };
+        let cur_mask = turbo_targets_pressed_mask(&snap);
+        self.capturing_turbo_button = Some(cur_mask);
+        if let Some(btn) = detect_newly_pressed_turbo_target(prev_mask, cur_mask) {
+            self.capturing_turbo_button = None;
+            self.config.active_settings_mut().turbo.target = btn;
+            self.commit_config(cx);
+            self.set_status_notice(
+                format!("Turbo button set to {}", btn.label()),
+                Some(NOTICE_TTL),
+            );
+            return true;
+        }
+        false
+    }
+
     /// Starts recording a hotkey for `target`, or stops if it is already being recorded.
     fn toggle_hotkey_recording(
         &mut self,
@@ -631,6 +743,8 @@ impl DsMasterView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.capturing_turbo_button = None;
+        self.open_turbo_dropdown = false;
         self.recording_hotkey = if self.recording_hotkey == Some(target) {
             None
         } else {
@@ -643,15 +757,32 @@ impl DsMasterView {
         cx.notify();
     }
 
-    /// Key-down handler on the root element: records hotkeys from in-window key presses on
-    /// platforms without global key-state polling (Linux).
+    /// Key-down handler on the root element: handles Escape cancellation on all platforms and
+    /// records hotkeys from in-window key presses on platforms without global key-state polling.
     fn on_root_key_down(
         &mut self,
         ev: &KeyDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !KEY_EVENT_HOTKEY_RECORDING || self.recording_hotkey.is_none() || ev.is_held {
+        if ev.is_held {
+            return;
+        }
+        if ev.keystroke.key.eq_ignore_ascii_case("escape")
+            && (self.capturing_turbo_button.is_some()
+                || self.open_turbo_dropdown
+                || self.open_trigger_dropdown.is_some())
+        {
+            if self.capturing_turbo_button.take().is_some() {
+                self.set_status_notice("Button selection cancelled", Some(NOTICE_TTL));
+            }
+            self.open_turbo_dropdown = false;
+            self.open_trigger_dropdown = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if !KEY_EVENT_HOTKEY_RECORDING || self.recording_hotkey.is_none() {
             return;
         }
         let Some(res) = vk_map::recorded_hotkey_from_keystroke(&ev.keystroke) else {
@@ -5561,22 +5692,141 @@ impl DsMasterView {
             );
         }
 
-        let mut turbo_targets = div().flex().flex_wrap().gap_1();
-        for tgt in RemappableButton::TURBO_TARGETS {
-            let active = profile.turbo.target == tgt;
-            turbo_targets = turbo_targets.child(
-                pill_button(
-                    SharedString::from(format!("mr-tb-{}", tgt.label())),
-                    tgt.label(),
-                    active,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.active_settings_mut();
-                    s.turbo.target = tgt;
-                    this.commit_config(cx);
-                })),
+        let turbo_dd_open = self.open_turbo_dropdown;
+        let turbo_capturing = self.capturing_turbo_button.is_some();
+        let turbo_dd_bounds = Rc::clone(&self.turbo_dropdown_bounds);
+        let turbo_dd_btn = div()
+            .id("mr-tb-dd")
+            .relative()
+            .h(px(32.0))
+            .min_w(px(124.0))
+            .px_3()
+            .rounded(px(8.0))
+            .bg(color(WELL_BG))
+            .border_1()
+            .border_color(color(if turbo_dd_open { ACCENT } else { BORDER }))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .cursor_pointer()
+            .hover(move |st| {
+                st.bg(color(SURFACE_ALT)).border_color(color(if turbo_dd_open {
+                    ACCENT
+                } else {
+                    BORDER_STRONG
+                }))
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.capturing_turbo_button = None;
+                this.open_turbo_dropdown = !this.open_turbo_dropdown;
+                if this.open_turbo_dropdown {
+                    window.focus(&this.focus_handle);
+                }
+                cx.notify();
+            }))
+            .child(
+                div().absolute().inset_0().child(
+                    canvas(
+                        move |bounds, _, _| {
+                            *turbo_dd_bounds.borrow_mut() = bounds;
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_full(),
+                ),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color(TEXT))
+                    .whitespace_nowrap()
+                    .child(profile.turbo.target.label()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(color(TEXT_MUTED))
+                    .child(if turbo_dd_open { "▴" } else { "▾" }),
             );
+
+        let mut turbo_listen_btn = div()
+            .id("mr-tb-listen")
+            .h(px(32.0))
+            .px_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(color(if turbo_capturing { ACCENT } else { BORDER }))
+            .bg(color(if turbo_capturing {
+                SURFACE_HOVER
+            } else {
+                SURFACE_ALT
+            }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.0))
+            .font_weight(if turbo_capturing {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(color(if turbo_capturing {
+                TEXT
+            } else {
+                TEXT_SECONDARY
+            }))
+            .whitespace_nowrap()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .hover(move |st| {
+                if turbo_capturing {
+                    st
+                } else {
+                    st.bg(color(SURFACE_HOVER))
+                        .border_color(color(BORDER_STRONG))
+                        .text_color(color(TEXT))
+                }
+            })
+            .tooltip(text_tooltip(if turbo_capturing {
+                "Press a button on your controller, or click / press Esc to cancel"
+            } else if snap.active {
+                "Press the button you want on your controller"
+            } else {
+                "Connect a controller to select a button by pressing it"
+            }))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_turbo_button_capture(window, cx);
+            }))
+            .child(if turbo_capturing {
+                "Press a button…"
+            } else {
+                "Press to select"
+            });
+        if !snap.active && !turbo_capturing {
+            turbo_listen_btn = turbo_listen_btn.opacity(0.45);
         }
+
+        let turbo_target_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(color(TEXT_SECONDARY))
+                    .child("Target button"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(turbo_dd_btn)
+                    .child(turbo_listen_btn),
+            );
 
         let mut turbo_rates = div().flex().flex_wrap().gap_2();
         for rate in [5u8, 10, 15, 20] {
@@ -6042,7 +6292,7 @@ impl DsMasterView {
                     },
                 )),
             ))
-            .child(turbo_targets)
+            .child(turbo_target_row)
             .child(
                 div()
                     .flex()
@@ -6085,6 +6335,7 @@ impl DsMasterView {
             );
         }
 
+        let gyro_enabled = profile.gyro_mode != GyroAimMode::Off;
         let mut gyro_outputs = div().flex().flex_wrap().gap_2();
         for out_mode in GyroOutputMode::ALL {
             let active = profile.gyro_output == out_mode;
@@ -6117,7 +6368,6 @@ impl DsMasterView {
             );
         }
 
-        let gyro_enabled = profile.gyro_mode != GyroAimMode::Off;
         let mut gyro_sens = div().flex().flex_wrap().gap_2();
         if !gyro_enabled {
             gyro_sens = gyro_sens.opacity(0.45);
@@ -6324,7 +6574,7 @@ impl DsMasterView {
                 || profile.gyro_mode == GyroAimMode::Off)
         {
             let warn_msg = if profile.gyro_output != GyroOutputMode::Mouse {
-                "Gyro output is not set to Mouse — Flick Stick only turns horizontally; set Gyro to Mouse for vertical aiming"
+                "Gyro is not mapped to Mouse — Flick Stick only turns horizontally; set \"Map gyro to\" to Mouse for vertical aiming"
             } else {
                 "Gyro aim is Off — Flick Stick only turns horizontally; enable Gyro (Always On) for vertical aiming"
             };
@@ -6414,21 +6664,6 @@ impl DsMasterView {
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color(TEXT))
-                                    .child("Gyro output"),
-                            )
-                            .child(gyro_outputs),
-                    )
-                    .child(
-                        div()
-                            .flex()
                             .flex_col()
                             .gap_2()
                             .child(
@@ -6439,6 +6674,25 @@ impl DsMasterView {
                                     .child("Gyro aim activation"),
                             )
                             .child(gyro_modes),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .when(!gyro_enabled, |d| d.opacity(0.45))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(color(if gyro_enabled {
+                                        TEXT_SECONDARY
+                                    } else {
+                                        TEXT_MUTED
+                                    }))
+                                    .child("Map gyro to"),
+                            )
+                            .child(gyro_outputs),
                     )
                     .child(
                         div()
@@ -6647,10 +6901,10 @@ impl DsMasterView {
 
         let caps = [
             "Adaptive Triggers",
+            "Haptic Feedback",
             "Lightbar RGB",
             "Player Indicator LEDs",
             "Mic Mute LED",
-            "LED Brightness",
             "Touchpad",
             "Motion IMU",
             "Dual Rumble Motors",
@@ -6788,7 +7042,7 @@ impl DsMasterView {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap_2()
                     .child(
                         div()
                             .h(px(36.0))
@@ -6800,10 +7054,13 @@ impl DsMasterView {
                             .bg(color(SURFACE))
                             .border_1()
                             .border_color(color(BORDER))
+                            .flex_shrink_0()
                             .child(
                                 div()
                                     .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(color(TEXT_SECONDARY))
+                                    .whitespace_nowrap()
                                     .child("Auto-switch"),
                             )
                             .child(
@@ -6816,7 +7073,30 @@ impl DsMasterView {
                             ),
                     )
                     .child(
-                        subtle_button("prof-import-btn", "Import clipboard").on_click(cx.listener(
+                        div()
+                            .id("prof-import-btn")
+                            .h(px(36.0))
+                            .px_3()
+                            .rounded(px(8.0))
+                            .bg(color(SURFACE))
+                            .border_1()
+                            .border_color(color(BORDER))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .text_color(color(TEXT_SECONDARY))
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(color(SURFACE_ALT))
+                                    .border_color(color(BORDER_STRONG))
+                                    .text_color(color(TEXT))
+                            })
+                            .child("Import clipboard")
+                            .on_click(cx.listener(
                             |this, _, _, cx| {
                                 let Some(raw) = cx.read_from_clipboard().and_then(|i| i.text()) else {
                                     this.set_status_notice(
@@ -6872,7 +7152,7 @@ impl DsMasterView {
                     .child(
                         primary_cta_button(
                             "prof-create-btn",
-                            plus_icon(16.0, ACCENT_FG),
+                            plus_icon(14.0, ACCENT_FG),
                             "New profile",
                             true,
                         )
@@ -6962,6 +7242,7 @@ impl DsMasterView {
                                 .flex()
                                 .items_center()
                                 .gap_1()
+                                .flex_shrink_0()
                                 .child(check_icon(16.0, ACCENT))
                                 .child(
                                     div()
@@ -6971,7 +7252,17 @@ impl DsMasterView {
                                         .child("Active"),
                                 )
                         } else {
-                            div()
+                            div().flex_shrink_0().child(
+                                subtle_button(
+                                    SharedString::from(format!("pc-activate-{idx}")),
+                                    "Activate",
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.config.active_profile = name_sel.clone();
+                                    this.sync_picker_hsv();
+                                    this.commit_config(cx);
+                                })),
+                            )
                         }),
                 )
                 .child(
@@ -7049,35 +7340,14 @@ impl DsMasterView {
                 );
             }
 
-            let footer_left: Div = if active {
-                div()
-                    .h(px(32.0))
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.0))
-                    .text_color(color(TEXT_MUTED))
-                    .child("Currently active")
-            } else {
-                div().child(
-                    subtle_button(
-                        SharedString::from(format!("pc-activate-{idx}")),
-                        "Activate",
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.config.active_profile = name_sel.clone();
-                        this.sync_picker_hsv();
-                        this.commit_config(cx);
-                    })),
-                )
-            };
-
-            let mut right_acts = div()
+            let mut actions_row = div()
+                .w_full()
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(
                     subtle_button(SharedString::from(format!("pc-dup-{idx}")), "Duplicate")
+                        .flex_auto()
                         .tooltip(text_tooltip("Duplicate profile"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let Some(src) = this
@@ -7107,6 +7377,7 @@ impl DsMasterView {
                 )
                 .child(
                     subtle_button(SharedString::from(format!("pc-copy-{idx}")), "Copy TOML")
+                        .flex_auto()
                         .tooltip(text_tooltip("Copy profile TOML to clipboard"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             match toml::to_string_pretty(&prof_for_copy) {
@@ -7129,6 +7400,7 @@ impl DsMasterView {
                 )
                 .child(
                     subtle_button(SharedString::from(format!("pc-rst-{idx}")), "Reset")
+                        .flex_auto()
                         .tooltip(text_tooltip("Reset profile settings to defaults"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(pr) =
@@ -7140,37 +7412,8 @@ impl DsMasterView {
                             this.commit_config(cx);
                         })),
                 );
-            if let Some(exe) = can_link {
-                let exe_clone = exe.clone();
-                right_acts = right_acts.child(
-                    div()
-                        .id(SharedString::from(format!("pc-link-{idx}")))
-                        .h(px(32.0))
-                        .px_3()
-                        .rounded(px(8.0))
-                        .bg(color(SURFACE_ALT))
-                        .border_1()
-                        .border_color(color(BORDER))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(color(SURFACE_HOVER)).border_color(color(BORDER_STRONG)))
-                        .tooltip(text_tooltip(format!("Auto-switch when {exe} is focused")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.link_profile_to_app(&name_link, exe_clone.clone(), cx);
-                        }))
-                        .child(link_icon(16.0, TEXT_SECONDARY))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(color(TEXT_SECONDARY))
-                                .child(format!("Link {exe}")),
-                        ),
-                );
-            }
             if total > 1 {
-                right_acts = right_acts.child(
+                actions_row = actions_row.child(
                     div()
                         .id(SharedString::from(format!("pc-del-{idx}")))
                         .size(px(32.0))
@@ -7181,6 +7424,7 @@ impl DsMasterView {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .flex_shrink_0()
                         .cursor_pointer()
                         .hover(|s| {
                             s.bg(color(DANGER_SURFACE))
@@ -7194,16 +7438,53 @@ impl DsMasterView {
                 );
             }
 
-            let footer = div()
+            let mut footer = div()
                 .flex()
-                .items_center()
-                .justify_between()
+                .flex_col()
                 .gap_2()
                 .pt_3()
                 .border_t_1()
                 .border_color(color(BORDER))
-                .child(footer_left)
-                .child(right_acts);
+                .child(actions_row);
+
+            if let Some(exe) = can_link {
+                let exe_clone = exe.clone();
+                footer = footer.child(
+                    div()
+                        .id(SharedString::from(format!("pc-link-{idx}")))
+                        .w_full()
+                        .h(px(32.0))
+                        .px_3()
+                        .rounded(px(8.0))
+                        .bg(color(SURFACE_ALT))
+                        .border_1()
+                        .border_color(color(BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .text_size(px(13.0))
+                        .text_color(color(TEXT_SECONDARY))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(color(SURFACE_HOVER))
+                                .border_color(color(BORDER_STRONG))
+                                .text_color(color(TEXT))
+                        })
+                        .tooltip(text_tooltip(format!("Auto-switch when {exe} is focused")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.link_profile_to_app(&name_link, exe_clone.clone(), cx);
+                        }))
+                        .child(link_icon(14.0, TEXT_SECONDARY))
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(format!("Link {exe}")),
+                        ),
+                );
+            }
+
             grid = grid.child(card.child(footer));
         }
 
@@ -8190,6 +8471,8 @@ impl Render for DsMasterView {
         if self.page != self.shown_page {
             self.page_transition = Some((self.shown_page, Instant::now()));
             self.shown_page = self.page;
+            self.open_turbo_dropdown = false;
+            self.capturing_turbo_button = None;
         }
         let transition = self.page_transition.and_then(|(from, at)| {
             let elapsed_ms = at.elapsed().as_secs_f32() * 1000.0;
@@ -8359,10 +8642,8 @@ impl Render for DsMasterView {
             // square root background must not show through the rounded corners.
             .when(!frame.client, |d| d.bg(color(CANVAS_BG)))
             .text_color(color(TEXT))
-            .when(KEY_EVENT_HOTKEY_RECORDING, |d| {
-                d.track_focus(&self.focus_handle)
-                    .on_key_down(cx.listener(Self::on_root_key_down))
-            })
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_root_key_down))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if let Some((slider, origin_x, width)) = this.active_slider {
                     if ev.pressed_button == Some(MouseButton::Left) {
@@ -8532,6 +8813,111 @@ impl Render for DsMasterView {
                 .child(menu);
         }
 
+        if self.page == ActivePage::MotionRemap && self.open_turbo_dropdown {
+            let anchor = *self.turbo_dropdown_bounds.borrow();
+            let vp = window.viewport_size();
+            let (inset_t, inset_r, inset_b, inset_l) = frame.content_insets();
+            let menu_w = f32::from(anchor.size.width).max(220.0);
+            const MENU_EST_H: f32 = 256.0;
+            let anchor_x = f32::from(anchor.origin.x) - f32::from(inset_l);
+            let anchor_y = f32::from(anchor.origin.y) - f32::from(inset_t);
+            let anchor_h = f32::from(anchor.size.height);
+            let vp_w = f32::from(vp.width) - f32::from(inset_l) - f32::from(inset_r);
+            let vp_h = f32::from(vp.height) - f32::from(inset_t) - f32::from(inset_b);
+            let left = anchor_x.min((vp_w - menu_w - 12.0).max(8.0)).max(8.0);
+            let top = if anchor_y + anchor_h + 6.0 + MENU_EST_H <= vp_h - 8.0 {
+                anchor_y + anchor_h + 6.0
+            } else {
+                (anchor_y - MENU_EST_H - 6.0).max(8.0)
+            };
+
+            let current_target = self.config.active_settings().turbo.target;
+
+            let mut menu = div()
+                .id("mr-tb-dd-menu")
+                .occlude()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(menu_w))
+                .p_2()
+                .rounded(px(10.0))
+                .bg(color(RAIL_BG))
+                .border_1()
+                .border_color(color(BORDER_STRONG))
+                .shadow(overlay_shadow())
+                .flex()
+                .flex_col()
+                .gap_1();
+
+            for pair in RemappableButton::TURBO_TARGETS.chunks(2) {
+                let mut row = div().w_full().flex().gap_1();
+                for &tgt in pair {
+                    let selected = current_target == tgt;
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!("mr-tb-opt-{}", tgt.label())))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h(px(30.0))
+                            .px_2()
+                            .rounded(px(6.0))
+                            .bg(color(if selected { SURFACE_HOVER } else { WELL_BG }))
+                            .border_1()
+                            .border_color(color(if selected { ACCENT } else { BORDER }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .font_weight(if selected {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(color(if selected { TEXT } else { TEXT_SECONDARY }))
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .hover(move |st| {
+                                st.bg(color(SURFACE_HOVER))
+                                    .border_color(color(if selected {
+                                        ACCENT
+                                    } else {
+                                        BORDER_STRONG
+                                    }))
+                                    .text_color(color(TEXT))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.config.active_settings_mut().turbo.target = tgt;
+                                this.open_turbo_dropdown = false;
+                                this.commit_config(cx);
+                            }))
+                            .child(tgt.label()),
+                    );
+                }
+                menu = menu.child(row);
+            }
+
+            root = root
+                .child(
+                    div()
+                        .id("mr-tb-dd-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_turbo_dropdown = false;
+                                cx.notify();
+                            }),
+                        )
+                        .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                            this.open_turbo_dropdown = false;
+                            cx.notify();
+                        })),
+                )
+                .child(menu);
+        }
+
         window_chrome::decorate(root, frame, window)
     }
 }
@@ -8561,6 +8947,106 @@ mod tests {
         assert_eq!(
             format_connected_notification_body(Transport::Bluetooth, 0, BatteryStatus::Unknown),
             "Bluetooth"
+        );
+    }
+
+    #[test]
+    fn turbo_target_mask_detects_all_targets_and_ignores_non_targets() {
+        let mut snap = TelemetrySnapshot::default();
+        assert_eq!(turbo_targets_pressed_mask(&snap), 0);
+
+        // Non-turbo buttons are ignored.
+        snap.buttons = DualSenseButtons::OPTIONS
+            | DualSenseButtons::CREATE
+            | DualSenseButtons::TOUCHPAD
+            | DualSenseButtons::MIC_MUTE;
+        assert_eq!(turbo_targets_pressed_mask(&snap), 0);
+
+        // Trigger threshold: below 64 is ignored, >= 64 is detected.
+        snap = TelemetrySnapshot::default();
+        snap.l2_analog = 63;
+        snap.r2_analog = 63;
+        assert_eq!(turbo_targets_pressed_mask(&snap), 0);
+
+        snap.l2_analog = 64;
+        assert_eq!(
+            detect_newly_pressed_turbo_target(0, turbo_targets_pressed_mask(&snap)),
+            Some(RemappableButton::L2)
+        );
+        snap.l2_analog = 0;
+        snap.r2_analog = 64;
+        assert_eq!(
+            detect_newly_pressed_turbo_target(0, turbo_targets_pressed_mask(&snap)),
+            Some(RemappableButton::R2)
+        );
+
+        // Face / shoulder / stick buttons.
+        for (flag, expected) in [
+            (DualSenseButtons::CROSS, RemappableButton::Cross),
+            (DualSenseButtons::CIRCLE, RemappableButton::Circle),
+            (DualSenseButtons::SQUARE, RemappableButton::Square),
+            (DualSenseButtons::TRIANGLE, RemappableButton::Triangle),
+            (DualSenseButtons::L1, RemappableButton::L1),
+            (DualSenseButtons::R1, RemappableButton::R1),
+            (DualSenseButtons::L3, RemappableButton::L3),
+            (DualSenseButtons::R3, RemappableButton::R3),
+        ] {
+            let s = TelemetrySnapshot {
+                buttons: flag,
+                ..TelemetrySnapshot::default()
+            };
+            assert_eq!(
+                detect_newly_pressed_turbo_target(0, turbo_targets_pressed_mask(&s)),
+                Some(expected)
+            );
+        }
+
+        // D-Pad cardinals and diagonals.
+        for (dpad, expected) in [
+            (DPad::North, RemappableButton::DpadUp),
+            (DPad::South, RemappableButton::DpadDown),
+            (DPad::West, RemappableButton::DpadLeft),
+            (DPad::East, RemappableButton::DpadRight),
+            (DPad::NorthEast, RemappableButton::DpadUp),
+            (DPad::SouthWest, RemappableButton::DpadDown),
+        ] {
+            let s = TelemetrySnapshot {
+                dpad,
+                ..TelemetrySnapshot::default()
+            };
+            assert_eq!(
+                detect_newly_pressed_turbo_target(0, turbo_targets_pressed_mask(&s)),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn turbo_target_detection_is_edge_triggered() {
+        let held = TelemetrySnapshot {
+            buttons: DualSenseButtons::L1,
+            ..TelemetrySnapshot::default()
+        };
+        let held_mask = turbo_targets_pressed_mask(&held);
+
+        // Already held when capture begins -> does not fire.
+        assert_eq!(detect_newly_pressed_turbo_target(held_mask, held_mask), None);
+
+        // Pressing a new button while L1 is still held -> detects the new button.
+        let both = TelemetrySnapshot {
+            buttons: DualSenseButtons::L1 | DualSenseButtons::CROSS,
+            ..TelemetrySnapshot::default()
+        };
+        assert_eq!(
+            detect_newly_pressed_turbo_target(held_mask, turbo_targets_pressed_mask(&both)),
+            Some(RemappableButton::Cross)
+        );
+
+        // After releasing L1 (mask becomes 0), pressing L1 again detects L1.
+        assert_eq!(detect_newly_pressed_turbo_target(held_mask, 0), None);
+        assert_eq!(
+            detect_newly_pressed_turbo_target(0, held_mask),
+            Some(RemappableButton::L1)
         );
     }
 }

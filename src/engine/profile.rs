@@ -1035,10 +1035,10 @@ pub enum GyroAimMode {
 impl GyroAimMode {
     pub const ALL: [Self; 7] = [
         Self::Off,
-        Self::HoldL2,
         Self::HoldL1,
-        Self::HoldR2,
+        Self::HoldL2,
         Self::HoldR1,
+        Self::HoldR2,
         Self::TouchpadTouch,
         Self::AlwaysOn,
     ];

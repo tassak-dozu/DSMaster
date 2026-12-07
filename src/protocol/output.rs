@@ -53,7 +53,7 @@ impl BtAudioRoute {
         match self {
             Self::Auto => "Auto",
             Self::Speaker => "Built-in speaker",
-            Self::Headphones => "Headphone jack",
+            Self::Headphones => "Headset jack",
         }
     }
 
