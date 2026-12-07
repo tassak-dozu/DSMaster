@@ -27,7 +27,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MIN_EXE_BYTES: u64 = 100 * 1024;
 
 pub(super) const CURL_PROGRAM: &str = "curl.exe";
-pub(super) const RELEASE_ASSET: ReleaseAssetSpec = WINDOWS_X64_ASSET;
+pub(super) const RELEASE_ASSET: Option<ReleaseAssetSpec> = Some(WINDOWS_X64_ASSET);
 pub(super) const BINARY_NAME: &str = "dsmaster.exe";
 /// `SHA256SUMS.txt` must list `dsmaster.exe` itself, not just the zip.
 pub(super) const BINARY_HASH_REQUIRED: bool = true;

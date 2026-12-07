@@ -55,10 +55,23 @@ const WINDOWS_X64_ASSET: ReleaseAssetSpec = ReleaseAssetSpec {
 };
 
 /// `DSMaster-<tag>-linux-x86_64.tar.gz` (also exercised by the tests on every platform).
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
 const LINUX_X86_64_ASSET: ReleaseAssetSpec = ReleaseAssetSpec {
     suffix: "-linux-x86_64.tar.gz",
     missing_message: "Release is missing the Linux x86_64 tar.gz asset",
+};
+
+/// `DSMaster-<tag>-linux-aarch64.tar.gz` (also exercised by the tests on every platform).
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+const LINUX_AARCH64_ASSET: ReleaseAssetSpec = ReleaseAssetSpec {
+    suffix: "-linux-aarch64.tar.gz",
+    missing_message: "Release is missing the Linux aarch64 tar.gz asset",
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,7 +243,9 @@ fn fetch_latest_release_json() -> Result<String, String> {
 ///
 /// Picks this platform's archive asset (see [`ReleaseAssetSpec`]).
 pub fn parse_release_json(json: &str) -> Result<ReleaseInfo, String> {
-    parse_release_json_for(json, &platform::RELEASE_ASSET)
+    let asset = platform::RELEASE_ASSET
+        .ok_or_else(|| "Automatic updates are not available for this CPU architecture".to_owned())?;
+    parse_release_json_for(json, &asset)
 }
 
 fn parse_release_json_for(json: &str, asset: &ReleaseAssetSpec) -> Result<ReleaseInfo, String> {
@@ -963,39 +978,58 @@ mod tests {
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-windows-x64-setup.exe"},
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-windows-x64.zip"},
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-linux-x86_64.tar.gz"},
+                {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-linux-aarch64.tar.gz"},
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/SHA256SUMS.txt"}
             ]
         }"#;
         let win = parse_release_json_for(json, &WINDOWS_X64_ASSET).unwrap();
         assert_eq!(win.zip_name, "DSMaster-v0.5.0-windows-x64.zip");
-        let linux = parse_release_json_for(json, &LINUX_X86_64_ASSET).unwrap();
-        assert_eq!(linux.zip_name, "DSMaster-v0.5.0-linux-x86_64.tar.gz");
+        let linux_x86_64 = parse_release_json_for(json, &LINUX_X86_64_ASSET).unwrap();
+        assert_eq!(linux_x86_64.zip_name, "DSMaster-v0.5.0-linux-x86_64.tar.gz");
         assert!(
-            linux
+            linux_x86_64
                 .zip_url
                 .ends_with("/v0.5.0/DSMaster-v0.5.0-linux-x86_64.tar.gz")
         );
-        assert_eq!(linux.version, "0.5.0");
+        assert_eq!(linux_x86_64.version, "0.5.0");
 
-        // The platform entry point picks this OS's asset.
-        let native = parse_release_json(json).unwrap();
+        let linux_aarch64 = parse_release_json_for(json, &LINUX_AARCH64_ASSET).unwrap();
         assert_eq!(
-            native.zip_name,
-            parse_release_json_for(json, &platform::RELEASE_ASSET)
-                .unwrap()
-                .zip_name
+            linux_aarch64.zip_name,
+            "DSMaster-v0.5.0-linux-aarch64.tar.gz"
         );
+        assert!(
+            linux_aarch64
+                .zip_url
+                .ends_with("/v0.5.0/DSMaster-v0.5.0-linux-aarch64.tar.gz")
+        );
+        assert_eq!(linux_aarch64.version, "0.5.0");
 
-        let windows_only = json.replace("DSMaster-v0.5.0-linux-x86_64.tar.gz", "notes.txt");
+        // The platform entry point picks this OS/arch's asset when supported.
+        if let Some(ref asset) = platform::RELEASE_ASSET {
+            let native = parse_release_json(json).unwrap();
+            assert_eq!(
+                native.zip_name,
+                parse_release_json_for(json, asset).unwrap().zip_name
+            );
+        }
+
+        let no_x86_64 = json.replace("DSMaster-v0.5.0-linux-x86_64.tar.gz", "notes.txt");
         assert_eq!(
-            parse_release_json_for(&windows_only, &LINUX_X86_64_ASSET),
+            parse_release_json_for(&no_x86_64, &LINUX_X86_64_ASSET),
             Err("Release is missing the Linux x86_64 tar.gz asset".to_owned())
+        );
+        let no_aarch64 = json.replace("DSMaster-v0.5.0-linux-aarch64.tar.gz", "notes.txt");
+        assert_eq!(
+            parse_release_json_for(&no_aarch64, &LINUX_AARCH64_ASSET),
+            Err("Release is missing the Linux aarch64 tar.gz asset".to_owned())
         );
         let evil = json.replace(
             "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-linux",
             "https://evil.example.com/DSMaster-v0.5.0-linux",
         );
         assert!(parse_release_json_for(&evil, &LINUX_X86_64_ASSET).is_err());
+        assert!(parse_release_json_for(&evil, &LINUX_AARCH64_ASSET).is_err());
     }
 
     #[test]
@@ -1003,9 +1037,13 @@ mod tests {
         assert!(WINDOWS_X64_ASSET.matches("dsmaster-v1.2.3-windows-x64.zip"));
         assert!(!WINDOWS_X64_ASSET.matches("dsmaster-v1.2.3-windows-x64-setup.exe"));
         assert!(!WINDOWS_X64_ASSET.matches("dsmaster-v1.2.3-linux-x86_64.tar.gz"));
+        assert!(!WINDOWS_X64_ASSET.matches("dsmaster-v1.2.3-linux-aarch64.tar.gz"));
         assert!(LINUX_X86_64_ASSET.matches("dsmaster-v1.2.3-linux-x86_64.tar.gz"));
         assert!(!LINUX_X86_64_ASSET.matches("dsmaster-v1.2.3-linux-aarch64.tar.gz"));
         assert!(!LINUX_X86_64_ASSET.matches("other-v1.2.3-linux-x86_64.tar.gz"));
+        assert!(LINUX_AARCH64_ASSET.matches("dsmaster-v1.2.3-linux-aarch64.tar.gz"));
+        assert!(!LINUX_AARCH64_ASSET.matches("dsmaster-v1.2.3-linux-x86_64.tar.gz"));
+        assert!(!LINUX_AARCH64_ASSET.matches("other-v1.2.3-linux-aarch64.tar.gz"));
     }
 
     #[test]

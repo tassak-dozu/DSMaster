@@ -109,8 +109,16 @@ jobs:
             dist/SHA256SUMS-windows.txt
 
   release-linux:
-    name: Release (Linux x86_64)
-    runs-on: ubuntu-22.04
+    name: Release (Linux ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
 
     steps:
       - name: Checkout repository
@@ -146,15 +154,15 @@ jobs:
             tag="dev-${GITHUB_SHA:0:7}"
           fi
 
-          sh packaging/linux/package.sh "$tag"
+          sh packaging/linux/package.sh "$tag" "${{ matrix.arch }}"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dsmaster-release-linux-x86_64
+          name: dsmaster-release-linux-${{ matrix.arch }}
           path: |
-            dist/DSMaster-*.tar.gz
-            dist/SHA256SUMS-linux.txt
+            dist/DSMaster-*-linux-${{ matrix.arch }}.tar.gz
+            dist/SHA256SUMS-linux-${{ matrix.arch }}.txt
 
   publish:
     name: Publish release
@@ -173,11 +181,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # One combined file for both platforms (LF line endings, no BOM, sorted by name).
-          cat dist/SHA256SUMS-windows.txt dist/SHA256SUMS-linux.txt \
+          # One combined file for all platforms/architectures (LF line endings, no BOM, sorted by name).
+          cat dist/SHA256SUMS-*.txt \
             | sed -e 's/^\xEF\xBB\xBF//' -e 's/\r$//' -e '/^[[:space:]]*$/d' \
             | sort -k2 > dist/SHA256SUMS.txt
-          rm dist/SHA256SUMS-windows.txt dist/SHA256SUMS-linux.txt
+          rm -f dist/SHA256SUMS-*.txt
           cat dist/SHA256SUMS.txt
           (cd dist && grep -v -E '  dsmaster(\.exe)?$' SHA256SUMS.txt | sha256sum -c -)
 

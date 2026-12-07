@@ -17,20 +17,83 @@ use std::time::{Duration, Instant};
 use tracing::debug;
 
 use super::{
-    LINUX_X86_64_ASSET, PreparedUpdate, ReleaseAssetSpec, WAIT_PARENT_TIMEOUT_MS, WAIT_PID_ARG,
-    check_release_url, old_binary_path, parse_wait_pid_from_args,
+    LINUX_AARCH64_ASSET, LINUX_X86_64_ASSET, PreparedUpdate, ReleaseAssetSpec,
+    WAIT_PARENT_TIMEOUT_MS, WAIT_PID_ARG, check_release_url, old_binary_path,
+    parse_wait_pid_from_args,
 };
 
 const MIN_BINARY_BYTES: u64 = 100 * 1024;
 /// Prefix of the temporary copy placed next to the binary before the atomic rename.
 const INSTALL_TMP_PREFIX: &str = ".dsmaster.update-";
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+#[allow(dead_code)]
+const ELFCLASS32: u8 = 1;
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
+const ELFDATA2MSB: u8 = 2;
 const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ElfArch {
+    class: u8,
+    data: u8,
+    machine: u16,
+    label: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinuxArchSpec {
+    #[cfg_attr(not(test), allow(dead_code))]
+    archive_arch: &'static str,
+    asset: ReleaseAssetSpec,
+    elf: ElfArch,
+}
+
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+const ARCH_X86_64: LinuxArchSpec = LinuxArchSpec {
+    archive_arch: "x86_64",
+    asset: LINUX_X86_64_ASSET,
+    elf: ElfArch {
+        class: ELFCLASS64,
+        data: ELFDATA2LSB,
+        machine: EM_X86_64,
+        label: "x86-64",
+    },
+};
+
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const ARCH_AARCH64: LinuxArchSpec = LinuxArchSpec {
+    archive_arch: "aarch64",
+    asset: LINUX_AARCH64_ASSET,
+    elf: ElfArch {
+        class: ELFCLASS64,
+        data: ELFDATA2LSB,
+        machine: EM_AARCH64,
+        label: "aarch64",
+    },
+};
+
+const CURRENT_ARCH: Option<LinuxArchSpec> = {
+    #[cfg(target_arch = "x86_64")]
+    {
+        Some(ARCH_X86_64)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some(ARCH_AARCH64)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        None
+    }
+};
 
 pub(super) const CURL_PROGRAM: &str = "curl";
-pub(super) const RELEASE_ASSET: ReleaseAssetSpec = LINUX_X86_64_ASSET;
+pub(super) const RELEASE_ASSET: Option<ReleaseAssetSpec> = match CURRENT_ARCH {
+    Some(spec) => Some(spec.asset),
+    None => None,
+};
 pub(super) const BINARY_NAME: &str = "dsmaster";
 /// The tarball's own checksum already covers the binary inside it; a separate `dsmaster`
 /// entry in `SHA256SUMS.txt` is verified when present.
@@ -92,7 +155,7 @@ pub(super) fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<(), Str
 }
 
 /// Finds `dsmaster` at the archive root or inside its top-level
-/// `DSMaster-<tag>-linux-x86_64/` directory.
+/// `DSMaster-<tag>-linux-<arch>/` directory.
 pub(super) fn locate_extracted_binary(extract_dir: &Path) -> Option<PathBuf> {
     let direct = extract_dir.join(BINARY_NAME);
     if direct.is_file() {
@@ -116,8 +179,11 @@ pub(super) fn locate_extracted_binary(extract_dir: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Checks size and the ELF header (64-bit little-endian x86-64).
+/// Checks size and the ELF header against this build's target architecture.
 pub(super) fn validate_binary(path: &Path) -> Result<(), String> {
+    let expected = CURRENT_ARCH
+        .ok_or_else(|| "Automatic updates are not available for this CPU architecture".to_owned())?
+        .elf;
     let meta = fs::metadata(path).map_err(|e| format!("Staged binary unreadable: {e}"))?;
     if meta.len() < MIN_BINARY_BYTES {
         return Err(format!("Extracted {BINARY_NAME} is unexpectedly small"));
@@ -126,19 +192,24 @@ pub(super) fn validate_binary(path: &Path) -> Result<(), String> {
     let mut header = [0u8; 20];
     f.read_exact(&mut header)
         .map_err(|e| format!("Failed to read staged binary header: {e}"))?;
-    validate_elf_header(&header)
+    validate_elf_header_for(&header, expected)
 }
 
-fn validate_elf_header(header: &[u8; 20]) -> Result<(), String> {
+fn validate_elf_header_for(header: &[u8; 20], expected: ElfArch) -> Result<(), String> {
     if &header[..4] != ELF_MAGIC {
         return Err(format!(
             "Extracted {BINARY_NAME} is not a valid Linux executable"
         ));
     }
-    let machine = u16::from_le_bytes([header[18], header[19]]);
-    if header[4] != ELFCLASS64 || header[5] != ELFDATA2LSB || machine != EM_X86_64 {
+    let machine = match expected.data {
+        ELFDATA2LSB => u16::from_le_bytes([header[18], header[19]]),
+        ELFDATA2MSB => u16::from_be_bytes([header[18], header[19]]),
+        _ => return Err(format!("Unsupported ELF data encoding for {}", expected.label)),
+    };
+    if header[4] != expected.class || header[5] != expected.data || machine != expected.machine {
         return Err(format!(
-            "Extracted {BINARY_NAME} is not an x86-64 Linux executable"
+            "Extracted {BINARY_NAME} is not a Linux {} executable",
+            expected.label
         ));
     }
     Ok(())
@@ -363,37 +434,78 @@ mod tests {
         dir
     }
 
-    fn fake_elf(machine: u16) -> Vec<u8> {
+    fn fake_elf_for(elf: ElfArch) -> Vec<u8> {
         let mut bin = vec![0u8; MIN_BINARY_BYTES as usize];
         bin[..4].copy_from_slice(ELF_MAGIC);
-        bin[4] = ELFCLASS64;
-        bin[5] = ELFDATA2LSB;
-        bin[18..20].copy_from_slice(&machine.to_le_bytes());
+        bin[4] = elf.class;
+        bin[5] = elf.data;
+        let machine_bytes = match elf.data {
+            ELFDATA2MSB => elf.machine.to_be_bytes(),
+            _ => elf.machine.to_le_bytes(),
+        };
+        bin[18..20].copy_from_slice(&machine_bytes);
         bin
     }
 
     #[test]
+    fn validates_elf_headers_for_supported_arches() {
+        let x86_hdr: [u8; 20] = fake_elf_for(ARCH_X86_64.elf)[..20].try_into().unwrap();
+        let arm_hdr: [u8; 20] = fake_elf_for(ARCH_AARCH64.elf)[..20].try_into().unwrap();
+
+        assert!(validate_elf_header_for(&x86_hdr, ARCH_X86_64.elf).is_ok());
+        assert!(
+            validate_elf_header_for(&arm_hdr, ARCH_X86_64.elf)
+                .unwrap_err()
+                .contains("x86-64")
+        );
+
+        assert!(validate_elf_header_for(&arm_hdr, ARCH_AARCH64.elf).is_ok());
+        assert!(
+            validate_elf_header_for(&x86_hdr, ARCH_AARCH64.elf)
+                .unwrap_err()
+                .contains("aarch64")
+        );
+
+        let mut elf32 = arm_hdr;
+        elf32[4] = ELFCLASS32;
+        assert!(validate_elf_header_for(&elf32, ARCH_AARCH64.elf).is_err());
+
+        let mut big_endian = arm_hdr;
+        big_endian[5] = ELFDATA2MSB;
+        assert!(validate_elf_header_for(&big_endian, ARCH_AARCH64.elf).is_err());
+    }
+
+    #[test]
     fn validates_elf_binaries() {
+        let Some(arch) = CURRENT_ARCH else {
+            return;
+        };
+        let other = if arch == ARCH_X86_64 {
+            ARCH_AARCH64
+        } else {
+            ARCH_X86_64
+        };
+
         let dir = temp_dir("elf");
         let good = dir.join("good");
-        fs::write(&good, fake_elf(EM_X86_64)).unwrap();
+        fs::write(&good, fake_elf_for(arch.elf)).unwrap();
         assert!(validate_binary(&good).is_ok());
 
-        let arm = dir.join("arm");
-        fs::write(&arm, fake_elf(183)).unwrap();
-        assert!(validate_binary(&arm).unwrap_err().contains("x86-64"));
+        let wrong_arch = dir.join("wrong-arch");
+        fs::write(&wrong_arch, fake_elf_for(other.elf)).unwrap();
+        assert!(validate_binary(&wrong_arch).unwrap_err().contains(arch.elf.label));
 
         let pe = dir.join("pe");
-        let mut mz = fake_elf(EM_X86_64);
+        let mut mz = fake_elf_for(arch.elf);
         mz[..4].copy_from_slice(b"MZ\0\0");
         fs::write(&pe, mz).unwrap();
         assert!(validate_binary(&pe).unwrap_err().contains("not a valid"));
 
         let small = dir.join("small");
-        fs::write(&small, &fake_elf(EM_X86_64)[..1024]).unwrap();
+        fs::write(&small, &fake_elf_for(arch.elf)[..1024]).unwrap();
         assert!(validate_binary(&small).unwrap_err().contains("small"));
 
-        // The test binary itself is a real x86-64 ELF.
+        // The test binary itself is a real ELF for this target architecture.
         assert!(validate_binary(&std::env::current_exe().unwrap()).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -402,7 +514,8 @@ mod tests {
     fn locates_binary_in_release_layout() {
         let dir = temp_dir("locate");
         assert_eq!(locate_extracted_binary(&dir), None);
-        let nested = dir.join("DSMaster-v0.5.0-linux-x86_64");
+        let arch = CURRENT_ARCH.map_or("x86_64", |a| a.archive_arch);
+        let nested = dir.join(format!("DSMaster-v0.5.0-linux-{arch}"));
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join("README.md"), b"x").unwrap();
         assert_eq!(locate_extracted_binary(&dir), None);
@@ -415,17 +528,21 @@ mod tests {
 
     #[test]
     fn extracts_release_tarball_with_tar() {
+        let Some(arch) = CURRENT_ARCH else {
+            return;
+        };
         let dir = temp_dir("tar");
-        let src = dir.join("src/DSMaster-v0.5.0-linux-x86_64");
+        let top = format!("DSMaster-v0.5.0-linux-{}", arch.archive_arch);
+        let src = dir.join("src").join(&top);
         fs::create_dir_all(&src).unwrap();
-        fs::write(src.join("dsmaster"), fake_elf(EM_X86_64)).unwrap();
-        let archive = dir.join("DSMaster-v0.5.0-linux-x86_64.tar.gz");
+        fs::write(src.join("dsmaster"), fake_elf_for(arch.elf)).unwrap();
+        let archive = dir.join(format!("{top}.tar.gz"));
         let status = Command::new("tar")
             .arg("-czf")
             .arg(&archive)
             .arg("-C")
             .arg(dir.join("src"))
-            .arg("DSMaster-v0.5.0-linux-x86_64")
+            .arg(&top)
             .status()
             .unwrap();
         assert!(status.success());
@@ -533,13 +650,17 @@ mod tests {
         use parking_lot::Mutex;
         use std::sync::Arc;
 
+        let Some(arch) = CURRENT_ARCH else {
+            return;
+        };
+
         let dir = temp_dir("pipeline");
         let tag = "v9.9.9";
-        let top = format!("DSMaster-{tag}-linux-x86_64");
+        let top = format!("DSMaster-{tag}-linux-{}", arch.archive_arch);
         let archive_name = format!("{top}.tar.gz");
         let src = dir.join("src").join(&top);
         fs::create_dir_all(&src).unwrap();
-        let elf = fake_elf(EM_X86_64);
+        let elf = fake_elf_for(arch.elf);
         fs::write(src.join("dsmaster"), &elf).unwrap();
         fs::write(src.join("70-dsmaster.rules"), b"# rules\n").unwrap();
         let bin_hash = sha256_file(&src.join("dsmaster")).unwrap();

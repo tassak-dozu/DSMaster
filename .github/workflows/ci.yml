@@ -42,8 +42,16 @@ jobs:
           retention-days: 14
 
   build-linux:
-    name: Build & Test (experimental Linux x86_64)
-    runs-on: ubuntu-22.04
+    name: Build & Test (experimental Linux ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
 
     steps:
       - name: Checkout repository
@@ -73,9 +81,10 @@ jobs:
         run: |
           desktop-file-validate packaging/linux/dsmaster.desktop
           sh -n packaging/linux/install.sh
+          sh -n packaging/linux/package.sh
           tag="dev-${GITHUB_SHA:0:7}"
-          sh packaging/linux/package.sh "$tag"
-          name="DSMaster-${tag}-linux-x86_64"
+          sh packaging/linux/package.sh "$tag" "${{ matrix.arch }}"
+          name="DSMaster-${tag}-linux-${{ matrix.arch }}"
           work=$(mktemp -d)
           trap 'rm -rf -- "$work"' EXIT
           export XDG_BIN_HOME="$work/local bin" XDG_DATA_HOME="$work/data" XDG_CONFIG_HOME="$work/config"
@@ -94,7 +103,7 @@ jobs:
       - name: Upload installable Linux archive
         uses: actions/upload-artifact@v4
         with:
-          name: dsmaster-linux-x86_64
-          path: dist/DSMaster-*-linux-x86_64.tar.gz
+          name: dsmaster-linux-${{ matrix.arch }}
+          path: dist/DSMaster-*-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
           retention-days: 14

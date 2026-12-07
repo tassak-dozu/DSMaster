@@ -7,7 +7,7 @@
   Fast, lightweight Windows app for PlayStation 5 DualSense and DualSense Edge controllers, with experimental Linux support. Built in Rust with a GPU-accelerated <a href="https://gpui.rs/">GPUI</a> interface.
 </p>
 
-**Linux support is experimental.** The x86_64 port runs on Wayland and X11. [Install on Linux](#install-on-linux) · [Linux feature matrix](#linux-feature-matrix)
+**Linux support is experimental.** Prebuilt `x86_64` and `aarch64` (ARM64) builds run on Wayland and X11. [Install on Linux](#install-on-linux) · [Linux feature matrix](#linux-feature-matrix)
 
 ![DSMaster Overview](assets/screenshot.jpg)
 
@@ -35,7 +35,7 @@
 
 ### Linux requirements
 
-- x86_64, Wayland or X11, with a working Vulkan driver (Mesa or the NVIDIA driver). The prebuilt archive targets Ubuntu 22.04 (glibc 2.35) and newer compatible systems.
+- `x86_64` or `aarch64` (ARM64), Wayland or X11, with a working Vulkan driver (Mesa or the NVIDIA driver). The prebuilt archives target Ubuntu 22.04 (glibc 2.35) and newer compatible systems.
 - Install the xkbcommon and XCB runtime libraries. On Ubuntu or Debian the packages are `libxkbcommon0`, `libxkbcommon-x11-0` and `libxcb1`.
 - Kernel 5.12 or newer (in-tree `hid-playstation`; the DualSense Edge needs a recent kernel)
 - PipeWire or PulseAudio with the `pactl` / `parec` tools (Fedora/Debian/Ubuntu: `pulseaudio-utils`, Arch: `libpulse`) for the audio features; BlueZ for Bluetooth controllers
@@ -43,17 +43,17 @@
 
 #### Install on Linux
 
-1. Download an experimental x86_64 build.
+1. Download an experimental Linux build for your CPU architecture (`x86_64` or `aarch64`).
 
-   - For a tagged release, look for `DSMaster-<tag>-linux-x86_64.tar.gz` under **Assets**. [GitHub Releases](https://github.com/tassak-dozu/DSMaster/releases)
-   - To try the port before a Linux release is available, sign in to GitHub, open a successful CI run for the Linux port, and download **dsmaster-linux-x86_64** under **Artifacts**. Unzip the artifact to get the `.tar.gz` archive. [CI runs](https://github.com/tassak-dozu/DSMaster/actions/workflows/ci.yml)
+   - For a tagged release, look for `DSMaster-<tag>-linux-<arch>.tar.gz` (e.g. `DSMaster-<tag>-linux-x86_64.tar.gz` or `DSMaster-<tag>-linux-aarch64.tar.gz`) under **Assets**. [GitHub Releases](https://github.com/tassak-dozu/DSMaster/releases)
+   - To try the port before a Linux release is available, sign in to GitHub, open a successful CI run for the Linux port, and download **dsmaster-linux-x86_64** or **dsmaster-linux-aarch64** under **Artifacts**. Unzip the artifact to get the `.tar.gz` archive. [CI runs](https://github.com/tassak-dozu/DSMaster/actions/workflows/ci.yml)
    - To compile a checkout yourself, follow the [Linux build instructions](#build-on-linux).
 
 2. In a directory containing just the downloaded DSMaster archive, run:
 
    ```sh
-   tar xzf DSMaster-*-linux-x86_64.tar.gz
-   cd DSMaster-*-linux-x86_64
+   tar xzf DSMaster-*-linux-*.tar.gz
+   cd DSMaster-*-linux-*
    ./install.sh
    ```
 
@@ -130,6 +130,12 @@ Then build and install from the checkout:
 ```sh
 cargo build --locked --release
 packaging/linux/install.sh          # add --system to also set up controller permissions
+```
+
+To package a cross-compiled binary (for example `aarch64-unknown-linux-gnu`), pass the architecture and binary path to `packaging/linux/package.sh`:
+
+```sh
+sh packaging/linux/package.sh v0.5.0 aarch64 target/aarch64-unknown-linux-gnu/release/dsmaster
 ```
 
 Set `RUST_LOG` (e.g. `RUST_LOG=dsmaster=debug`) to change the log level; Linux builds log warnings and DSMaster's own info messages to stderr by default.
