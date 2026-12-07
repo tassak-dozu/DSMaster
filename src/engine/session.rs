@@ -28,8 +28,8 @@ use crate::hid::{
 };
 use crate::protocol::{
     AdaptiveTriggerEffect, BatteryStatus, BtAudioRoute, BtMicRoute,
-    DS_FEATURE_REPORT_CALIBRATION_SIZE, DualSenseButtons, ImuCalibration,
-    LedBrightness, MicMuteLed, OutputState, ProtocolError, Transport, VIRTUAL_SERIAL_PREFIX,
+    DS_FEATURE_REPORT_CALIBRATION_SIZE, DualSenseButtons, ImuCalibration, LedBrightness,
+    MicMuteLed, OutputState, ProtocolError, Transport, VIRTUAL_SERIAL_PREFIX,
     constants::{DS_BT_MIC_VOLUME_MAX, DS_INPUT_REPORT_BT},
     encode_output_report, extract_bt_mic_opus, parse_input_report,
 };
@@ -53,7 +53,12 @@ impl TestRumbleSignal {
     fn snapshot(&self) -> (u16, u8, u8, u16) {
         let p = self.packed.load(Ordering::Acquire);
         let d = self.duration_ms.load(Ordering::Acquire);
-        ((p >> 16) as u16, (p & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, d)
+        (
+            (p >> 16) as u16,
+            (p & 0xFF) as u8,
+            ((p >> 8) & 0xFF) as u8,
+            d,
+        )
     }
 }
 
@@ -69,6 +74,8 @@ pub struct ControllerSessionHandle {
     pub instance_id: String,
     pub device_info: DeviceInfo,
     pub telemetry: Arc<SeqLock<TelemetrySnapshot>>,
+    /// This controller's own settings; the engine re-resolves it from the config.
+    pub profile: Arc<ArcSwap<ControllerProfile>>,
     mac_packed: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
     cancel_handle: CancelHandle,
@@ -119,6 +126,7 @@ impl ControllerSessionHandle {
             ..Default::default()
         }));
 
+        let profile_handle = Arc::clone(&profile);
         let stop_c = Arc::clone(&stop_flag);
         let tel_c = Arc::clone(&telemetry);
         let mac_c = Arc::clone(&mac_packed);
@@ -155,6 +163,7 @@ impl ControllerSessionHandle {
             instance_id: info.instance_id.clone(),
             device_info: info,
             telemetry,
+            profile: profile_handle,
             mac_packed,
             stop_flag,
             cancel_handle,
@@ -380,7 +389,10 @@ fn session_loop(
                 update_led_brightness: initial_prof.override_lightbar,
                 led_brightness: last_led_brightness,
                 update_mic_mute_led: initial_prof.mic_mute_led.to_protocol().is_some(),
-                mic_mute_led: initial_prof.mic_mute_led.to_protocol().unwrap_or(MicMuteLed::Off),
+                mic_mute_led: initial_prof
+                    .mic_mute_led
+                    .to_protocol()
+                    .unwrap_or(MicMuteLed::Off),
                 update_left_trigger: initial_prof.override_triggers,
                 left_trigger: last_left_trigger,
                 update_right_trigger: initial_prof.override_triggers,
@@ -469,10 +481,16 @@ fn session_loop(
                 #[cfg(target_os = "linux")]
                 if let Some(br) = &bt_audio_bridge
                     && !br.mic_driver_conflict.load(Ordering::Relaxed)
-                    && mic_guard.state_report(last_report_at, raw.buttons.contains(DualSenseButtons::MIC_MUTE), raw.mic_muted_hw)
+                    && mic_guard.state_report(
+                        last_report_at,
+                        raw.buttons.contains(DualSenseButtons::MIC_MUTE),
+                        raw.mic_muted_hw,
+                    )
                 {
                     br.mic_driver_conflict.store(true, Ordering::Release);
-                    warn!("Bluetooth microphone stopped: the controller driver is treating audio packets as mute-button presses");
+                    warn!(
+                        "Bluetooth microphone stopped: the controller driver is treating audio packets as mute-button presses"
+                    );
                 }
 
                 if !bt_link_active {
@@ -493,11 +511,11 @@ fn session_loop(
                                 "Suppressing Bluetooth controller activation while USB is active for the same controller"
                             );
                             let drop_mac = mac_address;
-                            let _ = thread::Builder::new()
-                                .name("ds-bt-drop".to_owned())
-                                .spawn(move || {
+                            let _ = thread::Builder::new().name("ds-bt-drop".to_owned()).spawn(
+                                move || {
                                     let _ = crate::hid::disconnect_bluetooth_device_quiet(drop_mac);
-                                });
+                                },
+                            );
                         }
                         continue;
                     }
@@ -691,9 +709,7 @@ fn session_loop(
                 let bt_mic_active = info.transport == Transport::Bluetooth
                     && prof.virtual_mic_device
                     && cloak_enabled.load(Ordering::Acquire)
-                    && bt_audio_bridge
-                        .as_ref()
-                        .is_some_and(|b| b.mic_requested());
+                    && bt_audio_bridge.as_ref().is_some_and(|b| b.mic_requested());
                 let bt_any_audio = bt_spk_active || bt_hap_active || bt_mic_active;
                 sync_virtual_audio(
                     &bt_audio_bridge,
@@ -707,7 +723,8 @@ fn session_loop(
                     b.headphone_connected
                         .store(proc_in.headphone_connected, Ordering::Release);
                 }
-                let effective_audio_route = prof.bt_audio_route.resolve(proc_in.headphone_connected);
+                let effective_audio_route =
+                    prof.bt_audio_route.resolve(proc_in.headphone_connected);
                 let bt_vol_norm = prof.bt_speaker_volume;
                 let bt_spk_vol_byte = effective_audio_route.effective_speaker_volume(bt_vol_norm);
                 let bt_hp_vol_byte = effective_audio_route.effective_headphone_volume(bt_vol_norm);
@@ -746,8 +763,12 @@ fn session_loop(
                 } else if prof.enable_rumble {
                     let scale = prof.rumble_strength.clamp(0.0, 1.0);
                     (
-                        ((game_rumble_large as f32) * scale).round().clamp(0.0, 255.0) as u8,
-                        ((game_rumble_small as f32) * scale).round().clamp(0.0, 255.0) as u8,
+                        ((game_rumble_large as f32) * scale)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                        ((game_rumble_small as f32) * scale)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
                     )
                 } else {
                     (0, 0)
@@ -762,7 +783,8 @@ fn session_loop(
                     dirty_rumble = false;
                 }
 
-                let low_batt_active = is_low_battery_alert(&prof, last_battery_pct, last_battery_status);
+                let low_batt_active =
+                    is_low_battery_alert(&prof, last_battery_pct, last_battery_status);
                 let lightbar_controlled = prof.override_lightbar || low_batt_active;
 
                 if prof.override_lightbar != last_override_lightbar {
@@ -971,7 +993,10 @@ fn session_loop(
                             dirty_player_leds = false;
                         }
                         dirty_mic_mute_led = true;
-                        if prof.override_triggers || game_left_trigger.is_some() || game_right_trigger.is_some() {
+                        if prof.override_triggers
+                            || game_left_trigger.is_some()
+                            || game_right_trigger.is_some()
+                        {
                             dirty_left_trigger = true;
                             dirty_right_trigger = true;
                         } else if triggers_touched {
@@ -1000,7 +1025,8 @@ fn session_loop(
                         || (dirty_rumble && rumble_large == 0 && rumble_small == 0)
                         || release_triggers;
                     if can_write {
-                        let (fade_blue, reset_lb, send_lb_rgb, effective_rgb) = if release_lightbar {
+                        let (fade_blue, reset_lb, send_lb_rgb, effective_rgb) = if release_lightbar
+                        {
                             (false, false, true, [0, 0, 0])
                         } else if pending_fade_blue {
                             (true, false, false, [0, 0, 0])
@@ -1034,8 +1060,8 @@ fn session_loop(
                         } else {
                             game_leds.unwrap_or(last_leds)
                         };
-                        let update_bright = release_player_leds
-                            || (dirty_led_brightness && prof.override_lightbar);
+                        let update_bright =
+                            release_player_leds || (dirty_led_brightness && prof.override_lightbar);
                         let effective_bright = if release_player_leds {
                             LedBrightness::High
                         } else {
@@ -1092,7 +1118,8 @@ fn session_loop(
                             bt_audio_worker.as_ref(),
                             &OutputState {
                                 update_rumble: dirty_rumble
-                                    && (active_test_rumble.is_some() || !suppress_rumble_for_haptics),
+                                    && (active_test_rumble.is_some()
+                                        || !suppress_rumble_for_haptics),
                                 motor_left: rumble_large,
                                 motor_right: rumble_small,
                                 update_headphone_volume: dirty_bt_audio,
@@ -1283,8 +1310,10 @@ fn session_loop(
                         .is_some_and(|b| b.headphone_connected.load(Ordering::Acquire));
                     let effective_audio_route = prof.bt_audio_route.resolve(hp_connected);
                     let bt_vol_norm = prof.bt_speaker_volume;
-                    let bt_spk_vol_byte = effective_audio_route.effective_speaker_volume(bt_vol_norm);
-                    let bt_hp_vol_byte = effective_audio_route.effective_headphone_volume(bt_vol_norm);
+                    let bt_spk_vol_byte =
+                        effective_audio_route.effective_speaker_volume(bt_vol_norm);
+                    let bt_hp_vol_byte =
+                        effective_audio_route.effective_headphone_volume(bt_vol_norm);
                     let bt_hap_active = prof.bt_haptics_enabled || bt_hap_test_active;
                     let virtual_speaker_open = bt_audio_bridge
                         .as_ref()
@@ -1368,15 +1397,16 @@ fn session_loop(
             };
 
         let dsx_now = **dsx_override.load();
-        let active_lb_preview = if is_low_battery_alert(&profile_swap.load(), last_battery_pct, last_battery_status) {
-            Some(last_preview_rgb)
-        } else if dsx_now.active && dsx_now.lightbar_rgb.is_some() {
-            dsx_now.lightbar_rgb
-        } else if last_override_lightbar {
-            Some(last_preview_rgb)
-        } else {
-            game_rgb
-        };
+        let active_lb_preview =
+            if is_low_battery_alert(&profile_swap.load(), last_battery_pct, last_battery_status) {
+                Some(last_preview_rgb)
+            } else if dsx_now.active && dsx_now.lightbar_rgb.is_some() {
+                dsx_now.lightbar_rgb
+            } else if last_override_lightbar {
+                Some(last_preview_rgb)
+            } else {
+                game_rgb
+            };
 
         telemetry.write(TelemetrySnapshot {
             session_id,
@@ -1419,7 +1449,9 @@ fn session_loop(
             bt_mic_streaming,
             bt_mic_level,
             #[cfg(target_os = "linux")]
-            bt_mic_driver_conflict: bt_audio_bridge.as_ref().is_some_and(|br| br.mic_driver_conflict.load(Ordering::Acquire)),
+            bt_mic_driver_conflict: bt_audio_bridge
+                .as_ref()
+                .is_some_and(|br| br.mic_driver_conflict.load(Ordering::Acquire)),
             virtual_audio_attached,
             virtual_speaker_active,
             virtual_mic_active,
@@ -1478,7 +1510,10 @@ fn maybe_idle_disconnect_bt(
         && last_attempt.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10))
     {
         *last_attempt = Some(now);
-        info!(idle_mins = mins, "Bluetooth controller idle timeout reached; disconnecting");
+        info!(
+            idle_mins = mins,
+            "Bluetooth controller idle timeout reached; disconnecting"
+        );
         let _ = crate::hid::disconnect_bluetooth_device(mac_address);
     }
 }
@@ -1582,7 +1617,9 @@ fn reconcile_target(
                 #[cfg(windows)]
                 warn!("Xbox 360 emulation requested, but ViGEmBus is unavailable");
                 #[cfg(not(windows))]
-                warn!("Xbox 360 emulation requested, but virtual controllers are unavailable (set up permissions in Settings)");
+                warn!(
+                    "Xbox 360 emulation requested, but virtual controllers are unavailable (set up permissions in Settings)"
+                );
             }
         }
         EmulationMode::DualShock4 => {
@@ -1598,7 +1635,9 @@ fn reconcile_target(
                 #[cfg(windows)]
                 warn!("DualShock 4 emulation requested, but ViGEmBus is unavailable");
                 #[cfg(not(windows))]
-                warn!("DualShock 4 emulation requested, but virtual controllers are unavailable (set up permissions in Settings)");
+                warn!(
+                    "DualShock 4 emulation requested, but virtual controllers are unavailable (set up permissions in Settings)"
+                );
             }
         }
         EmulationMode::DualSense => {
@@ -1638,7 +1677,11 @@ fn flush_output(
 }
 
 #[inline]
-pub fn is_low_battery_alert(prof: &ControllerProfile, battery_pct: u8, status: BatteryStatus) -> bool {
+pub fn is_low_battery_alert(
+    prof: &ControllerProfile,
+    battery_pct: u8,
+    status: BatteryStatus,
+) -> bool {
     prof.low_battery_alert
         && status == BatteryStatus::Discharging
         && battery_pct <= prof.low_battery_threshold.clamp(5, 50)

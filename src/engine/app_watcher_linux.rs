@@ -353,6 +353,31 @@ fn name_from_wm_class(raw: &[u8]) -> Option<String> {
         .and_then(|s| windows_basename(&s).map(str::to_lowercase))
 }
 
+/// An app with a window on the desktop, for picking games to link to a profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningApp {
+    pub exe: String,
+    pub title: String,
+}
+
+/// Not listed on Linux yet: the game picker offers recently focused apps and a file browser.
+pub fn running_apps() -> Vec<RunningApp> {
+    Vec::new()
+}
+
+/// App icons are Windows-only for now (the picker shows letter tiles instead).
+pub fn remember_exe_path(path: &Path) -> Option<String> {
+    Some(path.file_name()?.to_str()?.to_ascii_lowercase())
+}
+
+pub fn known_exe_path(_exe: &str) -> Option<std::path::PathBuf> {
+    None
+}
+
+pub fn exe_icon(_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

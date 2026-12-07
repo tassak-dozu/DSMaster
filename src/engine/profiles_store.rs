@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::dsu::DEFAULT_DSU_PORT;
 use super::dsx_udp::DEFAULT_DSX_UDP_PORT;
@@ -58,8 +59,30 @@ impl ControllerAppearance {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NamedProfile {
     pub name: String,
-    pub linked_exe: Option<String>,
+    /// Executable file names (lowercase) that switch to this profile when they take focus.
+    /// Older configs stored a single `linked_exe`.
+    #[serde(default, alias = "linked_exe", deserialize_with = "one_or_many")]
+    pub games: Vec<String>,
     pub settings: ControllerProfile,
+}
+
+impl NamedProfile {
+    pub fn has_game(&self, exe: &str) -> bool {
+        self.games.iter().any(|g| g.eq_ignore_ascii_case(exe))
+    }
+}
+
+fn one_or_many<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v,
+    })
 }
 
 fn default_true() -> bool {
@@ -125,7 +148,16 @@ pub struct AppConfig {
     /// once set, so configs that never showed the banner (Windows) are unchanged.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub setup_prompt_dismissed: bool,
+    /// Controllers pinned to a profile, by MAC (see [`mac_key`]). Unpinned ones follow
+    /// `active_profile`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub controller_profiles: BTreeMap<String, String>,
     pub profiles: Vec<NamedProfile>,
+}
+
+/// Config key for a controller: its MAC as lowercase hex.
+pub fn mac_key(mac: [u8; 6]) -> String {
+    mac.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Default for AppConfig {
@@ -152,9 +184,10 @@ impl Default for AppConfig {
             dsx_udp_enabled: false,
             dsx_udp_port: default_dsx_udp_port(),
             setup_prompt_dismissed: false,
+            controller_profiles: BTreeMap::new(),
             profiles: vec![NamedProfile {
                 name: "Default".to_owned(),
-                linked_exe: None,
+                games: Vec::new(),
                 settings: ControllerProfile::default(),
             }],
         }
@@ -162,6 +195,36 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// The profile a controller is pinned to, if that profile still exists.
+    pub fn pinned_profile(&self, mac: [u8; 6]) -> Option<&str> {
+        self.controller_profiles
+            .get(&mac_key(mac))
+            .filter(|name| self.profiles.iter().any(|p| &p.name == *name))
+            .map(String::as_str)
+    }
+
+    /// Profile a controller uses: its pin, else the active one.
+    pub fn profile_name_for(&self, mac: [u8; 6]) -> &str {
+        self.pinned_profile(mac).unwrap_or(&self.active_profile)
+    }
+
+    pub fn settings_mut_for(&mut self, mac: [u8; 6]) -> &mut ControllerProfile {
+        let name = self.profile_name_for(mac).to_owned();
+        match self.profiles.iter().position(|p| p.name == name) {
+            Some(i) => &mut self.profiles[i].settings,
+            None => self.active_settings_mut(),
+        }
+    }
+
+    pub fn settings_for(&self, mac: [u8; 6]) -> ControllerProfile {
+        let name = self.profile_name_for(mac);
+        self.profiles
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.settings)
+            .unwrap_or_else(|| self.active_settings())
+    }
+
     pub fn active_settings(&self) -> ControllerProfile {
         self.profiles
             .iter()
@@ -182,7 +245,7 @@ impl AppConfig {
         if self.profiles.is_empty() {
             self.profiles.push(NamedProfile {
                 name: "Default".to_owned(),
-                linked_exe: None,
+                games: Vec::new(),
                 settings: ControllerProfile::default(),
             });
             self.active_profile = "Default".to_owned();
@@ -237,7 +300,11 @@ pub fn open_config_dir() -> Result<(), String> {
         return Err("Invalid config directory".to_owned());
     };
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let opener = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let opener = if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
     std::process::Command::new(opener)
         .arg(dir)
         .spawn()
@@ -269,7 +336,7 @@ pub fn load_config() -> AppConfig {
     if cfg.profiles.is_empty() {
         cfg.profiles.push(NamedProfile {
             name: "Default".to_owned(),
-            linked_exe: None,
+            games: Vec::new(),
             settings: ControllerProfile::default(),
         });
     }
@@ -293,6 +360,30 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_controllers_keep_their_profile() {
+        let (a, b) = ([1, 2, 3, 4, 5, 6], [9; 6]);
+        let mut cfg = AppConfig::default();
+        let mut racing = cfg.profiles[0].clone();
+        racing.name = "Racing".to_owned();
+        racing.settings.lightbar_rgb = [1, 2, 3];
+        cfg.profiles.push(racing);
+        cfg.controller_profiles
+            .insert(mac_key(a), "Racing".to_owned());
+        assert_eq!(mac_key(a), "010203040506");
+        assert_eq!(cfg.profile_name_for(a), "Racing");
+        assert_eq!(cfg.profile_name_for(b), "Default");
+        cfg.settings_mut_for(a).lightbar_rgb = [7, 7, 7];
+        assert_eq!(cfg.settings_for(a).lightbar_rgb, [7, 7, 7]);
+        assert_ne!(cfg.settings_for(b).lightbar_rgb, [7, 7, 7]);
+        // A pin to a deleted profile falls back to the active one.
+        cfg.profiles.retain(|p| p.name != "Racing");
+        assert_eq!(cfg.pinned_profile(a), None);
+        assert_eq!(cfg.profile_name_for(a), "Default");
+        let back: AppConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.controller_profiles.len(), 1);
+    }
 
     #[test]
     #[cfg(target_os = "linux")]
@@ -324,7 +415,7 @@ mod tests {
         button_map.swap(RemappableButton::Cross, RemappableButton::Circle);
         cfg.profiles.push(NamedProfile {
             name: "FPS".to_owned(),
-            linked_exe: Some("apex.exe".to_owned()),
+            games: vec!["apex.exe".to_owned(), "r5apex.exe".to_owned()],
             settings: ControllerProfile {
                 emulation: EmulationMode::Xbox360,
                 right_trigger_preset: TriggerPreset::Weapon,
@@ -335,6 +426,24 @@ mod tests {
         let raw = toml::to_string_pretty(&cfg).unwrap();
         let parsed: AppConfig = toml::from_str(&raw).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn legacy_single_linked_exe_becomes_one_game() {
+        let raw = r#"
+active_profile = "FPS"
+cloak_physical = false
+auto_switch_profiles = true
+
+[[profiles]]
+name = "FPS"
+linked_exe = "apex.exe"
+
+[profiles.settings]
+"#;
+        let parsed: AppConfig = toml::from_str(raw).unwrap();
+        assert_eq!(parsed.profiles[0].games, vec!["apex.exe".to_owned()]);
+        assert!(parsed.profiles[0].has_game("APEX.exe"));
     }
 
     #[test]
@@ -363,7 +472,7 @@ auto_switch_profiles = true
             profiles: vec![
                 NamedProfile {
                     name: "LegacyOn".to_owned(),
-                    linked_exe: None,
+                    games: Vec::new(),
                     settings: ControllerProfile {
                         virtual_audio_device: true,
                         ..Default::default()
@@ -371,7 +480,7 @@ auto_switch_profiles = true
                 },
                 NamedProfile {
                     name: "LegacyOff".to_owned(),
-                    linked_exe: None,
+                    games: Vec::new(),
                     settings: ControllerProfile::default(),
                 },
             ],

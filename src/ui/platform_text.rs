@@ -151,13 +151,6 @@ platform_strings! {
         linux: "Press step key in this window… (Esc cancels)",
     }
 
-    // ---- Profiles / app linking -----------------------------------------------------
-    /// Hint shown before any foreground app has been detected.
-    FOREGROUND_APP_HINT {
-        windows: "Focus any game or application window, then return here to link it to a profile",
-        linux: "Focus any game or application window, then return here to link it to a profile (Wine / Proton games appear as their .exe name, native apps by process name)",
-    }
-
     // ---- Settings: startup & tray ---------------------------------------------------
     /// Description for "Separate battery tray icon".
     SEPARATE_BATTERY_TRAY_DESC {

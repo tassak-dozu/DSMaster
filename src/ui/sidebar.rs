@@ -380,6 +380,7 @@ impl DsMasterView {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_idx = idx;
+                        this.sync_picker_hsv();
                         cx.notify();
                     })),
                 );
@@ -568,7 +569,7 @@ impl DsMasterView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color(TEXT))
                             .whitespace_nowrap()
-                            .child(self.config.active_profile.clone()),
+                            .child(self.config.profile_name_for(self.edit_mac()).to_owned()),
                     )
                     .child(
                         div()

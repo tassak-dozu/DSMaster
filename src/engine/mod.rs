@@ -41,6 +41,12 @@ use thiserror::Error;
 use tracing::{info, warn};
 
 use self::app_watcher::ForegroundAppWatcher;
+pub use self::app_watcher::{
+    RunningApp, exe_icon, known_exe_path, remember_exe_path, running_apps,
+};
+
+/// How many recently focused apps the game picker offers.
+const RECENT_APPS: usize = 12;
 use self::bt_audio::BtAudioTestSignal;
 use self::session::{ControllerSessionHandle, TestRumbleSignal};
 use crate::cloak::HidHideManager;
@@ -62,7 +68,6 @@ pub enum EngineError {
 
 pub struct Engine {
     config: Arc<Mutex<AppConfig>>,
-    profile: Arc<ArcSwap<ControllerProfile>>,
     sessions: Arc<Mutex<HashMap<String, ControllerSessionHandle>>>,
     suppressed_bt: Arc<Mutex<HashMap<String, DeviceInfo>>>,
     active_usb_macs: Arc<Mutex<HashMap<u64, [u8; 6]>>>,
@@ -72,7 +77,8 @@ pub struct Engine {
     dsx_override: Arc<ArcSwap<DsxOverrideState>>,
     dsu_server: Mutex<Option<DsuServer>>,
     dsx_server: Mutex<Option<DsxUdpServer>>,
-    last_fg_exe: Arc<Mutex<Option<String>>>,
+    /// Apps that took focus, most recent first (at most [`RECENT_APPS`]).
+    recent_fg_exes: Arc<Mutex<Vec<String>>>,
     topology_version: Arc<AtomicU64>,
     test_rumble: Arc<TestRumbleSignal>,
     bt_audio_test: Arc<BtAudioTestSignal>,
@@ -82,13 +88,11 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(initial_config: AppConfig) -> Result<Self, EngineError> {
-        let initial_profile = initial_config.active_settings();
         let cloak_flag = initial_config.cloak_physical;
         let initial_bt_idle_mins = initial_config.bt_idle_disconnect_mins;
         let initial_dsu = (initial_config.dsu_enabled, initial_config.dsu_port);
         let initial_dsx = (initial_config.dsx_udp_enabled, initial_config.dsx_udp_port);
         let config = Arc::new(Mutex::new(initial_config));
-        let profile = Arc::new(ArcSwap::from_pointee(initial_profile));
         let sessions = Arc::new(Mutex::new(HashMap::new()));
         let suppressed_bt = Arc::new(Mutex::new(HashMap::new()));
         let active_usb_macs = Arc::new(Mutex::new(HashMap::new()));
@@ -96,7 +100,7 @@ impl Engine {
         let cloak_enabled = Arc::new(AtomicBool::new(cloak_flag));
         let bt_idle_disconnect_mins = Arc::new(AtomicU16::new(initial_bt_idle_mins));
         let dsx_override = Arc::new(ArcSwap::from_pointee(DsxOverrideState::default()));
-        let last_fg_exe = Arc::new(Mutex::new(None));
+        let recent_fg_exes = Arc::new(Mutex::new(Vec::new()));
         let topology_version = Arc::new(AtomicU64::new(1));
         let test_rumble = Arc::new(TestRumbleSignal::default());
         let bt_audio_test = Arc::new(BtAudioTestSignal::default());
@@ -134,7 +138,7 @@ impl Engine {
             try_attach_device(
                 info,
                 &backends,
-                &profile,
+                &config,
                 &sessions,
                 &suppressed_bt,
                 &active_usb_macs,
@@ -160,13 +164,12 @@ impl Engine {
         let sessions_c = Arc::clone(&sessions);
         let suppressed_bt_c = Arc::clone(&suppressed_bt);
         let active_usb_macs_c = Arc::clone(&active_usb_macs);
-        let profile_c = Arc::clone(&profile);
         let config_c = Arc::clone(&config);
         let hidhide_c = Arc::clone(&hidhide);
         let cloak_c = Arc::clone(&cloak_enabled);
         let bt_idle_c = Arc::clone(&bt_idle_disconnect_mins);
         let dsx_override_c = Arc::clone(&dsx_override);
-        let fg_c = Arc::clone(&last_fg_exe);
+        let fg_c = Arc::clone(&recent_fg_exes);
         let topo_c = Arc::clone(&topology_version);
         let test_rumble_c = Arc::clone(&test_rumble);
         let bt_audio_test_c = Arc::clone(&bt_audio_test);
@@ -196,7 +199,7 @@ impl Engine {
                                             try_attach_device(
                                                 info,
                                                 &backends,
-                                                &profile_c,
+                                                &config_c,
                                                 &sessions_c,
                                                 &suppressed_bt_c,
                                                 &active_usb_macs_c,
@@ -222,7 +225,7 @@ impl Engine {
                             }
                             reconcile_suppressed_bt(
                                 &backends,
-                                &profile_c,
+                                &config_c,
                                 &sessions_c,
                                 &suppressed_bt_c,
                                 &active_usb_macs_c,
@@ -242,7 +245,7 @@ impl Engine {
                             if !suppressed_bt_c.lock().is_empty() {
                                 let changed = reconcile_suppressed_bt(
                                     &backends,
-                                    &profile_c,
+                                    &config_c,
                                     &sessions_c,
                                     &suppressed_bt_c,
                                     &active_usb_macs_c,
@@ -267,19 +270,19 @@ impl Engine {
                             {
                                 continue;
                             }
-                            *fg_c.lock() = Some(exe.clone());
+                            {
+                                let mut recent = fg_c.lock();
+                                recent.retain(|e| e != &exe);
+                                recent.insert(0, exe.clone());
+                                recent.truncate(RECENT_APPS);
+                            }
                             let mut cfg = config_c.lock();
                             if cfg.auto_switch_profiles {
-                                if let Some(found) = cfg.profiles.iter().find(|p| {
-                                    p.linked_exe
-                                        .as_deref()
-                                        .is_some_and(|e| e.eq_ignore_ascii_case(&exe))
-                                }) {
+                                if let Some(found) = cfg.profiles.iter().find(|p| p.has_game(&exe)) {
                                     let next_name = found.name.clone();
-                                    let next_settings = found.settings;
                                     if cfg.active_profile != next_name {
                                         cfg.active_profile = next_name;
-                                        profile_c.store(Arc::new(next_settings));
+                                        refresh_session_profiles(&cfg, &sessions_c);
                                         topo_c.fetch_add(1, Ordering::Release);
                                     }
                                 }
@@ -291,7 +294,6 @@ impl Engine {
 
         Ok(Self {
             config,
-            profile,
             sessions,
             suppressed_bt,
             active_usb_macs,
@@ -301,7 +303,7 @@ impl Engine {
             dsx_override,
             dsu_server,
             dsx_server,
-            last_fg_exe,
+            recent_fg_exes,
             topology_version,
             test_rumble,
             bt_audio_test,
@@ -324,7 +326,7 @@ impl Engine {
 
     pub fn apply_config(&self, next: &AppConfig) {
         *self.config.lock() = next.clone();
-        self.profile.store(Arc::new(next.active_settings()));
+        refresh_session_profiles(next, &self.sessions);
         self.bt_idle_disconnect_mins
             .store(next.bt_idle_disconnect_mins, Ordering::Release);
         self.sync_dsu_server(next.dsu_enabled, next.dsu_port);
@@ -400,8 +402,9 @@ impl Engine {
         self.config.lock().active_profile.clone()
     }
 
-    pub fn last_foreground_exe(&self) -> Option<String> {
-        self.last_fg_exe.lock().clone()
+    /// Apps that recently took focus, most recent first.
+    pub fn recent_foreground_exes(&self) -> Vec<String> {
+        self.recent_fg_exes.lock().clone()
     }
 
     pub fn is_cloak_enabled(&self) -> bool {
@@ -545,10 +548,23 @@ fn collect_instance_ids(
     ids
 }
 
+/// Points every live controller at the profile the config gives it (pinned or active).
+fn refresh_session_profiles(
+    cfg: &AppConfig,
+    sessions: &Mutex<HashMap<String, ControllerSessionHandle>>,
+) {
+    for h in sessions.lock().values() {
+        let next = cfg.settings_for(h.mac_address());
+        if **h.profile.load() != next {
+            h.profile.store(Arc::new(next));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reconcile_suppressed_bt(
     backends: &EmuBackends,
-    profile: &Arc<ArcSwap<ControllerProfile>>,
+    config: &Arc<Mutex<AppConfig>>,
     sessions: &Arc<Mutex<HashMap<String, ControllerSessionHandle>>>,
     suppressed_bt: &Arc<Mutex<HashMap<String, DeviceInfo>>>,
     active_usb_macs: &Arc<Mutex<HashMap<u64, [u8; 6]>>>,
@@ -597,7 +613,7 @@ fn reconcile_suppressed_bt(
             try_attach_device(
                 fresh_info,
                 backends,
-                profile,
+                config,
                 sessions,
                 suppressed_bt,
                 active_usb_macs,
@@ -618,7 +634,7 @@ fn reconcile_suppressed_bt(
 fn try_attach_device(
     info: DeviceInfo,
     backends: &EmuBackends,
-    profile: &Arc<ArcSwap<ControllerProfile>>,
+    config: &Arc<Mutex<AppConfig>>,
     sessions: &Arc<Mutex<HashMap<String, ControllerSessionHandle>>>,
     suppressed_bt: &Arc<Mutex<HashMap<String, DeviceInfo>>>,
     active_usb_macs: &Arc<Mutex<HashMap<u64, [u8; 6]>>>,
@@ -666,7 +682,7 @@ fn try_attach_device(
                     device,
                     bt_mac,
                     backends.clone(),
-                    Arc::clone(profile),
+                    Arc::new(ArcSwap::from_pointee(config.lock().settings_for(bt_mac))),
                     Arc::clone(topology_version),
                     Arc::clone(test_rumble),
                     Arc::clone(bt_audio_test),
@@ -733,7 +749,7 @@ fn try_attach_device(
                 device,
                 usb_mac,
                 backends.clone(),
-                Arc::clone(profile),
+                Arc::new(ArcSwap::from_pointee(config.lock().settings_for(usb_mac))),
                 Arc::clone(topology_version),
                 Arc::clone(test_rumble),
                 Arc::clone(bt_audio_test),

@@ -6,6 +6,7 @@ mod icons;
 #[cfg_attr(target_os = "linux", path = "native_window_linux.rs")]
 pub(crate) mod native_window;
 mod platform_text;
+mod profiles_page;
 mod sidebar;
 mod stage_transition;
 pub mod theme;
@@ -26,15 +27,14 @@ const NOTICE_TTL: Duration = Duration::from_secs(4);
 const NOTICE_ERROR_TTL: Duration = Duration::from_secs(7);
 
 use gpui::{
-    Bounds, ClipboardItem, Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
+    Bounds, ClipboardItem, Context, RenderImage, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, ScrollHandle, SharedString, Subscription,
     Task, Window, WindowControlArea, canvas, div, point, prelude::*, px, relative,
 };
 
 use self::controller_view::{ControllerPreviewState, HighlightZone, virtual_dualsense};
 use self::icons::{
-    check_icon, gamepad_icon, link_icon, plus_icon, swap_icon, trash_icon, win_close_icon,
-    win_max_icon, win_min_icon,
+    check_icon, gamepad_icon, swap_icon, win_close_icon, win_max_icon, win_min_icon,
 };
 use self::stage_transition::{
     FLAT_CAPTION_GAP, FLAT_CAPTION_H, FLAT_STAGE_COMPACT_H, FLAT_STAGE_H, StageFrame, StageKind,
@@ -50,7 +50,7 @@ use self::theme::{
 use self::toast::{ToastKind, ToastPayload, show_toast_popup};
 use self::widgets::{
     SLIDER_SLOTS, danger_button, deadzone_showcase, driver_status_pill, hue_slider_bar,
-    info_kv_tile, meter_row, meter_row_with_width, pill_button, primary_cta_button,
+    info_kv_tile, meter_row, meter_row_with_width, pill_button,
     response_curve_chart, rgb_channel_bar, section_card, section_card_with_action,
     segmented_button, setting_row, slider_bar, status_info_pill, status_inset_pill, subtle_button,
     sv_color_pad, text_tooltip, toggle_switch, trigger_travel_gauge,
@@ -68,7 +68,8 @@ use crate::engine::profile::{
     RemappableButton, ResponseCurve, StickTuning, TriggerPreset, format_key_combo,
 };
 use crate::engine::profiles_store::{
-    AppConfig, ControllerAppearance, NamedProfile, config_path, load_config, open_config_dir,
+    AppConfig, ControllerAppearance, NamedProfile, config_path, load_config, mac_key,
+    open_config_dir,
     save_config,
 };
 use crate::engine::session::is_low_battery_alert;
@@ -407,6 +408,12 @@ pub struct DsMasterView {
     page_transition: Option<(ActivePage, Instant)>,
     show_raw_sticks: bool,
     selected_remap_src: Option<RemappableButton>,
+    /// Profile shown on the Profiles page (`None`: the active one).
+    profile_view: Option<String>,
+    /// Open game picker on the Profiles page.
+    game_picker: Option<profiles_page::GamePicker>,
+    /// App icons by executable name (`None`: no icon available).
+    app_icons: RefCell<HashMap<String, Option<Arc<RenderImage>>>>,
     recording_hotkey: Option<HotkeyRecordTarget>,
     macro_step_delay_ms: u16,
     last_topology_version: u64,
@@ -517,6 +524,9 @@ impl DsMasterView {
             page_transition: None,
             show_raw_sticks: false,
             selected_remap_src: None,
+            profile_view: None,
+            game_picker: None,
+            app_icons: RefCell::default(),
             recording_hotkey: None,
             macro_step_delay_ms: 50,
             last_topology_version: 0,
@@ -729,7 +739,7 @@ impl DsMasterView {
         self.capturing_turbo_button = Some(cur_mask);
         if let Some(btn) = detect_newly_pressed_turbo_target(prev_mask, cur_mask) {
             self.capturing_turbo_button = None;
-            self.config.active_settings_mut().turbo.target = btn;
+            self.config.settings_mut_for(self.edit_mac()).turbo.target = btn;
             self.commit_config(cx);
             self.set_status_notice(
                 format!("Turbo button set to {}", btn.label()),
@@ -817,10 +827,10 @@ impl DsMasterView {
                 match target {
                     HotkeyRecordTarget::SingleKey(src) => {
                         let hold = matches!(
-                            self.config.active_settings().action_map.get(src),
+                            self.config.settings_for(self.edit_mac()).action_map.get(src),
                             ButtonAction::Key { hold: true, .. }
                         );
-                        self.config.active_settings_mut().action_map.set(
+                        self.config.settings_mut_for(self.edit_mac()).action_map.set(
                             src,
                             ButtonAction::Key {
                                 vk,
@@ -835,7 +845,7 @@ impl DsMasterView {
                         );
                     }
                     HotkeyRecordTarget::MacroStep(src) => {
-                        let cur = self.config.active_settings().action_map.get(src);
+                        let cur = self.config.settings_for(self.edit_mac()).action_map.get(src);
                         let (mut steps, mut len) = match cur {
                             ButtonAction::Macro { steps, len } => (steps, len as usize),
                             _ => ([MacroStep::default(); MAX_MACRO_STEPS], 0),
@@ -893,7 +903,7 @@ impl DsMasterView {
         if let Some(rgb) = snap.and_then(|s| s.active_lightbar_rgb) {
             return rgb;
         }
-        let prof = self.config.active_settings();
+        let prof = self.config.settings_for(self.edit_mac());
         if prof.override_lightbar {
             return prof.lightbar_rgb;
         }
@@ -1141,7 +1151,7 @@ impl DsMasterView {
     }
 
     fn set_emulation_mode(&mut self, mode: EmulationMode, cx: &mut Context<Self>) {
-        self.config.active_settings_mut().emulation = mode;
+        self.config.settings_mut_for(self.edit_mac()).emulation = mode;
         self.commit_config(cx);
         if let Some(notice) =
             platform_text::missing_emulation_notice(mode, self.vigem_available, self.vds_available)
@@ -1204,7 +1214,7 @@ impl DsMasterView {
         let connected_count = self.snapshots.iter().filter(|s| s.active).count();
         TrayState {
             window_visible: !self.window_ctl.window_hidden.load(Ordering::Acquire),
-            emulation: self.config.active_settings().emulation,
+            emulation: self.config.settings_for(self.edit_mac()).emulation,
             cloak_enabled,
             hidhide_available: self.hidhide_available,
             connected_count,
@@ -1322,7 +1332,8 @@ impl DsMasterView {
             TrayAction::Quit => self.quit_app(cx),
             TrayAction::OpenFlyout { x, y } => {
                 let closed_at = Rc::clone(&self.flyout_closed_at);
-                tray_flyout::toggle((x, y), &closed_at, cx);
+                let controllers = self.snapshots.iter().filter(|s| s.active).count();
+                tray_flyout::toggle((x, y), controllers, &closed_at, cx);
             }
         }
     }
@@ -1688,6 +1699,37 @@ impl DsMasterView {
         self.snapshots.get(self.selected_idx)
     }
 
+    /// MAC of the controller the settings pages edit (zero when none is connected, which
+    /// resolves to the active profile).
+    fn edit_mac(&self) -> [u8; 6] {
+        self.selected_snapshot()
+            .map(|s| s.mac_address)
+            .unwrap_or([0; 6])
+    }
+
+    /// Points a controller at a profile, or back at the active one with `None`. The only
+    /// connected controller, when not pinned, just switches the active profile; otherwise
+    /// the controller gets its own pin so the others keep theirs.
+    pub(crate) fn set_controller_profile(&mut self, mac: [u8; 6], name: Option<String>) {
+        let key = mac_key(mac);
+        let connected = self.snapshots.iter().filter(|s| s.active).count();
+        match name {
+            None => {
+                self.config.controller_profiles.remove(&key);
+            }
+            Some(name)
+                if mac == [0; 6]
+                    || (connected <= 1 && self.config.pinned_profile(mac).is_none()) =>
+            {
+                self.config.active_profile = name;
+            }
+            Some(name) => {
+                self.config.controller_profiles.insert(key, name);
+            }
+        }
+        self.sync_picker_hsv();
+    }
+
     /// Keep the selected microphone open while its meter is on screen.
     fn sync_mic_meter(&mut self) -> bool {
         #[cfg(target_os = "linux")]
@@ -1702,7 +1744,7 @@ impl DsMasterView {
                     s.transport == Transport::Usb
                         || (self.mic_meter.as_ref().is_some_and(|meter| meter.session_id() == s.session_id)
                             && !s.bt_mic_driver_conflict
-                            && self.config.active_settings().virtual_mic_device
+                            && self.config.settings_for(self.edit_mac()).virtual_mic_device
                             && self.engine.as_ref().is_some_and(Engine::is_cloak_enabled))
                 })
                 .map(|s| (s.session_id, s.transport, s.product_id));
@@ -1871,7 +1913,7 @@ impl DsMasterView {
     }
 
     fn sync_picker_hsv(&mut self) {
-        let rgb = self.config.active_settings().lightbar_rgb;
+        let rgb = self.config.settings_for(self.edit_mac()).lightbar_rgb;
         let (h, s, v) = rgb_to_hsv(rgb);
         let keep_h = if s < 0.01 || v < 0.01 {
             self.picker_hsv.0
@@ -1913,7 +1955,7 @@ impl DsMasterView {
         let val = val.clamp(0.0, 1.0);
         let h = self.picker_hsv.0;
         self.picker_hsv = (h, sat, val);
-        let st = self.config.active_settings_mut();
+        let st = self.config.settings_mut_for(self.edit_mac());
         st.set_custom_lightbar_rgb(hsv_to_rgb(h, sat, val));
         if let Some(engine) = &self.engine {
             engine.apply_config(&self.config);
@@ -1941,7 +1983,7 @@ impl DsMasterView {
                     .clamp(0.0, MAX_TRIGGER_DZ_PCT);
                 let trig_u8 = (trig_pct * 255.0 / 100.0).round() as u8;
 
-                let s = self.config.active_settings_mut();
+                let s = self.config.settings_mut_for(self.edit_mac());
                 match slider {
                     ActiveSlider::LeftInner => s.left_stick.deadzone = stick_val,
                     ActiveSlider::LeftAnti => s.left_stick.anti_deadzone = stick_val,
@@ -1956,19 +1998,19 @@ impl DsMasterView {
             }
             ActiveSlider::RumbleStrength => {
                 let val = ((t * 20.0).round() / 20.0).clamp(0.0, 1.0);
-                self.config.active_settings_mut().rumble_strength = val;
+                self.config.settings_mut_for(self.edit_mac()).rumble_strength = val;
             }
             ActiveSlider::BtSpeakerVolume => {
                 let val = ((t * 20.0).round() / 20.0).clamp(0.0, 1.0);
-                self.config.active_settings_mut().bt_speaker_volume = val;
+                self.config.settings_mut_for(self.edit_mac()).bt_speaker_volume = val;
             }
             ActiveSlider::BtHapticsGain => {
                 let val = ((t * 20.0).round() / 20.0).clamp(0.0, 1.0);
-                self.config.active_settings_mut().bt_haptics_gain = val;
+                self.config.settings_mut_for(self.edit_mac()).bt_haptics_gain = val;
             }
             ActiveSlider::BtMicGain => {
                 let val = ((t * 20.0).round() / 10.0).clamp(0.0, 2.0);
-                self.config.active_settings_mut().bt_mic_gain = val;
+                self.config.settings_mut_for(self.edit_mac()).bt_mic_gain = val;
             }
             ActiveSlider::PopupVolume => {
                 let pct = (t * 100.0).round().clamp(0.0, 100.0) as u8;
@@ -1976,13 +2018,13 @@ impl DsMasterView {
             }
             ActiveSlider::LightbarBrightness => {
                 let val = ((t * 100.0).round() / 100.0).clamp(0.0, 1.0);
-                let s = self.config.active_settings_mut();
+                let s = self.config.settings_mut_for(self.edit_mac());
                 s.override_lightbar = true;
                 s.lightbar_brightness = val;
             }
             ActiveSlider::GyroDeadzone => {
                 let val = ((t * MAX_GYRO_DZ * 2.0).round() / 2.0).clamp(0.0, MAX_GYRO_DZ);
-                self.config.active_settings_mut().gyro_deadzone = val;
+                self.config.settings_mut_for(self.edit_mac()).gyro_deadzone = val;
             }
             ActiveSlider::CustomLeftStart
             | ActiveSlider::CustomLeftEnd
@@ -1992,7 +2034,7 @@ impl DsMasterView {
             | ActiveSlider::CustomRightEnd
             | ActiveSlider::CustomRightForce
             | ActiveSlider::CustomRightFreq => {
-                let s = self.config.active_settings_mut();
+                let s = self.config.settings_mut_for(self.edit_mac());
                 s.override_triggers = true;
                 let (cfg, is_start, is_end, is_force, is_freq) = match slider {
                     ActiveSlider::CustomLeftStart => (&mut s.left_custom_trigger, true, false, false, false),
@@ -2038,12 +2080,12 @@ impl DsMasterView {
                     (1.0, 1.0)
                 };
                 self.picker_hsv = (h, sat, val);
-                let s = self.config.active_settings_mut();
+                let s = self.config.settings_mut_for(self.edit_mac());
                 s.set_custom_lightbar_rgb(hsv_to_rgb(h, sat, val));
             }
             ActiveSlider::RedChannel | ActiveSlider::GreenChannel | ActiveSlider::BlueChannel => {
                 let ch = (t * 255.0).round().clamp(0.0, 255.0) as u8;
-                let s = self.config.active_settings_mut();
+                let s = self.config.settings_mut_for(self.edit_mac());
                 let mut rgb = s.lightbar_rgb;
                 match slider {
                     ActiveSlider::RedChannel => rgb[0] = ch,
@@ -2093,13 +2135,13 @@ impl DsMasterView {
             n += 1;
         }
         let name = format!("Profile {n}");
-        let settings = self.config.active_settings();
+        let settings = self.config.settings_for(self.edit_mac());
         self.config.profiles.push(NamedProfile {
             name: name.clone(),
-            linked_exe: None,
+            games: Vec::new(),
             settings,
         });
-        self.config.active_profile = name;
+        self.set_controller_profile(self.edit_mac(), Some(name));
         self.commit_config(cx);
     }
 
@@ -2108,6 +2150,7 @@ impl DsMasterView {
             return;
         }
         self.config.profiles.retain(|p| p.name != name);
+        self.config.controller_profiles.retain(|_, p| p != name);
         if self.config.active_profile == name {
             if let Some(first) = self.config.profiles.first() {
                 self.config.active_profile = first.name.clone();
@@ -2117,34 +2160,20 @@ impl DsMasterView {
         self.commit_config(cx);
     }
 
-    fn unlink_profile_app(&mut self, name: &str, cx: &mut Context<Self>) {
-        if let Some(prof) = self.config.profiles.iter_mut().find(|p| p.name == name) {
-            prof.linked_exe = None;
-        }
-        self.commit_config(cx);
-    }
-
-    fn link_profile_to_app(&mut self, name: &str, exe: String, cx: &mut Context<Self>) {
-        if let Some(prof) = self.config.profiles.iter_mut().find(|p| p.name == name) {
-            prof.linked_exe = Some(exe);
-        }
-        self.commit_config(cx);
-    }
-
     fn cycle_next_profile(&mut self, cx: &mut Context<Self>) {
         let len = self.config.profiles.len();
         if len <= 1 {
             return;
         }
+        let mac = self.edit_mac();
         let cur = self
             .config
             .profiles
             .iter()
-            .position(|p| p.name == self.config.active_profile)
+            .position(|p| p.name == self.config.profile_name_for(mac))
             .unwrap_or(0);
-        let next = (cur + 1) % len;
-        self.config.active_profile = self.config.profiles[next].name.clone();
-        self.sync_picker_hsv();
+        let next = self.config.profiles[(cur + 1) % len].name.clone();
+        self.set_controller_profile(mac, Some(next));
         self.commit_config(cx);
     }
 
@@ -2246,7 +2275,7 @@ impl DsMasterView {
     fn render_titlebar(&self, frame: WindowFrame, window: &Window, cx: &mut Context<Self>) -> Div {
         let low_batt_msg = self.selected_snapshot().and_then(|s| {
             if !self.handles.is_empty()
-                && is_low_battery_alert(&self.config.active_settings(), s.battery_percent, s.battery_status)
+                && is_low_battery_alert(&self.config.settings_for(self.edit_mac()), s.battery_percent, s.battery_status)
             {
                 Some(format!("Low battery: {}%", s.battery_percent))
             } else {
@@ -2416,13 +2445,11 @@ impl DsMasterView {
 
     /// Top profile & emulation bar (flat surface, quiet segmented tray, single primary CTA)
     fn render_top_profile_bar(&self, cx: &mut Context<Self>) -> Div {
-        let profile = self.config.active_settings();
-        let active_named = self
-            .config
-            .profiles
-            .iter()
-            .find(|p| p.name == self.config.active_profile);
-        let linked_exe = active_named.and_then(|p| p.linked_exe.clone());
+        let profile = self.config.settings_for(self.edit_mac());
+        let shown = self.config.profile_name_for(self.edit_mac()).to_owned();
+        let pinned = self.config.pinned_profile(self.edit_mac()).is_some();
+        let active_named = self.config.profiles.iter().find(|p| p.name == shown);
+        let games = active_named.map(|p| p.games.as_slice()).unwrap_or_default();
         let cloak_on = self
             .engine
             .as_ref()
@@ -2431,8 +2458,14 @@ impl DsMasterView {
 
         let mut left_group = div().flex().items_center().gap_3().min_w(px(0.0));
 
-        let subtitle_text = if let Some(exe) = linked_exe {
-            format!("Auto: {exe}")
+        let subtitle_text = if pinned {
+            "This controller only".to_owned()
+        } else if let [first, rest @ ..] = games {
+            if rest.is_empty() {
+                format!("Auto: {first}")
+            } else {
+                format!("Auto: {first} +{}", rest.len())
+            }
         } else if self.config.profiles.len() == 1 {
             "1 profile".to_owned()
         } else {
@@ -2478,7 +2511,7 @@ impl DsMasterView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(TEXT))
                             .whitespace_nowrap()
-                            .child(self.config.active_profile.clone()),
+                            .child(shown),
                     )
                     .child(prof_sub),
             );
@@ -2656,7 +2689,7 @@ impl DsMasterView {
         stage_h: f32,
         cx: &mut Context<Self>,
     ) -> Div {
-        let profile = self.config.active_settings();
+        let profile = self.config.settings_for(self.edit_mac());
         let snap = self.selected_snapshot().copied().unwrap_or_default();
         let connected = !self.handles.is_empty();
         // Lock overlay width to the exact 430:228 canvas aspect ratio so hit zones align at every height
@@ -2909,7 +2942,7 @@ impl DsMasterView {
 
     /// Page 1: Quick settings (Centerpiece DualSense + Asymmetric 3-card deck)
     fn render_quick_settings(&self, cx: &mut Context<Self>) -> Div {
-        let profile = self.config.active_settings();
+        let profile = self.config.settings_for(self.edit_mac());
         let snap = self.selected_snapshot().copied();
         let s = snap.unwrap_or_default();
         let connected = snap.is_some();
@@ -3078,7 +3111,7 @@ impl DsMasterView {
                                 profile.override_triggers,
                                 toggle_switch("qs-trig-override", profile.override_triggers)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let st = this.config.active_settings_mut();
+                                        let st = this.config.settings_mut_for(this.edit_mac());
                                         st.override_triggers = !st.override_triggers;
                                         this.commit_config(cx);
                                     })),
@@ -3163,7 +3196,7 @@ impl DsMasterView {
                             )
                             .child(toggle_switch("qs-hair-trig-sw", hair_on).on_click(
                                 cx.listener(|this, _, _, cx| {
-                                    let st = this.config.active_settings_mut();
+                                    let st = this.config.settings_mut_for(this.edit_mac());
                                     let next = if st.triggers.hair_trigger < 255 {
                                         255
                                     } else {
@@ -3210,7 +3243,7 @@ impl DsMasterView {
                     .hover(|st| st.border_color(color(TEXT)))
                     .tooltip(text_tooltip(format!("Lightbar: {name}")))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let st = this.config.active_settings_mut();
+                        let st = this.config.settings_mut_for(this.edit_mac());
                         st.set_custom_lightbar_rgb(rgb_val);
                         this.sync_picker_hsv();
                         this.commit_config(cx);
@@ -3276,7 +3309,7 @@ impl DsMasterView {
                     active,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let st = this.config.active_settings_mut();
+                    let st = this.config.settings_mut_for(this.edit_mac());
                     st.override_lightbar = true;
                     st.lightbar_mode = mode;
                     this.commit_config(cx);
@@ -3337,7 +3370,7 @@ impl DsMasterView {
                                 profile.override_lightbar,
                                 toggle_switch("qs-lb-override", profile.override_lightbar)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let st = this.config.active_settings_mut();
+                                        let st = this.config.settings_mut_for(this.edit_mac());
                                         st.override_lightbar = !st.override_lightbar;
                                         this.commit_config(cx);
                                     })),
@@ -3440,7 +3473,7 @@ impl DsMasterView {
                             .child(
                                 toggle_switch("qs-tpmouse", profile.touchpad_mouse).on_click(
                                     cx.listener(|this, _, _, cx| {
-                                        let st = this.config.active_settings_mut();
+                                        let st = this.config.settings_mut_for(this.edit_mac());
                                         st.touchpad_mouse = !st.touchpad_mouse;
                                         this.commit_config(cx);
                                     }),
@@ -3462,7 +3495,7 @@ impl DsMasterView {
                             .child(
                                 toggle_switch("qs-gyro-sw", gyro_on).on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        let st = this.config.active_settings_mut();
+                                        let st = this.config.settings_mut_for(this.edit_mac());
                                         st.gyro_mode = if st.gyro_mode == GyroAimMode::Off {
                                             GyroAimMode::HoldL2
                                         } else {
@@ -3785,7 +3818,7 @@ impl DsMasterView {
                                 "Leave adaptive triggers and lightbar untouched",
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let st = this.config.active_settings_mut();
+                                let st = this.config.settings_mut_for(this.edit_mac());
                                 st.override_triggers = false;
                                 st.override_lightbar = false;
                                 this.commit_config(cx);
@@ -3877,7 +3910,7 @@ impl DsMasterView {
                     active,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.active_settings_mut();
+                    let s = this.config.settings_mut_for(this.edit_mac());
                     if is_left {
                         s.left_stick.shape = shape;
                     } else {
@@ -3898,7 +3931,7 @@ impl DsMasterView {
                     active,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.active_settings_mut();
+                    let s = this.config.settings_mut_for(this.edit_mac());
                     if is_left {
                         s.left_stick.curve = curve;
                     } else {
@@ -3913,7 +3946,7 @@ impl DsMasterView {
             title,
             subtle_button(SharedString::from(format!("{prefix}-reset")), "Reset").on_click(
                 cx.listener(move |this, _, _, cx| {
-                    let s = this.config.active_settings_mut();
+                    let s = this.config.settings_mut_for(this.edit_mac());
                     if is_left {
                         s.left_stick = StickTuning::default();
                     } else {
@@ -3983,7 +4016,7 @@ impl DsMasterView {
                                         tuning.invert_x,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let s = this.config.active_settings_mut();
+                                        let s = this.config.settings_mut_for(this.edit_mac());
                                         if is_left {
                                             s.left_stick.invert_x = !s.left_stick.invert_x;
                                         } else {
@@ -3999,7 +4032,7 @@ impl DsMasterView {
                                         tuning.invert_y,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let s = this.config.active_settings_mut();
+                                        let s = this.config.settings_mut_for(this.edit_mac());
                                         if is_left {
                                             s.left_stick.invert_y = !s.left_stick.invert_y;
                                         } else {
@@ -4028,7 +4061,7 @@ impl DsMasterView {
 
     /// Page 2: Sticks & curves
     fn render_sticks_page(&self, cx: &mut Context<Self>) -> Div {
-        let profile = self.config.active_settings();
+        let profile = self.config.settings_for(self.edit_mac());
         let snap = self.selected_snapshot().copied().unwrap_or_default();
         let connected = !self.handles.is_empty();
 
@@ -4086,7 +4119,7 @@ impl DsMasterView {
                             .child(
                                 pill_button("st-swap-sticks", "Swap L/R sticks", profile.swap_sticks)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let s = this.config.active_settings_mut();
+                                        let s = this.config.settings_mut_for(this.edit_mac());
                                         s.swap_sticks = !s.swap_sticks;
                                         this.commit_config(cx);
                                     })),
@@ -4099,7 +4132,7 @@ impl DsMasterView {
 
     /// Page 3: Triggers & haptics
     fn render_triggers_page(&self, cx: &mut Context<Self>) -> Div {
-        let profile = self.config.active_settings();
+        let profile = self.config.settings_for(self.edit_mac());
         let snap = self.selected_snapshot().copied().unwrap_or_default();
 
         let l2_preset_lbl = if profile.override_triggers {
@@ -4157,7 +4190,7 @@ impl DsMasterView {
                     .px_2()
                     .tooltip(text_tooltip(trigger_preset_desc(preset)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         s.override_triggers = true;
                         s.left_trigger_preset = preset;
                         this.commit_config(cx);
@@ -4183,7 +4216,7 @@ impl DsMasterView {
                     .px_2()
                     .tooltip(text_tooltip(trigger_preset_desc(preset)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         s.override_triggers = true;
                         s.right_trigger_preset = preset;
                         this.commit_config(cx);
@@ -4210,7 +4243,7 @@ impl DsMasterView {
                 profile.override_triggers,
                 toggle_switch("tp-trig-override", profile.override_triggers).on_click(cx.listener(
                     |this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         s.override_triggers = !s.override_triggers;
                         this.commit_config(cx);
                     },
@@ -4275,7 +4308,7 @@ impl DsMasterView {
                         active,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         s.override_triggers = true;
                         if is_left {
                             s.left_custom_trigger.mode = mode;
@@ -4392,7 +4425,7 @@ impl DsMasterView {
             hair_pills = hair_pills.child(
                 pill_button(SharedString::from(format!("tp-ht-{label}")), label, active).on_click(
                     cx.listener(move |this, _, _, cx| {
-                        this.config.active_settings_mut().triggers.hair_trigger = threshold;
+                        this.config.settings_mut_for(this.edit_mac()).triggers.hair_trigger = threshold;
                         this.commit_config(cx);
                     }),
                 ),
@@ -4425,7 +4458,7 @@ impl DsMasterView {
                 .child(
                     toggle_switch("tp-link-trig", !profile.link_triggers).on_click(cx.listener(
                         |this, _, _, cx| {
-                            let s = this.config.active_settings_mut();
+                            let s = this.config.settings_mut_for(this.edit_mac());
                             s.link_triggers = !s.link_triggers;
                             this.commit_config(cx);
                         },
@@ -4507,7 +4540,7 @@ impl DsMasterView {
                     "Enable standard in-game controller vibration",
                     toggle_switch("tp-rumble-sw", profile.enable_rumble).on_click(cx.listener(
                         |this, _, _, cx| {
-                            let s = this.config.active_settings_mut();
+                            let s = this.config.settings_mut_for(this.edit_mac());
                             s.enable_rumble = !s.enable_rumble;
                             this.commit_config(cx);
                         },
@@ -4582,7 +4615,7 @@ impl DsMasterView {
 
     /// Page: Audio & mic (Virtual Windows Audio Device + Bluetooth Speaker, Mic & HD Haptics)
     fn render_audio_page(&self, cx: &mut Context<Self>) -> Div {
-        let profile = self.config.active_settings();
+        let profile = self.config.settings_for(self.edit_mac());
         let snap = self.selected_snapshot().copied().unwrap_or_default();
 
         let mic_gain_row = self.render_slider_row_range(
@@ -4630,7 +4663,7 @@ impl DsMasterView {
                 .flex_1()
                 .min_w(px(0.0))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.active_settings_mut().bt_audio_route = route;
+                    this.config.settings_mut_for(this.edit_mac()).bt_audio_route = route;
                     this.commit_config(cx);
                 })),
             );
@@ -4648,7 +4681,7 @@ impl DsMasterView {
                 .flex_1()
                 .min_w(px(0.0))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.active_settings_mut().bt_mic_route = route;
+                    this.config.settings_mut_for(this.edit_mac()).bt_mic_route = route;
                     this.commit_config(cx);
                 })),
             );
@@ -4791,7 +4824,7 @@ impl DsMasterView {
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         {
-                                            let s = this.config.active_settings_mut();
+                                            let s = this.config.settings_mut_for(this.edit_mac());
                                             s.virtual_speaker_device = !s.virtual_speaker_device;
                                             s.virtual_audio_device =
                                                 s.virtual_speaker_device || s.virtual_mic_device;
@@ -4846,14 +4879,14 @@ impl DsMasterView {
                                     toggle_switch("va-mic-toggle", profile.virtual_mic_device)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             let next_on = {
-                                                let s = this.config.active_settings_mut();
+                                                let s = this.config.settings_mut_for(this.edit_mac());
                                                 s.virtual_mic_device = !s.virtual_mic_device;
                                                 s.virtual_audio_device = s.virtual_speaker_device
                                                     || s.virtual_mic_device;
                                                 s.virtual_mic_device
                                             };
                                             if next_on && this.hidhide_available {
-                                                let emu = this.config.active_settings().emulation;
+                                                let emu = this.config.settings_for(this.edit_mac()).emulation;
                                                 if emu != EmulationMode::None {
                                                     if let Some(eng) = &this.engine {
                                                         if !eng.is_cloak_enabled()
@@ -4921,7 +4954,7 @@ impl DsMasterView {
                 "Vibrate the controller in sync with PC bass and sound effects (replaces standard game rumble)",
                 toggle_switch("bt-hap-toggle", profile.bt_haptics_enabled).on_click(
                     cx.listener(|this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         s.bt_haptics_enabled = !s.bt_haptics_enabled;
                         this.commit_config(cx);
                     }),
@@ -4965,7 +4998,7 @@ impl DsMasterView {
 
     /// Page 4: Lighting & player LEDs
     fn render_lighting_page(&self, cx: &mut Context<Self>) -> Div {
-        let profile = self.config.active_settings();
+        let profile = self.config.settings_for(self.edit_mac());
         let snap = self.selected_snapshot().copied().unwrap_or_default();
 
         let custom_color_active =
@@ -4992,7 +5025,7 @@ impl DsMasterView {
                 .cursor_pointer()
                 .hover(|s| s.border_color(color(BORDER_STRONG)))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.active_settings_mut();
+                    let s = this.config.settings_mut_for(this.edit_mac());
                     s.set_custom_lightbar_rgb(rgb_val);
                     this.sync_picker_hsv();
                     this.commit_config(cx);
@@ -5273,7 +5306,7 @@ impl DsMasterView {
                     active,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.active_settings_mut();
+                    let s = this.config.settings_mut_for(this.edit_mac());
                     s.override_lightbar = true;
                     s.lightbar_mode = mode;
                     this.commit_config(cx);
@@ -5298,7 +5331,7 @@ impl DsMasterView {
             speed_pills = speed_pills.child(
                 pill_button(SharedString::from(format!("lp-spd-{lbl}")), lbl, active).on_click(
                     cx.listener(move |this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         s.override_lightbar = true;
                         s.lightbar_speed = spd;
                         this.commit_config(cx);
@@ -5313,7 +5346,7 @@ impl DsMasterView {
                 profile.override_lightbar,
                 toggle_switch("lp-lb-override", profile.override_lightbar).on_click(cx.listener(
                     |this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         s.override_lightbar = !s.override_lightbar;
                         this.commit_config(cx);
                     },
@@ -5401,7 +5434,7 @@ impl DsMasterView {
                     .cursor_pointer()
                     .hover(|s| s.border_color(color(BORDER_STRONG)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         s.override_lightbar = true;
                         s.player_leds = mask;
                         this.commit_config(cx);
@@ -5437,7 +5470,7 @@ impl DsMasterView {
                 .flex_1()
                 .min_w(px(0.0))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.active_settings_mut();
+                    let s = this.config.settings_mut_for(this.edit_mac());
                     s.override_lightbar = true;
                     s.player_led_brightness = br;
                     this.commit_config(cx);
@@ -5457,7 +5490,7 @@ impl DsMasterView {
                 .flex_1()
                 .min_w(px(0.0))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.active_settings_mut().mic_mute_led = mode;
+                    this.config.settings_mut_for(this.edit_mac()).mic_mute_led = mode;
                     this.commit_config(cx);
                 })),
             );
@@ -5475,7 +5508,7 @@ impl DsMasterView {
                 .flex_1()
                 .min_w(px(0.0))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.active_settings_mut();
+                    let s = this.config.settings_mut_for(this.edit_mac());
                     s.low_battery_alert = true;
                     s.low_battery_threshold = pct;
                     this.commit_config(cx);
@@ -5491,7 +5524,7 @@ impl DsMasterView {
                     .flex_1()
                     .min_w(px(0.0))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.config.active_settings_mut().idle_dim_secs = secs;
+                        this.config.settings_mut_for(this.edit_mac()).idle_dim_secs = secs;
                         this.commit_config(cx);
                     })),
             );
@@ -5555,7 +5588,7 @@ impl DsMasterView {
                         "Pulse red lightbar when battery drops below threshold",
                         toggle_switch("lp-lowbatt-sw", profile.low_battery_alert).on_click(
                             cx.listener(|this, _, _, cx| {
-                                let s = this.config.active_settings_mut();
+                                let s = this.config.settings_mut_for(this.edit_mac());
                                 s.low_battery_alert = !s.low_battery_alert;
                                 this.commit_config(cx);
                             }),
@@ -5612,7 +5645,7 @@ impl DsMasterView {
 
     /// Page 5: Motion & button remap
     fn render_motion_remap_page(&self, cx: &mut Context<Self>) -> Div {
-        let profile = self.config.active_settings();
+        let profile = self.config.settings_for(self.edit_mac());
         let snap = self.selected_snapshot().copied().unwrap_or_default();
 
         let mut source_grid = div().flex().flex_wrap().gap_2();
@@ -5845,7 +5878,7 @@ impl DsMasterView {
                     active,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.active_settings_mut();
+                    let s = this.config.settings_mut_for(this.edit_mac());
                     s.turbo.enabled = true;
                     s.turbo.rate_hz = rate;
                     this.commit_config(cx);
@@ -5873,7 +5906,7 @@ impl DsMasterView {
                 .child(
                     subtle_button("mr-map-reset-all", "Reset all").on_click(cx.listener(
                         |this, _, _, cx| {
-                            let s = this.config.active_settings_mut();
+                            let s = this.config.settings_mut_for(this.edit_mac());
                             s.button_map = Default::default();
                             s.action_map = Default::default();
                             this.selected_remap_src = None;
@@ -5897,7 +5930,7 @@ impl DsMasterView {
                         profile.mic_button_controls_windows_mic,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         s.mic_button_controls_windows_mic = !s.mic_button_controls_windows_mic;
                         if s.mic_button_controls_windows_mic
                             && matches!(
@@ -5950,7 +5983,7 @@ impl DsMasterView {
                         active,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.config.active_settings_mut().button_map.set(src, dst);
+                        this.config.settings_mut_for(this.edit_mac()).button_map.set(src, dst);
                         this.commit_config(cx);
                     })),
                 );
@@ -5959,7 +5992,7 @@ impl DsMasterView {
             let mut tray_actions = div().flex().items_center().gap_2().child(
                 subtle_button("mr-dst-reset-one", "Reset").on_click(cx.listener(
                     move |this, _, _, cx| {
-                        this.config.active_settings_mut().button_map.set(src, src);
+                        this.config.settings_mut_for(this.edit_mac()).button_map.set(src, src);
                         this.commit_config(cx);
                     },
                 )),
@@ -5968,7 +6001,7 @@ impl DsMasterView {
                 tray_actions = tray_actions.child(
                     subtle_button("mr-dst-swap", format!("Swap with {}", cur_dst.label()))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let map = &mut this.config.active_settings_mut().button_map;
+                            let map = &mut this.config.settings_mut_for(this.edit_mac()).button_map;
                             map.set(src, src);
                             map.swap(src, cur_dst);
                             this.commit_config(cx);
@@ -6009,7 +6042,7 @@ impl DsMasterView {
                             hold,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.config.active_settings_mut().action_map.set(
+                            this.config.settings_mut_for(this.edit_mac()).action_map.set(
                                 src,
                                 ButtonAction::Key {
                                     vk,
@@ -6074,7 +6107,7 @@ impl DsMasterView {
                     pill_button(SharedString::from(format!("mr-qhk-{label}")), label, active)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.recording_hotkey = None;
-                            this.config.active_settings_mut().action_map.set(
+                            this.config.settings_mut_for(this.edit_mac()).action_map.set(
                                 src,
                                 ButtonAction::Key {
                                     vk,
@@ -6179,7 +6212,7 @@ impl DsMasterView {
                                         len: new_len,
                                     }
                                 };
-                                this.config.active_settings_mut().action_map.set(src, next);
+                                this.config.settings_mut_for(this.edit_mac()).action_map.set(src, next);
                                 this.commit_config(cx);
                             },
                         )),
@@ -6293,7 +6326,7 @@ impl DsMasterView {
                 "Pulse the selected button at a fixed rate while held",
                 toggle_switch("mr-turbo-sw", profile.turbo.enabled).on_click(cx.listener(
                     |this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         s.turbo.enabled = !s.turbo.enabled;
                         this.commit_config(cx);
                     },
@@ -6333,7 +6366,7 @@ impl DsMasterView {
             tp_sens = tp_sens.child(
                 pill_button(SharedString::from(format!("mr-tps-{label}")), label, active).on_click(
                     cx.listener(move |this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         s.touchpad_mouse = true;
                         s.touchpad_sensitivity = sens;
                         this.commit_config(cx);
@@ -6353,7 +6386,7 @@ impl DsMasterView {
                     active,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.active_settings_mut().gyro_output = out_mode;
+                    this.config.settings_mut_for(this.edit_mac()).gyro_output = out_mode;
                     this.commit_config(cx);
                 })),
             );
@@ -6369,7 +6402,7 @@ impl DsMasterView {
                     active,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.active_settings_mut().gyro_mode = mode;
+                    this.config.settings_mut_for(this.edit_mac()).gyro_mode = mode;
                     this.commit_config(cx);
                 })),
             );
@@ -6384,7 +6417,7 @@ impl DsMasterView {
             gyro_sens = gyro_sens.child(
                 pill_button(SharedString::from(format!("mr-gs-{label}")), label, active).on_click(
                     cx.listener(move |this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         if s.gyro_mode == GyroAimMode::Off {
                             s.gyro_mode = GyroAimMode::HoldL2;
                         }
@@ -6455,7 +6488,7 @@ impl DsMasterView {
                     active,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let s = this.config.active_settings_mut();
+                    let s = this.config.settings_mut_for(this.edit_mac());
                     s.flick_stick_enabled = true;
                     s.flick_stick_pixels_per_turn = ppt;
                     this.commit_config(cx);
@@ -6464,12 +6497,12 @@ impl DsMasterView {
         }
         fs_turn_pills = fs_turn_pills
             .child(subtle_button("mr-fs-dec", "-500").on_click(cx.listener(|this, _, _, cx| {
-                let s = this.config.active_settings_mut();
+                let s = this.config.settings_mut_for(this.edit_mac());
                 s.flick_stick_pixels_per_turn = (s.flick_stick_pixels_per_turn - 500.0).max(200.0);
                 this.commit_config(cx);
             })))
             .child(subtle_button("mr-fs-inc", "+500").on_click(cx.listener(|this, _, _, cx| {
-                let s = this.config.active_settings_mut();
+                let s = this.config.settings_mut_for(this.edit_mac());
                 s.flick_stick_pixels_per_turn =
                     (s.flick_stick_pixels_per_turn + 500.0).min(40_000.0);
                 this.commit_config(cx);
@@ -6488,7 +6521,7 @@ impl DsMasterView {
             fs_speed_pills = fs_speed_pills.child(
                 pill_button(SharedString::from(format!("mr-fs-ms-{ms}")), label, active).on_click(
                     cx.listener(move |this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         s.flick_stick_enabled = true;
                         s.flick_stick_flick_ms = ms;
                         this.commit_config(cx);
@@ -6506,7 +6539,7 @@ impl DsMasterView {
             fs_thresh_pills = fs_thresh_pills.child(
                 pill_button(SharedString::from(format!("mr-fs-th-{label}")), label, active)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         s.flick_stick_enabled = true;
                         s.flick_stick_threshold = th;
                         this.commit_config(cx);
@@ -6525,7 +6558,7 @@ impl DsMasterView {
                 "Flick Stick (right stick)",
                 "Snap-turn camera to stick angle & sweep smoothly via mouse (centers virtual R-stick)",
                 toggle_switch("mr-fs-sw", fs_on).on_click(cx.listener(|this, _, _, cx| {
-                    let s = this.config.active_settings_mut();
+                    let s = this.config.settings_mut_for(this.edit_mac());
                     s.flick_stick_enabled = !s.flick_stick_enabled;
                     this.commit_config(cx);
                 })),
@@ -6606,7 +6639,7 @@ impl DsMasterView {
                 "Use the DualSense touchpad as a desktop pointer",
                 toggle_switch("mr-tp-sw", profile.touchpad_mouse).on_click(cx.listener(
                     |this, _, _, cx| {
-                        let s = this.config.active_settings_mut();
+                        let s = this.config.settings_mut_for(this.edit_mac());
                         s.touchpad_mouse = !s.touchpad_mouse;
                         this.commit_config(cx);
                     },
@@ -6638,7 +6671,7 @@ impl DsMasterView {
                     .child(
                         pill_button("mr-tp-scroll", "2-finger scroll", profile.touchpad_scroll)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let s = this.config.active_settings_mut();
+                                let s = this.config.settings_mut_for(this.edit_mac());
                                 s.touchpad_scroll = !s.touchpad_scroll;
                                 this.commit_config(cx);
                             })),
@@ -6646,7 +6679,7 @@ impl DsMasterView {
                     .child(
                         pill_button("mr-tp-tap", "Tap to click", profile.touchpad_tap_to_click)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let s = this.config.active_settings_mut();
+                                let s = this.config.settings_mut_for(this.edit_mac());
                                 s.touchpad_tap_to_click = !s.touchpad_tap_to_click;
                                 this.commit_config(cx);
                             })),
@@ -6654,7 +6687,7 @@ impl DsMasterView {
                     .child(
                         pill_button("mr-tp-split", "Split L/R click", profile.touchpad_split_click)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let s = this.config.active_settings_mut();
+                                let s = this.config.settings_mut_for(this.edit_mac());
                                 s.touchpad_split_click = !s.touchpad_split_click;
                                 this.commit_config(cx);
                             })),
@@ -6727,7 +6760,7 @@ impl DsMasterView {
                             .gap_2()
                             .child(pill_button("mr-gy-yaw", "Yaw", profile.gyro_use_yaw).on_click(
                                 cx.listener(|this, _, _, cx| {
-                                    let s = this.config.active_settings_mut();
+                                    let s = this.config.settings_mut_for(this.edit_mac());
                                     s.gyro_use_yaw = !s.gyro_use_yaw;
                                     this.commit_config(cx);
                                 }),
@@ -6735,7 +6768,7 @@ impl DsMasterView {
                             .child(
                                 pill_button("mr-gy-roll", "Roll", profile.gyro_use_roll).on_click(
                                     cx.listener(|this, _, _, cx| {
-                                        let s = this.config.active_settings_mut();
+                                        let s = this.config.settings_mut_for(this.edit_mac());
                                         s.gyro_use_roll = !s.gyro_use_roll;
                                         this.commit_config(cx);
                                     }),
@@ -6744,7 +6777,7 @@ impl DsMasterView {
                             .child(
                                 pill_button("mr-gy-invx", "Invert X", profile.gyro_invert_x)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let s = this.config.active_settings_mut();
+                                        let s = this.config.settings_mut_for(this.edit_mac());
                                         s.gyro_invert_x = !s.gyro_invert_x;
                                         this.commit_config(cx);
                                     })),
@@ -6752,7 +6785,7 @@ impl DsMasterView {
                             .child(
                                 pill_button("mr-gy-invy", "Invert Y", profile.gyro_invert_y)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let s = this.config.active_settings_mut();
+                                        let s = this.config.settings_mut_for(this.edit_mac());
                                         s.gyro_invert_y = !s.gyro_invert_y;
                                         this.commit_config(cx);
                                     })),
@@ -7016,502 +7049,6 @@ impl DsMasterView {
     }
 
     /// Page 6: My profiles
-    fn render_profiles_page(&self, cx: &mut Context<Self>) -> Div {
-        let total = self.config.profiles.len();
-        let last_fg_exe = self.engine.as_ref().and_then(|e| e.last_foreground_exe());
-
-        let header = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(22.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(TEXT))
-                            .child("My profiles"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(color(TEXT_MUTED))
-                            .child("Create per-game configurations and link them to foreground executables"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .h(px(36.0))
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .px_3()
-                            .rounded(px(8.0))
-                            .bg(color(SURFACE))
-                            .border_1()
-                            .border_color(color(BORDER))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color(TEXT_SECONDARY))
-                                    .whitespace_nowrap()
-                                    .child("Auto-switch"),
-                            )
-                            .child(
-                                toggle_switch("prof-auto-sw", self.config.auto_switch_profiles)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.config.auto_switch_profiles =
-                                            !this.config.auto_switch_profiles;
-                                        this.commit_config(cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("prof-import-btn")
-                            .h(px(36.0))
-                            .px_3()
-                            .rounded(px(8.0))
-                            .bg(color(SURFACE))
-                            .border_1()
-                            .border_color(color(BORDER))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .text_color(color(TEXT_SECONDARY))
-                            .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(color(SURFACE_ALT))
-                                    .border_color(color(BORDER_STRONG))
-                                    .text_color(color(TEXT))
-                            })
-                            .child("Import clipboard")
-                            .on_click(cx.listener(
-                            |this, _, _, cx| {
-                                let Some(raw) = cx.read_from_clipboard().and_then(|i| i.text()) else {
-                                    this.set_status_notice(
-                                        "Clipboard has no text to import",
-                                        Some(NOTICE_TTL),
-                                    );
-                                    cx.notify();
-                                    return;
-                                };
-                                let imported = toml::from_str::<NamedProfile>(&raw)
-                                    .ok()
-                                    .or_else(|| {
-                                        toml::from_str::<crate::engine::ControllerProfile>(&raw)
-                                            .ok()
-                                            .map(|settings| NamedProfile {
-                                                name: "Imported".to_owned(),
-                                                linked_exe: None,
-                                                settings,
-                                            })
-                                    });
-                                let Some(mut prof) = imported else {
-                                    this.set_status_notice(
-                                        "Clipboard is not valid DSMaster profile TOML",
-                                        Some(NOTICE_ERROR_TTL),
-                                    );
-                                    cx.notify();
-                                    return;
-                                };
-                                let base_name = if prof.name.trim().is_empty() {
-                                    "Imported".to_owned()
-                                } else {
-                                    prof.name.trim().to_owned()
-                                };
-                                let mut unique_name = base_name.clone();
-                                let mut suffix = 2usize;
-                                while this.config.profiles.iter().any(|p| p.name == unique_name) {
-                                    unique_name = format!("{base_name} ({suffix})");
-                                    suffix += 1;
-                                }
-                                prof.name = unique_name.clone();
-                                this.config.profiles.push(prof);
-                                this.config.active_profile = unique_name.clone();
-                                this.sync_picker_hsv();
-                                this.commit_config(cx);
-                                this.set_status_notice(
-                                    format!("Imported profile '{unique_name}'"),
-                                    Some(NOTICE_TTL),
-                                );
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        primary_cta_button(
-                            "prof-create-btn",
-                            plus_icon(14.0, ACCENT_FG),
-                            "New profile",
-                            true,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.create_profile(cx);
-                        })),
-                    ),
-            );
-
-        let mut grid = div().flex().flex_wrap().gap_4();
-        for (idx, p) in self.config.profiles.iter().enumerate() {
-            let active = p.name == self.config.active_profile;
-            let name_sel = p.name.clone();
-            let name_del = p.name.clone();
-            let name_link = p.name.clone();
-            let name_unlink = p.name.clone();
-            let name_dup = p.name.clone();
-            let name_rst = p.name.clone();
-            let prof_for_copy = p.clone();
-
-            let emu_tag = match p.settings.emulation {
-                EmulationMode::Xbox360 => "Xbox 360",
-                EmulationMode::DualShock4 => "DualShock 4",
-                EmulationMode::DualSense => "DualSense",
-                EmulationMode::None => "Passthrough",
-            };
-
-            let can_link = last_fg_exe.as_ref().filter(|exe| {
-                !p.linked_exe
-                    .as_deref()
-                    .is_some_and(|e| e.eq_ignore_ascii_case(exe))
-            });
-
-            let mut card = div()
-                .w(px(360.0))
-                .p_5()
-                .rounded(px(12.0))
-                .bg(color(SURFACE))
-                .border_1()
-                .border_color(color(if active { BORDER_STRONG } else { BORDER }))
-                .flex()
-                .flex_col()
-                .gap_4()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .min_w(px(0.0))
-                                .child(
-                                    div()
-                                        .size(px(36.0))
-                                        .rounded(px(8.0))
-                                        .bg(color(SURFACE_ALT))
-                                        .border_1()
-                                        .border_color(color(if active {
-                                            BORDER_STRONG
-                                        } else {
-                                            BORDER
-                                        }))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .flex_shrink_0()
-                                        .child(gamepad_icon(
-                                            16.0,
-                                            if active { TEXT } else { TEXT_MUTED },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(color(TEXT))
-                                        .whitespace_nowrap()
-                                        .child(p.name.clone()),
-                                ),
-                        )
-                        .child(if active {
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .flex_shrink_0()
-                                .child(check_icon(16.0, ACCENT))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(color(ACCENT))
-                                        .child("Active"),
-                                )
-                        } else {
-                            div().flex_shrink_0().child(
-                                subtle_button(
-                                    SharedString::from(format!("pc-activate-{idx}")),
-                                    "Activate",
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.config.active_profile = name_sel.clone();
-                                    this.sync_picker_hsv();
-                                    this.commit_config(cx);
-                                })),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.0))
-                                .bg(color(WELL_BG))
-                                .text_xs()
-                                .text_color(color(TEXT_SECONDARY))
-                                .child(emu_tag),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.0))
-                                .bg(color(WELL_BG))
-                                .text_xs()
-                                .text_color(color(TEXT_SECONDARY))
-                                .child(p.settings.left_stick.curve.label()),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.0))
-                                .bg(color(WELL_BG))
-                                .text_xs()
-                                .text_color(color(TEXT_SECONDARY))
-                                .child({
-                                    let n = p.settings.button_map.custom_count();
-                                    if n == 0 {
-                                        "Default buttons".to_owned()
-                                    } else {
-                                        format!("{n} remapped")
-                                    }
-                                }),
-                        ),
-                );
-
-            if let Some(exe) = &p.linked_exe {
-                card = card.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.0))
-                        .bg(color(WELL_BG))
-                        .border_1()
-                        .border_color(color(BORDER))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(color(SUCCESS))
-                                .child(exe.clone()),
-                        )
-                        .child(
-                            subtle_button(
-                                SharedString::from(format!("pc-unlink-{idx}")),
-                                "Unlink",
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.unlink_profile_app(&name_unlink, cx);
-                            })),
-                        ),
-                );
-            }
-
-            let mut actions_row = div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    subtle_button(SharedString::from(format!("pc-dup-{idx}")), "Duplicate")
-                        .flex_auto()
-                        .tooltip(text_tooltip("Duplicate profile"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let Some(src) = this
-                                .config
-                                .profiles
-                                .iter()
-                                .find(|pr| pr.name == name_dup)
-                                .cloned()
-                            else {
-                                return;
-                            };
-                            let mut n = 2usize;
-                            let mut cand = format!("{} ({n})", src.name);
-                            while this.config.profiles.iter().any(|pr| pr.name == cand) {
-                                n += 1;
-                                cand = format!("{} ({n})", src.name);
-                            }
-                            this.config.profiles.push(NamedProfile {
-                                name: cand.clone(),
-                                linked_exe: None,
-                                settings: src.settings,
-                            });
-                            this.config.active_profile = cand;
-                            this.sync_picker_hsv();
-                            this.commit_config(cx);
-                        })),
-                )
-                .child(
-                    subtle_button(SharedString::from(format!("pc-copy-{idx}")), "Copy TOML")
-                        .flex_auto()
-                        .tooltip(text_tooltip("Copy profile TOML to clipboard"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            match toml::to_string_pretty(&prof_for_copy) {
-                                Ok(text) => {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                    this.set_status_notice(
-                                        format!("Copied '{}' TOML to clipboard", prof_for_copy.name),
-                                        Some(NOTICE_TTL),
-                                    );
-                                }
-                                Err(e) => {
-                                    this.set_status_notice(
-                                        format!("Export failed: {e}"),
-                                        Some(NOTICE_ERROR_TTL),
-                                    );
-                                }
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    subtle_button(SharedString::from(format!("pc-rst-{idx}")), "Reset")
-                        .flex_auto()
-                        .tooltip(text_tooltip("Reset profile settings to defaults"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(pr) =
-                                this.config.profiles.iter_mut().find(|pr| pr.name == name_rst)
-                            {
-                                pr.settings = crate::engine::ControllerProfile::default();
-                            }
-                            this.sync_picker_hsv();
-                            this.commit_config(cx);
-                        })),
-                );
-            if total > 1 {
-                actions_row = actions_row.child(
-                    div()
-                        .id(SharedString::from(format!("pc-del-{idx}")))
-                        .size(px(32.0))
-                        .rounded(px(8.0))
-                        .bg(color(SURFACE_ALT))
-                        .border_1()
-                        .border_color(color(BORDER))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(color(DANGER_SURFACE))
-                                .border_color(color(DANGER_BORDER))
-                        })
-                        .tooltip(text_tooltip("Delete profile"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.delete_profile(&name_del, cx);
-                        }))
-                        .child(trash_icon(16.0, TEXT_SECONDARY)),
-                );
-            }
-
-            let mut footer = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .pt_3()
-                .border_t_1()
-                .border_color(color(BORDER))
-                .child(actions_row);
-
-            if let Some(exe) = can_link {
-                let exe_clone = exe.clone();
-                footer = footer.child(
-                    div()
-                        .id(SharedString::from(format!("pc-link-{idx}")))
-                        .w_full()
-                        .h(px(32.0))
-                        .px_3()
-                        .rounded(px(8.0))
-                        .bg(color(SURFACE_ALT))
-                        .border_1()
-                        .border_color(color(BORDER))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .text_size(px(13.0))
-                        .text_color(color(TEXT_SECONDARY))
-                        .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(color(SURFACE_HOVER))
-                                .border_color(color(BORDER_STRONG))
-                                .text_color(color(TEXT))
-                        })
-                        .tooltip(text_tooltip(format!("Auto-switch when {exe} is focused")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.link_profile_to_app(&name_link, exe_clone.clone(), cx);
-                        }))
-                        .child(link_icon(14.0, TEXT_SECONDARY))
-                        .child(
-                            div()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(format!("Link {exe}")),
-                        ),
-                );
-            }
-
-            grid = grid.child(card.child(footer));
-        }
-
-        let fg_banner = match last_fg_exe {
-            Some(exe) => status_inset_pill(
-                format!("Last detected foreground app: {exe}"),
-                self.config.auto_switch_profiles,
-            ),
-            None => status_info_pill(platform_text::FOREGROUND_APP_HINT),
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(header)
-            .child(fg_banner)
-            .child(grid)
-    }
-
     /// Page 7: Settings (app lifecycle, system drivers, and local config — zero duplicated controls)
     fn render_settings_page(&self, cx: &mut Context<Self>) -> Div {
         let bg_on = self.config.work_in_background;
@@ -8710,7 +8247,7 @@ impl Render for DsMasterView {
                 (anchor_y - MENU_EST_H - 6.0).max(8.0)
             };
 
-            let profile = self.config.active_settings();
+            let profile = self.config.settings_for(self.edit_mac());
             let current_preset = match side {
                 TriggerDropdown::Left => profile.left_trigger_preset,
                 TriggerDropdown::Right => profile.right_trigger_preset,
@@ -8784,7 +8321,7 @@ impl Render for DsMasterView {
                             })
                             .tooltip(text_tooltip(trigger_preset_desc(preset)))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let st = this.config.active_settings_mut();
+                                let st = this.config.settings_mut_for(this.edit_mac());
                                 st.override_triggers = true;
                                 match side {
                                     TriggerDropdown::Left => st.left_trigger_preset = preset,
@@ -8838,7 +8375,7 @@ impl Render for DsMasterView {
                 (anchor_y - MENU_EST_H - 6.0).max(8.0)
             };
 
-            let current_target = self.config.active_settings().turbo.target;
+            let current_target = self.config.settings_for(self.edit_mac()).turbo.target;
 
             let mut menu = div()
                 .id("mr-tb-dd-menu")
@@ -8894,7 +8431,7 @@ impl Render for DsMasterView {
                                     .text_color(color(TEXT))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.config.active_settings_mut().turbo.target = tgt;
+                                this.config.settings_mut_for(this.edit_mac()).turbo.target = tgt;
                                 this.open_turbo_dropdown = false;
                                 this.commit_config(cx);
                             }))

@@ -246,25 +246,6 @@ pub fn plus_icon(size: f32, col: u32) -> Div {
     })
 }
 
-pub fn link_icon(size: f32, col: u32) -> Div {
-    stroke_icon(size, col, ICON_STROKE, |b, xf| {
-        b.move_to(xf.pt(9.6, 7.0));
-        b.line_to(xf.pt(7.0, 7.0));
-        b.cubic_bezier_to(xf.pt(2.0, 12.0), xf.pt(4.2, 7.0), xf.pt(2.0, 9.2));
-        b.cubic_bezier_to(xf.pt(7.0, 17.0), xf.pt(2.0, 14.8), xf.pt(4.2, 17.0));
-        b.line_to(xf.pt(9.6, 17.0));
-
-        b.move_to(xf.pt(14.4, 7.0));
-        b.line_to(xf.pt(17.0, 7.0));
-        b.cubic_bezier_to(xf.pt(22.0, 12.0), xf.pt(19.8, 7.0), xf.pt(22.0, 9.2));
-        b.cubic_bezier_to(xf.pt(17.0, 17.0), xf.pt(22.0, 14.8), xf.pt(19.8, 17.0));
-        b.line_to(xf.pt(14.4, 17.0));
-
-        b.move_to(xf.pt(8.4, 12.0));
-        b.line_to(xf.pt(15.6, 12.0));
-    })
-}
-
 pub fn trash_icon(size: f32, col: u32) -> Div {
     stroke_icon(size, col, ICON_STROKE, |b, xf| {
         b.move_to(xf.pt(4.5, 7.0));
@@ -356,6 +337,22 @@ pub fn bolt_icon(size: f32, col: u32) -> Div {
         b.line_to(xf.pt(18.5, 10.5));
         b.line_to(xf.pt(12.5, 10.5));
         b.close();
+    })
+}
+
+/// Power symbol: an open ring with a bar through the gap.
+pub fn power_icon(size: f32, col: u32) -> Div {
+    stroke_icon(size, col, ICON_STROKE, |b, xf| {
+        let (cx, cy, r) = (12.0_f32, 13.0_f32, 7.5_f32);
+        let steps = 24;
+        for i in 0..=steps {
+            // From 50° right of straight up, clockwise round to 50° left of it.
+            let a = (-40.0 + 260.0 * i as f32 / steps as f32).to_radians();
+            let p = xf.pt(cx + r * a.cos(), cy + r * a.sin());
+            if i == 0 { b.move_to(p) } else { b.line_to(p) }
+        }
+        b.move_to(xf.pt(12.0, 3.5));
+        b.line_to(xf.pt(12.0, 11.5));
     })
 }
 
