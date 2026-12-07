@@ -97,6 +97,7 @@ pub(super) const RELEASE_ASSET: Option<ReleaseAssetSpec> = match CURRENT_ARCH {
 pub(super) const BINARY_NAME: &str = "dsmaster";
 /// The tarball's own checksum already covers the binary inside it; a separate `dsmaster`
 /// entry in `SHA256SUMS.txt` is verified when present.
+pub(super) const BINARY_HASH_ENTRY: Option<&str> = Some(BINARY_NAME);
 pub(super) const BINARY_HASH_REQUIRED: bool = false;
 
 pub(super) fn curl_command() -> Command {

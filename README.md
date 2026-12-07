@@ -28,10 +28,10 @@
 
 ### Windows
 
-- Windows 10 or Windows 11 (x64)
-- [Nefarius ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) driver for Xbox 360 and DualShock 4 emulation
-- [Nefarius HidHide](https://github.com/nefarius/HidHide/releases) driver (optional) for hiding the physical controller
-- [vadimgrn/usbip-win2](https://github.com/vadimgrn/usbip-win2/releases) (BSD-2-Clause, optional) for Virtual DualSense emulation. *Anti-cheat note:* Virtual USB/IP emulation is intended for single-player and native-DualSense PC titles; switch DSMaster to **Passthrough** mode (and avoid running `usbip-win2`) when playing competitive titles with strict kernel anti-cheat (e.g., FACEIT, Vanguard, Ricochet).
+- Windows 10 or Windows 11 (`x64` or `ARM64`)
+- [Nefarius ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) driver for Xbox 360 and DualShock 4 emulation (the unified installer supports both x64 and ARM64)
+- [Nefarius HidHide](https://github.com/nefarius/HidHide/releases) driver (optional) for hiding the physical controller. On Windows ARM64, HidHide requires a [manual ARM64 installation](https://docs.nefarius.at/projects/HidHide/Manual-installation-on-ARM64/).
+- [vadimgrn/usbip-win2](https://github.com/vadimgrn/usbip-win2/releases) (BSD-2-Clause, optional) for Virtual DualSense emulation (official `x64` and `arm64` installers). *Anti-cheat note:* Virtual USB/IP emulation is intended for single-player and native-DualSense PC titles; switch DSMaster to **Passthrough** mode (and avoid running `usbip-win2`) when playing competitive titles with strict kernel anti-cheat (e.g., FACEIT, Vanguard, Ricochet).
 
 ### Linux requirements
 
@@ -105,6 +105,8 @@ If DSMaster still shows Bluetooth after you plug in the USB cable, disconnect th
 ```powershell
 cargo build --release
 ```
+
+On Windows ARM64 (`aarch64-pc-windows-msvc`), also install LLVM (`clang`) and the MSVC ARM64 build tools (required by `ring` and `psm`), and ensure `fxc.exe` from the Windows 11 SDK is on `PATH` or set `GPUI_FXC_PATH`.
 
 ### Windows: MinGW / GNU (`x86_64-pc-windows-gnu`)
 

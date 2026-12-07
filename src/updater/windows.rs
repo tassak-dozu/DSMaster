@@ -4,7 +4,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -19,18 +19,83 @@ use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 use windows::core::PCWSTR;
 
 use super::{
-    PreparedUpdate, ReleaseAssetSpec, WAIT_PARENT_TIMEOUT_MS, WAIT_PID_ARG, WINDOWS_X64_ASSET,
-    check_release_url, old_binary_path, parse_wait_pid_from_args,
+    PreparedUpdate, ReleaseAssetSpec, WAIT_PARENT_TIMEOUT_MS, WAIT_PID_ARG, WINDOWS_ARM64_ASSET,
+    WINDOWS_X64_ASSET, check_release_url, old_binary_path, parse_wait_pid_from_args,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MIN_EXE_BYTES: u64 = 100 * 1024;
+const PE_SIGNATURE: &[u8; 4] = b"PE\0\0";
+const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeArch {
+    machine: u16,
+    label: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowsArchSpec {
+    asset: ReleaseAssetSpec,
+    pe: PeArch,
+    binary_hash_entry: Option<&'static str>,
+    binary_hash_required: bool,
+}
+
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+const ARCH_X64: WindowsArchSpec = WindowsArchSpec {
+    asset: WINDOWS_X64_ASSET,
+    pe: PeArch {
+        machine: IMAGE_FILE_MACHINE_AMD64,
+        label: "x64",
+    },
+    // Preserve the separate `dsmaster.exe` entry check on x64 (also required by v0.5.0 clients).
+    binary_hash_entry: Some("dsmaster.exe"),
+    binary_hash_required: true,
+};
+
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const ARCH_ARM64: WindowsArchSpec = WindowsArchSpec {
+    asset: WINDOWS_ARM64_ASSET,
+    pe: PeArch {
+        machine: IMAGE_FILE_MACHINE_ARM64,
+        label: "ARM64",
+    },
+    // The zip checksum covers `dsmaster.exe`; skip the legacy x64 `dsmaster.exe` line in SHA256SUMS.txt.
+    binary_hash_entry: None,
+    binary_hash_required: false,
+};
+
+const CURRENT_ARCH: Option<WindowsArchSpec> = {
+    #[cfg(target_arch = "x86_64")]
+    {
+        Some(ARCH_X64)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some(ARCH_ARM64)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        None
+    }
+};
 
 pub(super) const CURL_PROGRAM: &str = "curl.exe";
-pub(super) const RELEASE_ASSET: Option<ReleaseAssetSpec> = Some(WINDOWS_X64_ASSET);
+pub(super) const RELEASE_ASSET: Option<ReleaseAssetSpec> = match CURRENT_ARCH {
+    Some(spec) => Some(spec.asset),
+    None => None,
+};
 pub(super) const BINARY_NAME: &str = "dsmaster.exe";
-/// `SHA256SUMS.txt` must list `dsmaster.exe` itself, not just the zip.
-pub(super) const BINARY_HASH_REQUIRED: bool = true;
+pub(super) const BINARY_HASH_ENTRY: Option<&str> = match CURRENT_ARCH {
+    Some(spec) => spec.binary_hash_entry,
+    None => None,
+};
+pub(super) const BINARY_HASH_REQUIRED: bool = match CURRENT_ARCH {
+    Some(spec) => spec.binary_hash_required,
+    None => false,
+};
 
 /// `curl.exe` without a console window.
 pub(super) fn curl_command() -> Command {
@@ -95,16 +160,47 @@ fn locate_extracted_exe(extract_dir: &Path) -> Option<PathBuf> {
 }
 
 fn validate_exe_file(path: &Path) -> Result<(), String> {
+    let expected = CURRENT_ARCH
+        .ok_or_else(|| "Automatic updates are not available for this CPU architecture".to_owned())?
+        .pe;
+    validate_exe_file_for(path, expected)
+}
+
+fn validate_exe_file_for(path: &Path, expected: PeArch) -> Result<(), String> {
     let meta = fs::metadata(path).map_err(|e| format!("Staged binary unreadable: {e}"))?;
     if meta.len() < MIN_EXE_BYTES {
         return Err("Extracted dsmaster.exe is unexpectedly small".to_owned());
     }
     let mut f = File::open(path).map_err(|e| format!("Failed to open staged binary: {e}"))?;
-    let mut magic = [0u8; 2];
-    f.read_exact(&mut magic)
+    let mut dos_header = [0u8; 64];
+    f.read_exact(&mut dos_header)
         .map_err(|e| format!("Failed to read staged binary header: {e}"))?;
-    if &magic != b"MZ" {
+    if &dos_header[..2] != b"MZ" {
         return Err("Extracted dsmaster.exe is not a valid Windows executable".to_owned());
+    }
+    let pe_offset = u32::from_le_bytes([
+        dos_header[60],
+        dos_header[61],
+        dos_header[62],
+        dos_header[63],
+    ]) as u64;
+    if pe_offset < 64 || pe_offset.saturating_add(6) > meta.len() {
+        return Err("Extracted dsmaster.exe is not a valid Windows executable".to_owned());
+    }
+    f.seek(SeekFrom::Start(pe_offset))
+        .map_err(|e| format!("Failed to seek to PE header: {e}"))?;
+    let mut pe_header = [0u8; 6];
+    f.read_exact(&mut pe_header)
+        .map_err(|e| format!("Failed to read PE header: {e}"))?;
+    if &pe_header[..4] != PE_SIGNATURE {
+        return Err("Extracted dsmaster.exe is not a valid Windows executable".to_owned());
+    }
+    let machine = u16::from_le_bytes([pe_header[4], pe_header[5]]);
+    if machine != expected.machine {
+        return Err(format!(
+            "Extracted dsmaster.exe is not a Windows {} executable",
+            expected.label
+        ));
     }
     Ok(())
 }
@@ -323,6 +419,56 @@ fn wide_null(s: &OsStr) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_pe(machine: u16) -> Vec<u8> {
+        let mut bin = vec![0u8; MIN_EXE_BYTES as usize];
+        bin[..2].copy_from_slice(b"MZ");
+        let pe_offset: u32 = 0x80;
+        bin[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+        bin[0x80..0x84].copy_from_slice(PE_SIGNATURE);
+        bin[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        bin
+    }
+
+    #[test]
+    fn validates_pe_binaries_for_supported_arches() {
+        let base = std::env::temp_dir().join(format!("dsmaster-pe-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let x64_exe = base.join("x64.exe");
+        fs::write(&x64_exe, fake_pe(IMAGE_FILE_MACHINE_AMD64)).unwrap();
+        let arm64_exe = base.join("arm64.exe");
+        fs::write(&arm64_exe, fake_pe(IMAGE_FILE_MACHINE_ARM64)).unwrap();
+
+        assert!(validate_exe_file_for(&x64_exe, ARCH_X64.pe).is_ok());
+        assert!(
+            validate_exe_file_for(&arm64_exe, ARCH_X64.pe)
+                .unwrap_err()
+                .contains("x64")
+        );
+        assert!(validate_exe_file_for(&arm64_exe, ARCH_ARM64.pe).is_ok());
+        assert!(
+            validate_exe_file_for(&x64_exe, ARCH_ARM64.pe)
+                .unwrap_err()
+                .contains("ARM64")
+        );
+
+        let bad_sig = base.join("bad.exe");
+        let mut elf = fake_pe(IMAGE_FILE_MACHINE_AMD64);
+        elf[..4].copy_from_slice(b"\x7fELF");
+        fs::write(&bad_sig, elf).unwrap();
+        assert!(
+            validate_exe_file_for(&bad_sig, ARCH_X64.pe)
+                .unwrap_err()
+                .contains("not a valid")
+        );
+
+        if CURRENT_ARCH.is_some() {
+            assert!(validate_binary(&std::env::current_exe().unwrap()).is_ok());
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn swap_binary_in_place_replaces_and_rolls_back_on_error() {

@@ -11,12 +11,46 @@ permissions:
 
 jobs:
   release-windows:
-    name: Release (Windows x64)
-    runs-on: windows-latest
+    name: Release (Windows ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Configure Windows ARM64 build tools (Clang & fxc)
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            $clangDirs = @(
+              Get-Item "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\ARM64\bin" -ErrorAction SilentlyContinue
+              Get-Item "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin" -ErrorAction SilentlyContinue
+              Get-Item "C:\Program Files\LLVM\bin" -ErrorAction SilentlyContinue
+            ) | Where-Object { Test-Path (Join-Path $_.FullName "clang.exe") } | Select-Object -First 1
+            if ($clangDirs) {
+              $clangDirs.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } else {
+              choco install llvm -y --no-progress
+              "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+
+          $fxc = @(
+            Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\arm64\fxc.exe" -ErrorAction SilentlyContinue
+            Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue
+          ) | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($fxc) {
+            "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -35,6 +69,7 @@ jobs:
       - name: Package release archive, installer & partial checksums
         shell: pwsh
         run: |
+          $arch = "${{ matrix.arch }}"
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") {
             $env:GITHUB_REF_NAME
           } else {
@@ -55,7 +90,7 @@ jobs:
           Copy-Item "README.md" $stage -Force
           Copy-Item "LICENSE" $stage -Force
 
-          $zipName = "DSMaster-$tag-windows-x64.zip"
+          $zipName = "DSMaster-$tag-windows-$arch.zip"
           $zipPath = Join-Path "dist" $zipName
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
 
@@ -81,32 +116,37 @@ jobs:
 
           $exeAbs = (Resolve-Path "target\release\dsmaster.exe").Path
           $distAbs = (Resolve-Path "dist").Path
-          & $iscc "/DAppVersion=$appVersion" "/DAppTag=$tag" "/DExePath=$exeAbs" "/DOutputDir=$distAbs" "installer\dsmaster.iss"
+          & $iscc "/DAppVersion=$appVersion" "/DAppTag=$tag" "/DAppArch=$arch" "/DExePath=$exeAbs" "/DOutputDir=$distAbs" "installer\dsmaster.iss"
           if ($LASTEXITCODE -ne 0) {
             throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
           }
 
-          $setupName = "DSMaster-$tag-windows-x64-setup.exe"
+          $setupName = "DSMaster-$tag-windows-$arch-setup.exe"
           $setupPath = Join-Path "dist" $setupName
 
           $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $setupHash = (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $exeHash = (Get-FileHash "target\release\dsmaster.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          # Merged with the Linux checksums into SHA256SUMS.txt by the publish job.
-          @(
+          # Merged with the other platform checksums into SHA256SUMS.txt by the publish job.
+          # Keep the legacy unqualified `dsmaster.exe` entry only for x64 so v0.5.0 x64 clients
+          # keep self-updating without colliding with ARM64.
+          $sums = @(
             "$zipHash  $zipName"
             "$setupHash  $setupName"
-            "$exeHash  dsmaster.exe"
-          ) | Set-Content -Path (Join-Path "dist" "SHA256SUMS-windows.txt") -Encoding utf8
+          )
+          if ($arch -eq "x64") {
+            $exeHash = (Get-FileHash "target\release\dsmaster.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sums += "$exeHash  dsmaster.exe"
+          }
+          $sums | Set-Content -Path (Join-Path "dist" "SHA256SUMS-windows-$arch.txt") -Encoding utf8
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dsmaster-release-windows-x64
+          name: dsmaster-release-windows-${{ matrix.arch }}
           path: |
-            dist/DSMaster-*.zip
-            dist/DSMaster-*.exe
-            dist/SHA256SUMS-windows.txt
+            dist/DSMaster-*-windows-${{ matrix.arch }}.zip
+            dist/DSMaster-*-windows-${{ matrix.arch }}-setup.exe
+            dist/SHA256SUMS-windows-${{ matrix.arch }}.txt
 
   release-linux:
     name: Release (Linux ${{ matrix.arch }})

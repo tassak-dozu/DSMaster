@@ -208,7 +208,11 @@ platform_strings! {
     }
     /// Row description for the HidHide / evdev-grab backend.
     HIDHIDE_ROW_DESC {
-        windows: "Cloaks the physical DualSense to prevent double input",
+        windows: if cfg!(target_arch = "aarch64") {
+            "Cloaks the physical DualSense to prevent double input · manual ARM64 install (opens guide)"
+        } else {
+            "Cloaks the physical DualSense to prevent double input"
+        },
         linux: "Lets DSMaster read the DualSense and hide it from games to prevent double input",
     }
     /// Row title for the usbip-win2 / UHID backend.

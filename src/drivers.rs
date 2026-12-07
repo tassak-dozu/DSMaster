@@ -2,10 +2,12 @@
 //!
 //! DSMaster never bundles or silently installs third-party kernel drivers.
 //! When the user explicitly clicks **Install** in Settings, this module downloads
-//! the official signed x64 installer from the upstream GitHub release over HTTPS
-//! into `%TEMP%\DSMaster\installers` and launches it interactively through the
-//! Windows Shell (`ShellExecuteExW`) so Windows displays the vendor signature and
-//! standard UAC prompt.
+//! the official signed installer for this CPU architecture from the upstream GitHub
+//! release over HTTPS into `%TEMP%\DSMaster\installers` and launches it interactively
+//! through the Windows Shell (`ShellExecuteExW`) so Windows displays the vendor
+//! signature and standard UAC prompt. On Windows ARM64, HidHide has no graphical
+//! setup wizard yet, so clicking **Install** opens Nefarius's official ARM64 manual
+//! installation guide in the browser.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -19,12 +21,36 @@ use std::thread;
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
-use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::Win32::UI::Shell::{
+    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MIN_INSTALLER_BYTES: u64 = 100 * 1024;
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const HIDHIDE_ARM64_GUIDE_URL: &str =
+    "https://docs.nefarius.at/projects/HidHide/Manual-installation-on-ARM64/";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WinDriverArch {
+    X64,
+    Arm64,
+}
+
+impl WinDriverArch {
+    const fn current() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self::Arm64
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self::X64
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverKind {
@@ -51,32 +77,53 @@ impl DriverKind {
     }
 
     pub fn fallback_installer(self) -> (&'static str, &'static str) {
-        match self {
-            Self::VigemBus => (
+        self.fallback_installer_for(WinDriverArch::current())
+    }
+
+    fn fallback_installer_for(self, arch: WinDriverArch) -> (&'static str, &'static str) {
+        match (self, arch) {
+            (Self::VigemBus, _) => (
                 "ViGEmBus_1.22.0_x64_x86_arm64.exe",
                 "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe",
             ),
-            Self::HidHide => (
+            (Self::HidHide, _) => (
                 "HidHide_1.5.230_x64.exe",
                 "https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe",
             ),
-            Self::UsbipWin2 => (
+            (Self::UsbipWin2, WinDriverArch::X64) => (
                 "USBip-0.9.8.1-x64.exe",
                 "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe",
+            ),
+            (Self::UsbipWin2, WinDriverArch::Arm64) => (
+                "USBip-0.9.8.1-arm64.exe",
+                "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-arm64.exe",
             ),
         }
     }
 
-    fn matches_x64_asset(self, filename: &str) -> bool {
+    fn matches_asset_for(self, filename: &str, arch: WinDriverArch) -> bool {
         let lower = filename.to_ascii_lowercase();
         if !(lower.ends_with(".exe") || lower.ends_with(".msi")) {
             return false;
         }
-        match self {
-            Self::VigemBus => lower.contains("vigembus") && lower.contains("x64"),
-            Self::HidHide => lower.contains("hidhide") && lower.contains("x64"),
-            Self::UsbipWin2 => {
+        match (self, arch) {
+            (Self::VigemBus, WinDriverArch::X64) => {
+                lower.contains("vigembus") && lower.contains("x64")
+            }
+            (Self::VigemBus, WinDriverArch::Arm64) => {
+                lower.contains("vigembus") && lower.contains("arm64")
+            }
+            (Self::HidHide, WinDriverArch::X64) => {
+                lower.contains("hidhide") && lower.contains("x64")
+            }
+            (Self::HidHide, WinDriverArch::Arm64) => {
+                lower.contains("hidhide") && lower.contains("arm64")
+            }
+            (Self::UsbipWin2, WinDriverArch::X64) => {
                 lower.contains("usbip") && lower.contains("x64") && !lower.contains("arm64")
+            }
+            (Self::UsbipWin2, WinDriverArch::Arm64) => {
+                lower.contains("usbip") && lower.contains("arm64")
             }
         }
     }
@@ -118,6 +165,12 @@ fn run_driver_install(
     kind: DriverKind,
     phase: &Arc<Mutex<DriverInstallPhase>>,
 ) -> Result<(), String> {
+    if kind == DriverKind::HidHide && WinDriverArch::current() == WinDriverArch::Arm64 {
+        *phase.lock() = DriverInstallPhase::RunningInstaller;
+        open_url(HIDHIDE_ARM64_GUIDE_URL)?;
+        return Ok(());
+    }
+
     let (filename, url) = resolve_installer_url(kind);
     let dest = installer_download_path(&filename)?;
     download_file(&url, &dest)?;
@@ -125,6 +178,27 @@ fn run_driver_install(
 
     *phase.lock() = DriverInstallPhase::RunningInstaller;
     launch_and_wait_installer(&dest)?;
+    Ok(())
+}
+
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn open_url(url: &str) -> Result<(), String> {
+    let verb = wide_null(OsStr::new("open"));
+    let target = wide_null(OsStr::new(url));
+    // SAFETY: `verb` and `target` are valid NUL-terminated UTF-16 strings.
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        return Err("Failed to open driver installation guide in browser".to_owned());
+    }
     Ok(())
 }
 
@@ -161,6 +235,14 @@ fn resolve_installer_url(kind: DriverKind) -> (String, String) {
 /// Lightweight scanner for `"browser_download_url": "https://..."` inside a GitHub release JSON
 /// without pulling in an HTTP or JSON crate dependency.
 pub fn extract_release_asset_url(json: &str, kind: DriverKind) -> Option<(String, String)> {
+    extract_release_asset_url_for(json, kind, WinDriverArch::current())
+}
+
+fn extract_release_asset_url_for(
+    json: &str,
+    kind: DriverKind,
+    arch: WinDriverArch,
+) -> Option<(String, String)> {
     const NEEDLE: &str = "\"browser_download_url\"";
     let mut rest = json;
     while let Some(pos) = rest.find(NEEDLE) {
@@ -179,7 +261,7 @@ pub fn extract_release_asset_url(json: &str, kind: DriverKind) -> Option<(String
             continue;
         }
         let filename = url.rsplit('/').next()?;
-        if kind.matches_x64_asset(filename) {
+        if kind.matches_asset_for(filename, arch) {
             return Some((sanitize_filename(filename), url.to_owned()));
         }
     }
@@ -287,7 +369,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_x64_asset_and_skips_arm64_for_usbip() {
+    fn extracts_x64_and_arm64_assets_for_usbip() {
         let json = r#"{
             "tag_name": "v.0.9.8.1",
             "assets": [
@@ -295,20 +377,38 @@ mod tests {
                 {"name": "USBip-0.9.8.1-x64.exe", "browser_download_url": "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe"}
             ]
         }"#;
-        let (name, url) = extract_release_asset_url(json, DriverKind::UsbipWin2).unwrap();
-        assert_eq!(name, "USBip-0.9.8.1-x64.exe");
-        assert!(url.ends_with("USBip-0.9.8.1-x64.exe"));
+        let (x64_name, x64_url) =
+            extract_release_asset_url_for(json, DriverKind::UsbipWin2, WinDriverArch::X64).unwrap();
+        assert_eq!(x64_name, "USBip-0.9.8.1-x64.exe");
+        assert!(x64_url.ends_with("USBip-0.9.8.1-x64.exe"));
+
+        let (arm_name, arm_url) =
+            extract_release_asset_url_for(json, DriverKind::UsbipWin2, WinDriverArch::Arm64)
+                .unwrap();
+        assert_eq!(arm_name, "USBip-0.9.8.1-arm64.exe");
+        assert!(arm_url.ends_with("USBip-0.9.8.1-arm64.exe"));
     }
 
     #[test]
     fn extracts_vigem_and_hidhide_assets() {
         let vigem = r#"{"assets":[{"browser_download_url":"https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe"}]}"#;
-        let (vname, _) = extract_release_asset_url(vigem, DriverKind::VigemBus).unwrap();
-        assert_eq!(vname, "ViGEmBus_1.22.0_x64_x86_arm64.exe");
+        let (vname_x64, _) =
+            extract_release_asset_url_for(vigem, DriverKind::VigemBus, WinDriverArch::X64).unwrap();
+        assert_eq!(vname_x64, "ViGEmBus_1.22.0_x64_x86_arm64.exe");
+        let (vname_arm, _) =
+            extract_release_asset_url_for(vigem, DriverKind::VigemBus, WinDriverArch::Arm64)
+                .unwrap();
+        assert_eq!(vname_arm, "ViGEmBus_1.22.0_x64_x86_arm64.exe");
 
         let hidhide = r#"{"assets":[{"browser_download_url":"https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe"}]}"#;
-        let (hname, _) = extract_release_asset_url(hidhide, DriverKind::HidHide).unwrap();
+        let (hname, _) =
+            extract_release_asset_url_for(hidhide, DriverKind::HidHide, WinDriverArch::X64)
+                .unwrap();
         assert_eq!(hname, "HidHide_1.5.230_x64.exe");
+        assert!(
+            extract_release_asset_url_for(hidhide, DriverKind::HidHide, WinDriverArch::Arm64)
+                .is_none()
+        );
     }
 
     #[test]

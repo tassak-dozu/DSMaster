@@ -10,6 +10,9 @@
 #ifndef AppTag
   #define AppTag "v" + AppVersion
 #endif
+#ifndef AppArch
+  #define AppArch "x64"
+#endif
 #ifndef ExePath
   #define ExePath "..\target\release\dsmaster.exe"
 #endif
@@ -30,11 +33,16 @@ DefaultDirName={autopf}\DSMaster
 DisableDirPage=no
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
+#if AppArch == "arm64"
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+#else
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 PrivilegesRequired=admin
 OutputDir={#OutputDir}
-OutputBaseFilename=DSMaster-{#AppTag}-windows-x64-setup
+OutputBaseFilename=DSMaster-{#AppTag}-windows-{#AppArch}-setup
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\dsmaster.exe
 UninstallDisplayName=DSMaster

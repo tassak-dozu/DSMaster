@@ -48,10 +48,17 @@ impl ReleaseAssetSpec {
 }
 
 /// `DSMaster-<tag>-windows-x64.zip` (also exercised by the tests on every platform).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 const WINDOWS_X64_ASSET: ReleaseAssetSpec = ReleaseAssetSpec {
     suffix: "-windows-x64.zip",
     missing_message: "Release is missing the Windows x64 zip asset",
+};
+
+/// `DSMaster-<tag>-windows-arm64.zip` (also exercised by the tests on every platform).
+#[cfg_attr(not(all(windows, target_arch = "aarch64")), allow(dead_code))]
+const WINDOWS_ARM64_ASSET: ReleaseAssetSpec = ReleaseAssetSpec {
+    suffix: "-windows-arm64.zip",
+    missing_message: "Release is missing the Windows ARM64 zip asset",
 };
 
 /// `DSMaster-<tag>-linux-x86_64.tar.gz` (also exercised by the tests on every platform).
@@ -528,14 +535,14 @@ fn verify_and_stage(
 
     let expected_zip_hash = find_expected_sha256(&sums_text, &release.zip_name)
         .ok_or_else(|| format!("SHA256SUMS.txt has no entry for {}", release.zip_name))?;
-    let expected_exe_hash = match find_expected_sha256(&sums_text, platform::BINARY_NAME) {
-        Some(hash) => Some(hash),
-        None if platform::BINARY_HASH_REQUIRED => {
-            return Err(format!(
-                "SHA256SUMS.txt has no entry for {}",
-                platform::BINARY_NAME
-            ));
-        }
+    let expected_exe_hash = match platform::BINARY_HASH_ENTRY {
+        Some(entry) => match find_expected_sha256(&sums_text, entry) {
+            Some(hash) => Some(hash),
+            None if platform::BINARY_HASH_REQUIRED => {
+                return Err(format!("SHA256SUMS.txt has no entry for {entry}"));
+            }
+            None => None,
+        },
         None => None,
     };
 
@@ -977,13 +984,22 @@ mod tests {
             "assets": [
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-windows-x64-setup.exe"},
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-windows-x64.zip"},
+                {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-windows-arm64-setup.exe"},
+                {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-windows-arm64.zip"},
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-linux-x86_64.tar.gz"},
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-linux-aarch64.tar.gz"},
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/SHA256SUMS.txt"}
             ]
         }"#;
-        let win = parse_release_json_for(json, &WINDOWS_X64_ASSET).unwrap();
-        assert_eq!(win.zip_name, "DSMaster-v0.5.0-windows-x64.zip");
+        let win_x64 = parse_release_json_for(json, &WINDOWS_X64_ASSET).unwrap();
+        assert_eq!(win_x64.zip_name, "DSMaster-v0.5.0-windows-x64.zip");
+        let win_arm64 = parse_release_json_for(json, &WINDOWS_ARM64_ASSET).unwrap();
+        assert_eq!(win_arm64.zip_name, "DSMaster-v0.5.0-windows-arm64.zip");
+        assert!(
+            win_arm64
+                .zip_url
+                .ends_with("/v0.5.0/DSMaster-v0.5.0-windows-arm64.zip")
+        );
         let linux_x86_64 = parse_release_json_for(json, &LINUX_X86_64_ASSET).unwrap();
         assert_eq!(linux_x86_64.zip_name, "DSMaster-v0.5.0-linux-x86_64.tar.gz");
         assert!(
@@ -1014,6 +1030,11 @@ mod tests {
             );
         }
 
+        let no_win_arm64 = json.replace("DSMaster-v0.5.0-windows-arm64.zip", "notes.txt");
+        assert_eq!(
+            parse_release_json_for(&no_win_arm64, &WINDOWS_ARM64_ASSET),
+            Err("Release is missing the Windows ARM64 zip asset".to_owned())
+        );
         let no_x86_64 = json.replace("DSMaster-v0.5.0-linux-x86_64.tar.gz", "notes.txt");
         assert_eq!(
             parse_release_json_for(&no_x86_64, &LINUX_X86_64_ASSET),
@@ -1036,8 +1057,12 @@ mod tests {
     fn asset_specs_match_expected_names() {
         assert!(WINDOWS_X64_ASSET.matches("dsmaster-v1.2.3-windows-x64.zip"));
         assert!(!WINDOWS_X64_ASSET.matches("dsmaster-v1.2.3-windows-x64-setup.exe"));
+        assert!(!WINDOWS_X64_ASSET.matches("dsmaster-v1.2.3-windows-arm64.zip"));
         assert!(!WINDOWS_X64_ASSET.matches("dsmaster-v1.2.3-linux-x86_64.tar.gz"));
         assert!(!WINDOWS_X64_ASSET.matches("dsmaster-v1.2.3-linux-aarch64.tar.gz"));
+        assert!(WINDOWS_ARM64_ASSET.matches("dsmaster-v1.2.3-windows-arm64.zip"));
+        assert!(!WINDOWS_ARM64_ASSET.matches("dsmaster-v1.2.3-windows-arm64-setup.exe"));
+        assert!(!WINDOWS_ARM64_ASSET.matches("dsmaster-v1.2.3-windows-x64.zip"));
         assert!(LINUX_X86_64_ASSET.matches("dsmaster-v1.2.3-linux-x86_64.tar.gz"));
         assert!(!LINUX_X86_64_ASSET.matches("dsmaster-v1.2.3-linux-aarch64.tar.gz"));
         assert!(!LINUX_X86_64_ASSET.matches("other-v1.2.3-linux-x86_64.tar.gz"));
