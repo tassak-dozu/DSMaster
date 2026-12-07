@@ -12,10 +12,10 @@ use gpui::{
 
 use super::icons::{check_icon, close_x_icon, gamepad_icon, plus_icon, trash_icon};
 use super::theme::{
-    ACCENT, ACCENT_FG, BORDER, BORDER_STRONG, DANGER, DANGER_BORDER, DANGER_SURFACE, SURFACE,
-    SURFACE_ALT, SURFACE_HOVER, TEXT, TEXT_MUTED, TEXT_SECONDARY, WARN, WELL_BG, color,
+    BORDER, BORDER_STRONG, DANGER, DANGER_BORDER, SURFACE, SURFACE_ALT, SURFACE_HOVER, TEXT,
+    TEXT_MUTED, TEXT_SECONDARY, WARN, WELL_BG, color,
 };
-use super::widgets::{primary_cta_button, subtle_button, text_tooltip, toggle_switch};
+use super::widgets::{subtle_button, text_tooltip, toggle_switch};
 use super::{DsMasterView, NOTICE_ERROR_TTL, NOTICE_TTL};
 use crate::emu::EmulationMode;
 use crate::engine::profiles_store::NamedProfile;
@@ -327,16 +327,30 @@ impl DsMasterView {
                             })),
                     )
                     .child(
-                        primary_cta_button(
-                            "prof-create-btn",
-                            plus_icon(14.0, ACCENT_FG),
-                            "New profile",
-                            true,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.create_profile(cx);
-                            this.profile_view = None;
-                        })),
+                        // The page's one primary action: a raised graphite step above its neighbours.
+                        div()
+                            .id("prof-create-btn")
+                            .h(px(36.0))
+                            .px_3p5()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .rounded(px(8.0))
+                            .bg(color(0x3A3E47))
+                            .border_1()
+                            .border_color(color(0x4A505C))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(TEXT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(0x444955)).border_color(color(0x565D6A)))
+                            .child(plus_icon(12.0, TEXT))
+                            .child("New profile")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.create_profile(cx);
+                                this.profile_view = None;
+                            })),
                     ),
             )
     }
@@ -379,6 +393,7 @@ impl DsMasterView {
                     .when(!selected, |d| d.hover(|s| s.bg(color(WELL_BG))))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.profile_view = Some(pick.clone());
+                        this.confirm_delete = None;
                         this.game_picker = None;
                         cx.notify();
                     }))
@@ -412,8 +427,7 @@ impl DsMasterView {
                             div()
                                 .flex_shrink_0()
                                 .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(color(ACCENT))
+                                .text_color(color(TEXT_MUTED))
                                 .child("Active"),
                         )
                     }),
@@ -490,12 +504,20 @@ impl DsMasterView {
                         .h(px(32.0))
                         .flex()
                         .items_center()
-                        .gap_1()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color(ACCENT))
-                        .child(check_icon(14.0, ACCENT))
-                        .child("Active")
+                        .child(
+                            div()
+                                .h(px(24.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.0))
+                                .bg(color(WELL_BG))
+                                .border_1()
+                                .border_color(color(BORDER))
+                                .text_size(px(12.0))
+                                .text_color(color(TEXT_SECONDARY))
+                                .child("Active"),
+                        )
                 } else {
                     div().flex_shrink_0().child(
                         subtle_button("prof-activate", "Activate").on_click(cx.listener(
@@ -552,8 +574,7 @@ impl DsMasterView {
                             .gap_1()
                             .pr_1()
                             .text_size(px(13.0))
-                            .text_color(color(ACCENT))
-                            .child(check_icon(13.0, ACCENT))
+                            .text_color(color(TEXT))
                             .child("Pinned"),
                     )
                     .child(
@@ -589,10 +610,9 @@ impl DsMasterView {
                         .items_center()
                         .rounded(px(6.0))
                         .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color(ACCENT))
+                        .text_color(color(TEXT))
                         .cursor_pointer()
-                        .hover(|s| s.bg(color(SURFACE_HOVER)))
+                        .hover(|s| s.bg(color(SURFACE_HOVER)).text_color(color(TEXT)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_controller_profile(mac, Some(pick.clone()));
                             this.commit_config(cx);
@@ -671,10 +691,9 @@ impl DsMasterView {
             .gap_1p5()
             .rounded(px(6.0))
             .text_size(px(13.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(color(if open { TEXT_SECONDARY } else { ACCENT }))
+            .text_color(color(TEXT))
             .cursor_pointer()
-            .hover(|s| s.bg(color(SURFACE_HOVER)))
+            .hover(|s| s.bg(color(SURFACE_HOVER)).text_color(color(TEXT)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.game_picker = match this.game_picker {
                     Some(_) => None,
@@ -684,7 +703,7 @@ impl DsMasterView {
                 };
                 cx.notify();
             }))
-            .when(!open, |d| d.child(plus_icon(11.0, ACCENT)))
+            .when(!open, |d| d.child(plus_icon(11.0, TEXT_SECONDARY)))
             .child(if open { "Done" } else { "Add game" });
         let mut section = div().flex().flex_col().gap_3().child(
             div()
@@ -922,6 +941,7 @@ impl DsMasterView {
     }
 
     fn render_profile_actions(&self, name: &str, cx: &mut Context<Self>) -> Div {
+        let ask = name.to_owned();
         let (dup, copy, reset, del) = (
             name.to_owned(),
             name.to_owned(),
@@ -954,32 +974,87 @@ impl DsMasterView {
                         this.reset_profile(&reset, cx);
                     })),
             );
-        if self.config.profiles.len() > 1 {
-            row = row.child(div().flex_1()).child(
+        if self.config.profiles.len() <= 1 {
+            return row;
+        }
+        row = row.child(div().flex_1());
+        if self.confirm_delete.as_deref() == Some(name) {
+            // Second step: say what goes, then a solid red Delete next to Cancel.
+            return row.child(enter(
                 div()
-                    .id("prof-del")
-                    .h(px(32.0))
-                    .px_3()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .rounded(px(8.0))
-                    .text_size(px(13.0))
-                    .text_color(color(DANGER))
-                    .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(color(DANGER_SURFACE))
-                            .border_color(color(DANGER_BORDER))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.delete_profile(&del, cx);
-                        this.profile_view = None;
-                        this.game_picker = None;
-                    }))
-                    .child(trash_icon(14.0, DANGER))
-                    .child("Delete"),
-            );
+                    .child(
+                        div()
+                            .pr_1()
+                            .text_size(px(13.0))
+                            .text_color(color(TEXT_SECONDARY))
+                            .child(format!("Delete “{name}”? This can't be undone.")),
+                    )
+                    .child(
+                        subtle_button("prof-del-cancel", "Cancel").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.confirm_delete = None;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        div()
+                            .id("prof-del-confirm")
+                            .h(px(32.0))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .rounded(px(8.0))
+                            .bg(color(0x8E2F35))
+                            .border_1()
+                            .border_color(color(0xA8393F))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(TEXT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(0xA0353C)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm_delete = None;
+                                this.delete_profile(&del, cx);
+                                this.profile_view = None;
+                                this.game_picker = None;
+                            }))
+                            .child(trash_icon(13.0, TEXT))
+                            .child("Delete"),
+                    ),
+                format!("prof-del-ask-{name}"),
+                160,
+                0.0,
+            ));
         }
-        row
+        row.child(
+            div()
+                .id("prof-del")
+                .h(px(32.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .flex_shrink_0()
+                .rounded(px(8.0))
+                .bg(color(SURFACE_ALT))
+                .border_1()
+                .border_color(color(DANGER_BORDER))
+                .text_size(px(13.0))
+                .text_color(color(DANGER))
+                .cursor_pointer()
+                .hover(|s| s.bg(color(0x3A2427)).border_color(color(0x6A3A3F)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.confirm_delete = Some(ask.clone());
+                    cx.notify();
+                }))
+                .child(trash_icon(13.0, DANGER))
+                .child("Delete"),
+        )
     }
 }

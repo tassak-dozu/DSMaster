@@ -246,41 +246,6 @@ pub fn plus_icon(size: f32, col: u32) -> Div {
     })
 }
 
-pub fn trash_icon(size: f32, col: u32) -> Div {
-    stroke_icon(size, col, ICON_STROKE, |b, xf| {
-        b.move_to(xf.pt(4.5, 7.0));
-        b.line_to(xf.pt(19.5, 7.0));
-        b.move_to(xf.pt(9.0, 7.0));
-        b.line_to(xf.pt(9.5, 4.5));
-        b.line_to(xf.pt(14.5, 4.5));
-        b.line_to(xf.pt(15.0, 7.0));
-        b.move_to(xf.pt(6.5, 7.0));
-        b.line_to(xf.pt(7.5, 19.5));
-        b.line_to(xf.pt(16.5, 19.5));
-        b.line_to(xf.pt(17.5, 7.0));
-        b.move_to(xf.pt(10.2, 10.5));
-        b.line_to(xf.pt(10.2, 16.0));
-        b.move_to(xf.pt(13.8, 10.5));
-        b.line_to(xf.pt(13.8, 16.0));
-    })
-}
-
-pub fn swap_icon(size: f32, col: u32) -> Div {
-    stroke_icon(size, col, ICON_STROKE, |b, xf| {
-        b.move_to(xf.pt(5.0, 8.5));
-        b.line_to(xf.pt(19.0, 8.5));
-        b.move_to(xf.pt(15.5, 5.2));
-        b.line_to(xf.pt(19.0, 8.5));
-        b.line_to(xf.pt(15.5, 11.8));
-
-        b.move_to(xf.pt(19.0, 15.5));
-        b.line_to(xf.pt(5.0, 15.5));
-        b.move_to(xf.pt(8.5, 12.2));
-        b.line_to(xf.pt(5.0, 15.5));
-        b.line_to(xf.pt(8.5, 18.8));
-    })
-}
-
 pub fn info_icon(size: f32, col: u32) -> Div {
     stroke_icon(size, col, ICON_STROKE, |b, xf| {
         add_circle(b, xf, 12.0, 12.0, 8.5);
@@ -325,6 +290,25 @@ pub fn speaker_icon(size: f32, col: u32) -> Div {
         b.cubic_bezier_to(xf.pt(16.5, 15.0), xf.pt(18.5, 10.5), xf.pt(18.5, 13.5));
         b.move_to(xf.pt(19.0, 6.5));
         b.cubic_bezier_to(xf.pt(19.0, 17.5), xf.pt(21.8, 9.0), xf.pt(21.8, 15.0));
+    })
+}
+
+pub fn trash_icon(size: f32, col: u32) -> Div {
+    stroke_icon(size, col, ICON_STROKE, |b, xf| {
+        b.move_to(xf.pt(4.5, 7.0));
+        b.line_to(xf.pt(19.5, 7.0));
+        b.move_to(xf.pt(9.0, 7.0));
+        b.line_to(xf.pt(9.5, 4.5));
+        b.line_to(xf.pt(14.5, 4.5));
+        b.line_to(xf.pt(15.0, 7.0));
+        b.move_to(xf.pt(6.5, 7.0));
+        b.line_to(xf.pt(7.5, 19.5));
+        b.line_to(xf.pt(16.5, 19.5));
+        b.line_to(xf.pt(17.5, 7.0));
+        b.move_to(xf.pt(10.2, 10.5));
+        b.line_to(xf.pt(10.2, 16.0));
+        b.move_to(xf.pt(13.8, 10.5));
+        b.line_to(xf.pt(13.8, 16.0));
     })
 }
 

@@ -29,12 +29,13 @@ const NOTICE_ERROR_TTL: Duration = Duration::from_secs(7);
 use gpui::{
     Bounds, ClipboardItem, Context, RenderImage, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, ScrollHandle, SharedString, Subscription,
-    Task, Window, WindowControlArea, canvas, div, point, prelude::*, px, relative,
+    Task, Window, WindowControlArea, canvas, deferred, div, ease_out_quint, point, prelude::*, px,
+    relative, Animation, AnimationExt,
 };
 
 use self::controller_view::{ControllerPreviewState, HighlightZone, virtual_dualsense};
 use self::icons::{
-    check_icon, gamepad_icon, swap_icon, win_close_icon, win_max_icon, win_min_icon,
+    check_icon, chevron_down_icon, gamepad_icon, win_close_icon, win_max_icon, win_min_icon,
 };
 use self::stage_transition::{
     FLAT_CAPTION_GAP, FLAT_CAPTION_H, FLAT_STAGE_COMPACT_H, FLAT_STAGE_H, StageFrame, StageKind,
@@ -143,6 +144,27 @@ fn override_toggle_with_label(enabled: bool, switch: impl IntoElement) -> Div {
         );
     }
     row.child(switch)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Drivers,
+    Integrations,
+    Updates,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 4] = [Self::General, Self::Drivers, Self::Integrations, Self::Updates];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Drivers => "Drivers",
+            Self::Integrations => "Integrations",
+            Self::Updates => "Updates & data",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +280,7 @@ enum ActiveSlider {
     BtHapticsGain,
     BtMicGain,
     PopupVolume,
+    BtIdleMinutes,
 }
 
 impl ActiveSlider {
@@ -291,9 +314,13 @@ impl ActiveSlider {
             Self::BtHapticsGain => 24,
             Self::BtMicGain => 25,
             Self::PopupVolume => 26,
+            Self::BtIdleMinutes => 27,
         }
     }
 }
+
+/// Longest Bluetooth idle timeout the slider offers (0 = off).
+const BT_IDLE_MAX_MINS: u16 = 60;
 
 const HAIR_TRIGGER_STEPS: [(&str, u8); 4] =
     [("Full", 255), ("75%", 190), ("50%", 128), ("25%", 64)];
@@ -412,6 +439,13 @@ pub struct DsMasterView {
     profile_view: Option<String>,
     /// Open game picker on the Profiles page.
     game_picker: Option<profiles_page::GamePicker>,
+    /// Profile whose Delete was clicked once and now asks to confirm.
+    confirm_delete: Option<String>,
+    /// Top bar profile menu: open, and when it last closed (its outside-click is also
+    /// the trigger's click, which must not reopen it).
+    topbar_profiles_open: bool,
+    settings_tab: SettingsTab,
+    topbar_profiles_closed_at: Option<Instant>,
     /// App icons by executable name (`None`: no icon available).
     app_icons: RefCell<HashMap<String, Option<Arc<RenderImage>>>>,
     recording_hotkey: Option<HotkeyRecordTarget>,
@@ -526,6 +560,10 @@ impl DsMasterView {
             selected_remap_src: None,
             profile_view: None,
             game_picker: None,
+            confirm_delete: None,
+            topbar_profiles_open: false,
+            settings_tab: SettingsTab::General,
+            topbar_profiles_closed_at: None,
             app_icons: RefCell::default(),
             recording_hotkey: None,
             macro_step_delay_ms: 50,
@@ -2016,6 +2054,10 @@ impl DsMasterView {
                 let pct = (t * 100.0).round().clamp(0.0, 100.0) as u8;
                 self.config.popup_volume_percent = pct;
             }
+            ActiveSlider::BtIdleMinutes => {
+                self.config.bt_idle_disconnect_mins =
+                    (t * BT_IDLE_MAX_MINS as f32).round() as u16;
+            }
             ActiveSlider::LightbarBrightness => {
                 let val = ((t * 100.0).round() / 100.0).clamp(0.0, 1.0);
                 let s = self.config.settings_mut_for(self.edit_mac());
@@ -2157,23 +2199,6 @@ impl DsMasterView {
             }
         }
         self.sync_picker_hsv();
-        self.commit_config(cx);
-    }
-
-    fn cycle_next_profile(&mut self, cx: &mut Context<Self>) {
-        let len = self.config.profiles.len();
-        if len <= 1 {
-            return;
-        }
-        let mac = self.edit_mac();
-        let cur = self
-            .config
-            .profiles
-            .iter()
-            .position(|p| p.name == self.config.profile_name_for(mac))
-            .unwrap_or(0);
-        let next = self.config.profiles[(cur + 1) % len].name.clone();
-        self.set_controller_profile(mac, Some(next));
         self.commit_config(cx);
     }
 
@@ -2444,6 +2469,86 @@ impl DsMasterView {
     }
 
     /// Top profile & emulation bar (flat surface, quiet segmented tray, single primary CTA)
+    fn close_topbar_profiles(&mut self, cx: &mut Context<Self>) {
+        if self.topbar_profiles_open {
+            self.topbar_profiles_open = false;
+            self.topbar_profiles_closed_at = Some(Instant::now());
+            cx.notify();
+        }
+    }
+
+    /// The top bar's profile menu: every profile (checked: the selected controller's), then
+    /// a way to the Profiles page.
+    fn render_topbar_profile_menu(&self, current: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let item = |id: (&'static str, usize)| {
+            div()
+                .id(id)
+                .flex_shrink_0()
+                .h(px(32.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .rounded(px(6.0))
+                .text_size(px(13.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(color(SURFACE_HOVER)).text_color(color(TEXT)))
+        };
+        let mut list = div()
+            .id("topbar-profile-list")
+            .flex()
+            .flex_col()
+            .max_h(px(260.0))
+            .overflow_y_scroll();
+        for (i, p) in self.config.profiles.iter().enumerate() {
+            let selected = p.name == current;
+            let pick = p.name.clone();
+            list = list.child(
+                item(("topbar-profile-item", i))
+                    .text_color(color(if selected { TEXT } else { TEXT_SECONDARY }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_controller_profile(this.edit_mac(), Some(pick.clone()));
+                        this.close_topbar_profiles(cx);
+                        this.commit_config(cx);
+                    }))
+                    .child(div().whitespace_nowrap().child(p.name.clone()))
+                    .when(selected, |d| d.child(check_icon(14.0, ACCENT))),
+            );
+        }
+        deferred(
+            div()
+                .occlude()
+                .absolute()
+                .left_0()
+                .min_w(px(220.0))
+                .p_1()
+                .rounded(px(8.0))
+                .bg(color(RAIL_BG))
+                .border_1()
+                .border_color(color(BORDER_STRONG))
+                .shadow(overlay_shadow())
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_topbar_profiles(cx)))
+                .child(list)
+                .child(div().h(px(1.0)).my_1().bg(color(BORDER)))
+                .child(
+                    item(("topbar-profile-manage", 0))
+                        .text_color(color(TEXT_SECONDARY))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.page = ActivePage::Profiles;
+                            this.close_topbar_profiles(cx);
+                        }))
+                        .child("Manage profiles"),
+                )
+                .with_animation(
+                    "topbar-profile-menu-in",
+                    Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                    |el, t| el.opacity(t).top(px(42.0 - 6.0 * (1.0 - t))),
+                ),
+        )
+        .with_priority(1)
+    }
+
     fn render_top_profile_bar(&self, cx: &mut Context<Self>) -> Div {
         let profile = self.config.settings_for(self.edit_mac());
         let shown = self.config.profile_name_for(self.edit_mac()).to_owned();
@@ -2482,11 +2587,17 @@ impl DsMasterView {
             .flex()
             .items_center()
             .gap_3()
+            .pr_2()
+            .rounded(px(8.0))
             .cursor_pointer()
-            .tooltip(text_tooltip("Open profiles"))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.page = ActivePage::Profiles;
-                cx.notify();
+                let just_closed = this
+                    .topbar_profiles_closed_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(200));
+                if !this.topbar_profiles_open && !just_closed {
+                    this.topbar_profiles_open = true;
+                    cx.notify();
+                }
             }))
             .child(
                 div()
@@ -2511,35 +2622,18 @@ impl DsMasterView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(TEXT))
                             .whitespace_nowrap()
-                            .child(shown),
+                            .child(shown.clone()),
                     )
                     .child(prof_sub),
-            );
+            )
+            .child(chevron_down_icon(14.0, TEXT_MUTED));
 
-        left_group = left_group.child(prof_trigger);
-
-        if self.config.profiles.len() > 1 {
-            left_group = left_group.child(
-                div()
-                    .id("topbar-cycle-profile")
-                    .size(px(32.0))
-                    .rounded(px(8.0))
-                    .bg(color(SURFACE_ALT))
-                    .border_1()
-                    .border_color(color(BORDER))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(color(SURFACE_HOVER)).border_color(color(BORDER_STRONG)))
-                    .tooltip(text_tooltip("Switch to next profile"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.cycle_next_profile(cx);
-                    }))
-                    .child(swap_icon(16.0, TEXT_SECONDARY)),
-            );
-        }
+        left_group = left_group.child(
+            div()
+                .relative()
+                .child(prof_trigger)
+                .children(self.topbar_profiles_open.then(|| self.render_topbar_profile_menu(&shown, cx))),
+        );
 
         // Center quiet segmented Emulation Mode switcher (nested 8px tray / 4px pad / 6px segment)
         let emu_group = div()
@@ -6960,35 +7054,7 @@ impl DsMasterView {
             .filter(|s| s.transport == Transport::Bluetooth && s.mac_address != [0; 6])
             .map(|s| s.mac_address);
 
-        let mut bt_idle_pills = div().flex().flex_wrap().gap_2();
-        for (mins, label) in [
-            (0u16, "Off"),
-            (5u16, "5m"),
-            (10u16, "10m"),
-            (15u16, "15m"),
-            (20u16, "20m"),
-            (30u16, "30m"),
-        ] {
-            let active = bt_idle_mins == mins;
-            bt_idle_pills = bt_idle_pills.child(
-                pill_button(
-                    SharedString::from(format!("di-bt-idle-{mins}")),
-                    label,
-                    active,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.bt_idle_disconnect_mins = mins;
-                    this.commit_config(cx);
-                })),
-            );
-        }
-
-        let mut bt_controls = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(bt_idle_pills);
+        let mut bt_controls = div().flex().items_center();
 
         if let Some(mac) = selected_bt_mac {
             bt_controls = bt_controls.child(
@@ -7012,11 +7078,29 @@ impl DsMasterView {
             );
         }
 
-        let bt_power_card = section_card("Bluetooth power").child(setting_row(
-            "Bluetooth auto-disconnect",
-            "Drop Bluetooth after inactivity so the controller powers off",
-            bt_controls,
-        ));
+        let bt_power_card = section_card("Bluetooth power")
+            .child(
+                setting_row(
+                    "Bluetooth auto-disconnect",
+                    "Drop Bluetooth after inactivity so the controller powers off",
+                    bt_controls,
+                )
+                .pb_0(),
+            )
+            .child(self.render_slider_row_range(
+                "",
+                if bt_idle_mins == 0 {
+                    "Off".to_owned()
+                } else {
+                    format!("{bt_idle_mins} min")
+                },
+                f32::from(bt_idle_mins.min(BT_IDLE_MAX_MINS)) / f32::from(BT_IDLE_MAX_MINS),
+                "Off",
+                "60 min",
+                if bt_idle_mins == 0 { TEXT_MUTED } else { ACCENT },
+                ActiveSlider::BtIdleMinutes,
+                cx,
+            ));
 
         let caps_card = section_card("Supported device features").child(caps_grid);
 
@@ -7986,16 +8070,64 @@ impl DsMasterView {
                             ),
                     ),
             )
-            .child(div().flex().gap_4().child(startup_card).child(drivers_card))
+            .child(self.render_settings_tabs(!all_drivers_ok, cx))
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .gap_4()
-                    .child(power_notif_card)
-                    .child(integrations_card),
+                    .children(match self.settings_tab {
+                        SettingsTab::General => {
+                            vec![startup_card.into_any_element(), power_notif_card.into_any_element()]
+                        }
+                        SettingsTab::Drivers => vec![drivers_card.into_any_element()],
+                        SettingsTab::Integrations => vec![integrations_card.into_any_element()],
+                        SettingsTab::Updates => {
+                            vec![updates_card.into_any_element(), config_card.into_any_element()]
+                        }
+                    })
+                    // Each tab's cards ease in when it is picked.
+                    .with_animation(
+                        ("settings-tab-in", self.settings_tab as usize),
+                        Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(t).relative().top(px(6.0 * (1.0 - t))),
+                    ),
             )
-            .child(updates_card)
-            .child(config_card)
+    }
+
+    /// Underlined tab strip for the Settings page; `drivers_attention` puts a warning dot on
+    /// Drivers.
+    fn render_settings_tabs(&self, drivers_attention: bool, cx: &mut Context<Self>) -> Div {
+        let mut strip = div().flex().gap_5().border_b_1().border_color(color(BORDER));
+        for tab in SettingsTab::ALL {
+            let on = self.settings_tab == tab;
+            strip = strip.child(
+                div()
+                    .id(("settings-tab", tab as usize))
+                    .h(px(36.0))
+                    // Overlap the strip's hairline so the active underline replaces it.
+                    .mb(px(-1.0))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .border_b_2()
+                    .border_color(color(if on { TEXT } else { 0x00000000 }))
+                    .text_size(px(14.0))
+                    .font_weight(if on { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                    .text_color(color(if on { TEXT } else { TEXT_SECONDARY }))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(color(TEXT)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_tab = tab;
+                        cx.notify();
+                    }))
+                    .child(tab.label())
+                    .when(tab == SettingsTab::Drivers && drivers_attention, |d| {
+                        d.child(div().size(px(6.0)).rounded_full().bg(color(WARN)))
+                    }),
+            );
+        }
+        strip
     }
 }
 

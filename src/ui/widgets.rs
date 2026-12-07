@@ -226,7 +226,7 @@ pub fn subtle_button(
         .px_3()
         .rounded(px(8.0))
         .border_1()
-        .border_color(color(BORDER))
+        .border_color(color(BORDER_STRONG))
         .bg(color(SURFACE_ALT))
         .flex()
         .items_center()
@@ -235,13 +235,9 @@ pub fn subtle_button(
         .font_weight(FontWeight::NORMAL)
         .whitespace_nowrap()
         .flex_shrink_0()
-        .text_color(color(TEXT_SECONDARY))
+        .text_color(color(TEXT))
         .cursor_pointer()
-        .hover(|s| {
-            s.bg(color(SURFACE_HOVER))
-                .border_color(color(BORDER_STRONG))
-                .text_color(color(TEXT))
-        })
+        .hover(|s| s.bg(color(SURFACE_HOVER)).border_color(color(0x4A505C)))
         .child(label.into())
 }
 
@@ -271,50 +267,6 @@ pub fn danger_button(
             s.bg(color(DANGER_SURFACE_HOVER))
                 .border_color(color(DANGER))
         })
-        .child(label.into())
-}
-
-/// Primary CTA button (solid PlayStation cobalt blue, 36px tall, one primary CTA per view)
-pub fn primary_cta_button(
-    id: impl Into<SharedString>,
-    icon: Div,
-    label: impl Into<SharedString>,
-    active: bool,
-) -> Stateful<Div> {
-    let bg = if active { ACCENT_SOLID } else { SURFACE_ALT };
-    let border = if active {
-        ACCENT_SOLID
-    } else {
-        BORDER_STRONG
-    };
-    let fg = if active { ACCENT_FG } else { TEXT };
-    div()
-        .id(id.into())
-        .h(px(36.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap_2()
-        .px(px(14.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(color(border))
-        .bg(color(bg))
-        .text_size(px(13.0))
-        .font_weight(FontWeight::MEDIUM)
-        .whitespace_nowrap()
-        .flex_shrink_0()
-        .text_color(color(fg))
-        .cursor_pointer()
-        .hover(move |s| {
-            if active {
-                s.bg(color(ACCENT_SOLID_HOVER))
-                    .border_color(color(ACCENT_SOLID_HOVER))
-            } else {
-                s.bg(color(SURFACE_HOVER)).border_color(color(BORDER_STRONG))
-            }
-        })
-        .child(icon)
         .child(label.into())
 }
 
