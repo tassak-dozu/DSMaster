@@ -325,7 +325,8 @@ mod tests {
     fn running_apps_are_named_and_deduplicated() {
         let apps = running_apps();
         for a in &apps {
-            assert!(a.exe.ends_with(".exe") && a.exe == a.exe.to_ascii_lowercase());
+            // Image names need not end in .exe (CI runners have some that don't).
+            assert!(!a.exe.is_empty() && a.exe == a.exe.to_ascii_lowercase());
             assert!(!a.title.is_empty());
             assert!(known_exe_path(&a.exe).is_some());
         }
