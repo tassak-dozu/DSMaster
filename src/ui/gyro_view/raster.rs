@@ -2,6 +2,8 @@
 //! a 1/w z-buffer, perspective-correct texturing, Gouraud key/fill/rim lighting and ordered
 //! supersampling. Output is straight-alpha RGBA with a transparent background.
 
+use std::sync::{Arc, Mutex, Weak};
+
 use super::mesh::{Albedo, Btn, Mesh, PartKind, build_dualsense, cross, dot, normalize};
 use super::texture::{Texture, paint_bottom, paint_top};
 use crate::engine::imu::Quat;
@@ -266,9 +268,30 @@ struct ScreenVert {
     visible: bool,
 }
 
-pub struct Renderer {
+/// The controller model with its textures (~16 MB decoded).
+struct Model {
     mesh: Mesh,
     textures: Vec<Texture>,
+}
+
+/// One model shared by every live renderer; it is freed with the last of them.
+static MODEL: Mutex<Weak<Model>> = Mutex::new(Weak::new());
+
+fn shared_model() -> Arc<Model> {
+    let mut slot = MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(model) = slot.upgrade() {
+        return model;
+    }
+    // The bundled scanned model; the procedural one only if the asset ever fails to parse.
+    let (mesh, textures) = super::model::load()
+        .unwrap_or_else(|| (build_dualsense(), vec![paint_top(), paint_bottom()]));
+    let model = Arc::new(Model { mesh, textures });
+    *slot = Arc::downgrade(&model);
+    model
+}
+
+pub struct Renderer {
+    model: Arc<Model>,
     world: Vec<[f32; 3]>,
     screen: Vec<ScreenVert>,
     color: Vec<[u8; 4]>,
@@ -283,12 +306,8 @@ impl Default for Renderer {
 
 impl Renderer {
     pub fn new() -> Self {
-        // The bundled scanned model; the procedural one only if the asset ever fails to parse.
-        let (mesh, textures) = super::model::load()
-            .unwrap_or_else(|| (build_dualsense(), vec![paint_top(), paint_bottom()]));
         Self {
-            mesh,
-            textures,
+            model: shared_model(),
             world: Vec::new(),
             screen: Vec::new(),
             color: Vec::new(),
@@ -317,12 +336,12 @@ impl Renderer {
         let fill = normalize(FILL_DIR);
 
         // Per-vertex local transforms (parts) → world, lighting and projection.
-        let nv = self.mesh.verts.len();
+        let nv = self.model.mesh.verts.len();
         self.world.resize(nv, [0.0; 3]);
         self.screen.resize(nv, ScreenVert::default());
         let mut xf_of: Vec<(Option<LocalXf>, f32)> = Vec::new();
         xf_of.resize(nv, (None, 0.0));
-        for p in &self.mesh.parts {
+        for p in &self.model.mesh.parts {
             let part = (part_xf(p.kind, p.pivot, pose), part_glow(p.kind, pose));
             if part.0.is_some() || part.1 > 0.0 {
                 for i in p.verts.clone() {
@@ -330,7 +349,7 @@ impl Renderer {
                 }
             }
         }
-        for (i, v) in self.mesh.verts.iter().enumerate() {
+        for (i, v) in self.model.mesh.verts.iter().enumerate() {
             let (xf, glow) = xf_of[i];
             let (pos, nrm) = match xf {
                 Some(xf) => {
@@ -380,7 +399,7 @@ impl Renderer {
         }
 
         let lightbar = pose.lightbar;
-        for t in &self.mesh.tris {
+        for t in &self.model.mesh.tris {
             let [a, b, c] = t.v.map(|i| i as usize);
             let (sa, sb, sc) = (self.screen[a], self.screen[b], self.screen[c]);
             if !(sa.visible && sb.visible && sc.visible) {
@@ -396,19 +415,19 @@ impl Renderer {
             if dot(gn, to_tri) >= 0.0 {
                 continue;
             }
-            let mat = self.mesh.materials[t.mat as usize];
+            let mat = self.model.mesh.materials[t.mat as usize];
             let shade = Shade {
                 albedo: match mat.albedo {
-                    Albedo::Tex(k) => ShadeAlbedo::Tex(&self.textures[k as usize]),
+                    Albedo::Tex(k) => ShadeAlbedo::Tex(&self.model.textures[k as usize]),
                     Albedo::Solid(c) => ShadeAlbedo::Solid(c),
                 },
                 spec: mat.spec,
                 lightbar,
             };
             let uv = [
-                self.mesh.verts[a].uv,
-                self.mesh.verts[b].uv,
-                self.mesh.verts[c].uv,
+                self.model.mesh.verts[a].uv,
+                self.model.mesh.verts[b].uv,
+                self.model.mesh.verts[c].uv,
             ];
             raster_tri(
                 &mut self.color,

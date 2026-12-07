@@ -1293,6 +1293,8 @@ impl DsMasterView {
         if !hidden {
             window.minimize_window();
         }
+        // Nothing draws the 3D controller in the tray; give its memory back.
+        gyro_view::release();
         self.sync_mic_meter();
         self.sync_tray_state();
         cx.notify();

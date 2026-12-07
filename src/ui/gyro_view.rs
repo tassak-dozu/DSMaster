@@ -261,6 +261,16 @@ thread_local! {
         const { [RefCell::new(None), RefCell::new(None)] };
 }
 
+/// Drops both viewports: their render threads, the model and frame buffers (~45 MB each once
+/// drawn). Used when the window hides to the tray; they rebuild on the next paint.
+pub fn release() {
+    VIEWPORTS.with(|cells| {
+        for cell in cells {
+            cell.borrow_mut().take();
+        }
+    });
+}
+
 fn pose_from(snap: &TelemetrySnapshot, raw_sticks: bool) -> Pose {
     let lightbar = match snap.active_lightbar_rgb.unwrap_or(DEFAULT_LIGHTBAR) {
         [0, 0, 0] => None,
