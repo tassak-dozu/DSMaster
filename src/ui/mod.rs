@@ -8280,7 +8280,10 @@ impl Render for DsMasterView {
                 .size_full(),
             );
 
+        // Clicks focus the app here, below the title bar: a focusable element claims every
+        // press over it, which would swallow the native caption buttons and window drag.
         let workspace_row = div()
+            .track_focus(&self.focus_handle)
             .flex()
             .flex_row()
             .flex_1()
@@ -8318,7 +8321,6 @@ impl Render for DsMasterView {
             // square root background must not show through the rounded corners.
             .when(!frame.client, |d| d.bg(color(CANVAS_BG)))
             .text_color(color(TEXT))
-            .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_root_key_down))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if let Some((slider, origin_x, width)) = this.active_slider {
