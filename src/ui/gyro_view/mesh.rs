@@ -81,6 +81,22 @@ pub enum PartKind {
     Trigger {
         right: bool,
     },
+    /// Any other button that presses in (scanned model only).
+    Button(Btn),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Btn {
+    DpadUp,
+    DpadRight,
+    DpadDown,
+    DpadLeft,
+    L1,
+    R1,
+    Create,
+    Options,
+    Ps,
+    Mute,
 }
 
 /// A contiguous vertex range that moves rigidly with a live input (stick tilt, button press).

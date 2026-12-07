@@ -13,11 +13,6 @@ pub enum Seg {
     Z,
 }
 
-pub const DS_CENTER_X: f32 = 456.0;
-pub const DS_MIN_Y: f32 = 92.0;
-pub const DS_MAX_Y: f32 = 732.0;
-pub const DS_HEIGHT: f32 = DS_MAX_Y - DS_MIN_Y;
-
 pub const BODY_OUTER: &[Seg] = &[
     Seg::M(804.61, 172.50),
     Seg::C(804.61, 172.50, 804.70, 172.52, 804.74, 172.52),

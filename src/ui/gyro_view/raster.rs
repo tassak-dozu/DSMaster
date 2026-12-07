@@ -2,9 +2,11 @@
 //! a 1/w z-buffer, perspective-correct texturing, Gouraud key/fill/rim lighting and ordered
 //! supersampling. Output is straight-alpha RGBA with a transparent background.
 
-use super::mesh::{Albedo, Mesh, PartKind, build_dualsense, cross, dot, normalize};
+use super::mesh::{Albedo, Btn, Mesh, PartKind, build_dualsense, cross, dot, normalize};
 use super::texture::{Texture, paint_bottom, paint_top};
 use crate::engine::imu::Quat;
+use crate::protocol::{DPad, DualSenseButtons};
+use crate::ui::controller_view::HighlightZone;
 
 /// Everything about the controller that changes between frames.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -14,8 +16,11 @@ pub struct Pose {
     pub right_stick: [u8; 2],
     pub l2: u8,
     pub r2: u8,
-    /// Triangle, Circle, Cross, Square.
-    pub face: [bool; 4],
+    /// Held buttons; held ones press in and glow.
+    pub buttons: DualSenseButtons,
+    pub dpad: DPad,
+    /// Controls of this zone glow softly (the zone the current page edits).
+    pub zone: HighlightZone,
     /// Lightbar emission colour (linear 0..1), `None` when the lightbar is off.
     pub lightbar: Option<[f32; 3]>,
 }
@@ -28,7 +33,9 @@ impl Default for Pose {
             right_stick: [128, 128],
             l2: 0,
             r2: 0,
-            face: [false; 4],
+            buttons: DualSenseButtons::empty(),
+            dpad: DPad::Center,
+            zone: HighlightZone::None,
             lightbar: Some([0.23, 0.51, 0.96]),
         }
     }
@@ -41,6 +48,17 @@ const CAM_TARGET: [f32; 3] = [0.0, -8.0, 4.0];
 const STICK_TILT_DEG: f32 = 20.0;
 const TRIGGER_TRAVEL_DEG: f32 = 24.0;
 const BUTTON_TRAVEL_MM: f32 = 1.6;
+/// Accent (theme `ACCENT`) mixed into held controls (glow 1) and the edited zone.
+const GLOW_RGB: [f32; 3] = [0.345, 0.596, 0.98];
+const GLOW_MIX: f32 = 0.7;
+const ZONE_GLOW: f32 = 0.45;
+/// Triangle, Circle, Cross, Square (`PartKind::FaceButton` order).
+const FACE_FLAGS: [DualSenseButtons; 4] = [
+    DualSenseButtons::TRIANGLE,
+    DualSenseButtons::CIRCLE,
+    DualSenseButtons::CROSS,
+    DualSenseButtons::SQUARE,
+];
 
 /// Light directions (toward the light) in world space; the lights stay fixed to the camera
 /// so the controller turns under a studio rig.
@@ -147,16 +165,21 @@ fn part_xf(kind: PartKind, pivot: [f32; 3], pose: &Pose) -> Option<LocalXf> {
                 offset: [0.0; 3],
             })
         }
-        PartKind::FaceButton(k) => pose
-            .face
-            .get(k as usize)
-            .copied()
-            .unwrap_or(false)
-            .then_some(LocalXf {
-                rot: Quat::IDENTITY,
-                pivot,
-                offset: [0.0, -BUTTON_TRAVEL_MM, 0.0],
-            }),
+        PartKind::FaceButton(k) => face_held(k, pose).then_some(LocalXf {
+            rot: Quat::IDENTITY,
+            pivot,
+            offset: [0.0, -BUTTON_TRAVEL_MM, 0.0],
+        }),
+        // Bumpers push back into the shoulder; everything else into the face.
+        PartKind::Button(b) => btn_held(b, pose).then_some(LocalXf {
+            rot: Quat::IDENTITY,
+            pivot,
+            offset: if matches!(b, Btn::L1 | Btn::R1) {
+                [0.0, 0.0, BUTTON_TRAVEL_MM]
+            } else {
+                [0.0, -BUTTON_TRAVEL_MM, 0.0]
+            },
+        }),
         PartKind::Trigger { right } => {
             let v = if right { pose.r2 } else { pose.l2 };
             // Pulling swings the paddle's lower edge back toward the player.
@@ -170,6 +193,65 @@ fn part_xf(kind: PartKind, pivot: [f32; 3], pose: &Pose) -> Option<LocalXf> {
     }
 }
 
+fn face_held(k: u8, pose: &Pose) -> bool {
+    FACE_FLAGS
+        .get(k as usize)
+        .is_some_and(|&f| pose.buttons.contains(f))
+}
+
+fn btn_held(b: Btn, pose: &Pose) -> bool {
+    use DPad::*;
+    let d = pose.dpad;
+    let flag = match b {
+        Btn::DpadUp => return matches!(d, North | NorthEast | NorthWest),
+        Btn::DpadRight => return matches!(d, East | NorthEast | SouthEast),
+        Btn::DpadDown => return matches!(d, South | SouthEast | SouthWest),
+        Btn::DpadLeft => return matches!(d, West | NorthWest | SouthWest),
+        Btn::L1 => DualSenseButtons::L1,
+        Btn::R1 => DualSenseButtons::R1,
+        Btn::Create => DualSenseButtons::CREATE,
+        Btn::Options => DualSenseButtons::OPTIONS,
+        Btn::Ps => DualSenseButtons::PS_HOME,
+        Btn::Mute => DualSenseButtons::MIC_MUTE,
+    };
+    pose.buttons.contains(flag)
+}
+
+/// Accent glow of a part (0..1): held inputs fully (triggers by travel), the edited zone softly.
+fn part_glow(kind: PartKind, pose: &Pose) -> f32 {
+    use HighlightZone as Z;
+    let (held, zone) = match kind {
+        PartKind::Static => return 0.0,
+        PartKind::Stick { right } => {
+            let click = if right {
+                DualSenseButtons::R3
+            } else {
+                DualSenseButtons::L3
+            };
+            (pose.buttons.contains(click) as u8 as f32, Z::Sticks)
+        }
+        PartKind::FaceButton(k) => (face_held(k, pose) as u8 as f32, Z::Buttons),
+        PartKind::Trigger { right } => {
+            let v = if right { pose.r2 } else { pose.l2 };
+            (v as f32 / 255.0, Z::Triggers)
+        }
+        PartKind::Button(b) => {
+            let zone = match b {
+                Btn::L1 | Btn::R1 => Z::Triggers,
+                Btn::DpadUp | Btn::DpadRight | Btn::DpadDown | Btn::DpadLeft => Z::Buttons,
+                _ => Z::None,
+            };
+            (btn_held(b, pose) as u8 as f32, zone)
+        }
+    };
+    let soft = if zone != Z::None && pose.zone == zone {
+        ZONE_GLOW
+    } else {
+        0.0
+    };
+    held.max(soft)
+}
+
 #[derive(Clone, Copy, Default)]
 struct ScreenVert {
     x: f32,
@@ -179,12 +261,14 @@ struct ScreenVert {
     diff: f32,
     spec: f32,
     rim: f32,
+    /// Accent glow (see [`part_glow`]).
+    glow: f32,
     visible: bool,
 }
 
 pub struct Renderer {
     mesh: Mesh,
-    textures: [Texture; 2],
+    textures: Vec<Texture>,
     world: Vec<[f32; 3]>,
     screen: Vec<ScreenVert>,
     color: Vec<[u8; 4]>,
@@ -199,9 +283,12 @@ impl Default for Renderer {
 
 impl Renderer {
     pub fn new() -> Self {
+        // The bundled scanned model; the procedural one only if the asset ever fails to parse.
+        let (mesh, textures) = super::model::load()
+            .unwrap_or_else(|| (build_dualsense(), vec![paint_top(), paint_bottom()]));
         Self {
-            mesh: build_dualsense(),
-            textures: [paint_top(), paint_bottom()],
+            mesh,
+            textures,
             world: Vec::new(),
             screen: Vec::new(),
             color: Vec::new(),
@@ -233,17 +320,19 @@ impl Renderer {
         let nv = self.mesh.verts.len();
         self.world.resize(nv, [0.0; 3]);
         self.screen.resize(nv, ScreenVert::default());
-        let mut xf_of: Vec<Option<LocalXf>> = Vec::new();
-        xf_of.resize(nv, None);
+        let mut xf_of: Vec<(Option<LocalXf>, f32)> = Vec::new();
+        xf_of.resize(nv, (None, 0.0));
         for p in &self.mesh.parts {
-            if let Some(xf) = part_xf(p.kind, p.pivot, pose) {
+            let part = (part_xf(p.kind, p.pivot, pose), part_glow(p.kind, pose));
+            if part.0.is_some() || part.1 > 0.0 {
                 for i in p.verts.clone() {
-                    xf_of[i as usize] = Some(xf);
+                    xf_of[i as usize] = part;
                 }
             }
         }
         for (i, v) in self.mesh.verts.iter().enumerate() {
-            let (pos, nrm) = match xf_of[i] {
+            let (xf, glow) = xf_of[i];
+            let (pos, nrm) = match xf {
                 Some(xf) => {
                     let r = xf.rot.rotate([
                         v.pos[0] - xf.pivot[0],
@@ -283,6 +372,7 @@ impl Renderer {
                     diff,
                     spec,
                     rim,
+                    glow,
                     visible: true,
                 },
                 None => ScreenVert::default(),
@@ -453,6 +543,12 @@ fn raster_tri(
                         let glow = tint[k] * (0.85 + 0.3 * diff) + 0.18 * emit * emit;
                         out[k] = out[k] * (1.0 - emit) + glow * emit;
                     }
+                }
+            }
+            let g = (b0 * v[0].glow + b1 * v[1].glow + b2 * v[2].glow) * GLOW_MIX;
+            if g > 0.0 {
+                for k in 0..3 {
+                    out[k] += (GLOW_RGB[k] * (0.55 + 0.45 * diff) - out[k]) * g;
                 }
             }
             color[idx] = [
@@ -685,7 +781,7 @@ mod tests {
                 orientation: Quat::from_ypr(y * DEG, p * DEG, ro * DEG),
                 left_stick: ls,
                 l2,
-                face: [false, true, false, false],
+                buttons: DualSenseButtons::CIRCLE,
                 lightbar: Some([0.23, 0.51, 0.96]),
                 ..Pose::default()
             };

@@ -15,8 +15,9 @@ bitflags = "2"
 crc32fast = "1.5"
 crossbeam-channel = "0.5"
 gpui = { version = "0.2.2", default-features = false }
-# Frame type for GPUI `RenderImage`s (already in GPUI's tree; no codecs needed).
-image = { version = "0.25", default-features = false }
+# Frame type for GPUI `RenderImage`s, plus PNG/JPEG decoding for the 3D model's textures
+# (both codecs are already in GPUI's tree).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 parking_lot = "0.12"
 raw-window-handle = "0.6"
 resvg = "0.45.1"

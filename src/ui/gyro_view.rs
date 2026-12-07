@@ -1,5 +1,5 @@
-//! Live 3D DualSense stage for the Motion page: the movable controller model with its attitude
-//! readouts beside it, in place of the flat 2D controller stage other pages show.
+//! The 3D DualSense model: the Motion page's live, movable stage with its attitude readouts
+//! beside it, and the face-on controller of every other page's flat stage.
 //!
 //! Orientation comes from the engine's per-report IMU fusion (`engine::imu`), published in
 //! the telemetry snapshot. The controller is software-rendered on the CPU (GPUI has no 3D
@@ -9,6 +9,7 @@
 //! (opacity, scale, face-on ↔ live pose blend, panel reveal) come from `stage_transition`.
 
 mod mesh;
+mod model;
 mod raster;
 mod texture;
 
@@ -25,14 +26,15 @@ use gpui::{
 };
 
 use self::raster::{Pose, Renderer, face_on_orientation};
+use super::controller_view::{ControllerPreviewState, resolve_lightbar_preview};
 use super::stage_transition::{
-    ORBIT_H, ORBIT_PANEL_GAP as PANEL_GAP, ORBIT_PANEL_W as PANEL_W, OrbitLayer, slerp,
+    FLAT_BODY_CY, ORBIT_BODY_CY, ORBIT_H, ORBIT_MATCH_RATIO, ORBIT_PANEL_GAP as PANEL_GAP,
+    ORBIT_PANEL_W as PANEL_W, OrbitLayer, slerp,
 };
 use super::theme::{BORDER, TEXT, TEXT_MUTED, TEXT_SECONDARY, WELL_BG, color};
 use super::widgets::subtle_button;
 use crate::engine::TelemetrySnapshot;
 use crate::engine::imu::{Quat, request_recenter};
-use crate::protocol::DualSenseButtons;
 
 /// Widest useful viewport for the model (framed by height, so wider only adds empty pixels).
 const VIEW_MAX_ASPECT: f32 = 1.6;
@@ -54,13 +56,7 @@ const DEFAULT_LIGHTBAR: [u8; 3] = [0, 112, 255];
 fn same_pose(a: &Pose, b: &Pose) -> bool {
     let (qa, qb) = (a.orientation, b.orientation);
     let d = (qa.w * qb.w + qa.x * qb.x + qa.y * qb.y + qa.z * qb.z).abs();
-    d >= SAME_POSE_DOT
-        && a.left_stick == b.left_stick
-        && a.right_stick == b.right_stick
-        && a.l2 == b.l2
-        && a.r2 == b.r2
-        && a.face == b.face
-        && a.lightbar == b.lightbar
+    d >= SAME_POSE_DOT && *a == Pose { orientation: qa, ..*b }
 }
 
 /// Rasterization runs on a dedicated thread so a slow frame (debug builds, large windows)
@@ -176,7 +172,14 @@ fn supersample_for(w: u32, h: u32, scale_factor: f32) -> u32 {
 /// Paints the model into `bounds`, scaled by `scale` about the centre and shifted down by
 /// `dy` (transition morph). The frame is always rendered at the unscaled size in device
 /// pixels, so a running transition never makes the worker re-render for size changes.
-fn paint_model(bounds: Bounds<Pixels>, pose: Pose, scale: f32, dy: f32, window: &mut Window) {
+fn paint_model(
+    slot: usize,
+    bounds: Bounds<Pixels>,
+    pose: Pose,
+    scale: f32,
+    dy: f32,
+    window: &mut Window,
+) {
     let dpr = window.scale_factor().max(0.5);
     let w = (f32::from(bounds.size.width) * dpr).round() as u32;
     let h = (f32::from(bounds.size.height) * dpr).round() as u32;
@@ -184,8 +187,8 @@ fn paint_model(bounds: Bounds<Pixels>, pose: Pose, scale: f32, dy: f32, window: 
         return;
     }
     let ss = supersample_for(w, h, dpr);
-    VIEWPORT.with(|cell| {
-        let mut slot = cell.borrow_mut();
+    VIEWPORTS.with(|cells| {
+        let mut slot = cells[slot].borrow_mut();
         if slot.is_none() {
             *slot = ViewportState::spawn();
         }
@@ -241,14 +244,19 @@ fn paint_model(bounds: Bounds<Pixels>, pose: Pose, scale: f32, dy: f32, window: 
     });
 }
 
+/// Render slots: the Motion stage and the flat stage paint at the same time while one morphs
+/// into the other.
+const ORBIT_SLOT: usize = 0;
+const FLAT_SLOT: usize = 1;
+
 thread_local! {
-    // One 3D stage exists at a time; its render thread and last frame survive page switches
-    // (the last frame left is the face-on pose, which is where the next visit starts).
-    static VIEWPORT: RefCell<Option<ViewportState>> = const { RefCell::new(None) };
+    // Each slot's render thread and last frame survive page switches (the orbit slot's last
+    // frame is the face-on pose, which is where the next visit starts).
+    static VIEWPORTS: [RefCell<Option<ViewportState>>; 2] =
+        const { [RefCell::new(None), RefCell::new(None)] };
 }
 
 fn pose_from(snap: &TelemetrySnapshot, raw_sticks: bool) -> Pose {
-    let b = snap.buttons;
     let lightbar = match snap.active_lightbar_rgb.unwrap_or(DEFAULT_LIGHTBAR) {
         [0, 0, 0] => None,
         [r, g, bl] => Some([r as f32 / 255.0, g as f32 / 255.0, bl as f32 / 255.0]),
@@ -267,14 +275,41 @@ fn pose_from(snap: &TelemetrySnapshot, raw_sticks: bool) -> Pose {
         },
         l2: snap.l2_analog,
         r2: snap.r2_analog,
-        face: [
-            b.contains(DualSenseButtons::TRIANGLE),
-            b.contains(DualSenseButtons::CIRCLE),
-            b.contains(DualSenseButtons::CROSS),
-            b.contains(DualSenseButtons::SQUARE),
-        ],
+        buttons: snap.buttons,
+        dpad: snap.dpad,
         lightbar,
+        ..Pose::default()
     }
+}
+
+/// The flat stage's controller: the model face-on with live inputs and the page's zone
+/// glowing. `drawing` is the stage's 430×228 drawing rect; the model is framed exactly like
+/// the face-on Motion stage scaled to it, so page transitions line up.
+pub fn paint_flat_model(drawing: Bounds<Pixels>, state: &ControllerPreviewState, window: &mut Window) {
+    let flat_h = f32::from(drawing.size.height);
+    let vh = flat_h / ORBIT_MATCH_RATIO;
+    // The camera frames by height at any aspect ≥ ~1.04, so this is just enough width.
+    let vw = vh * 1.1;
+    let cx = f32::from(drawing.origin.x) + f32::from(drawing.size.width) * 0.5;
+    let top = f32::from(drawing.origin.y) + FLAT_BODY_CY * flat_h - ORBIT_BODY_CY * vh;
+    let view = Bounds::new(point(px(cx - vw * 0.5), px(top)), size(px(vw), px(vh)));
+    let live = if state.connected {
+        Pose {
+            lightbar: resolve_lightbar_preview(state).map(|(c, _)| c.map(|v| v as f32 / 255.0)),
+            ..pose_from(&state.snap, state.show_raw_sticks)
+        }
+    } else {
+        Pose {
+            lightbar: None,
+            ..Pose::default()
+        }
+    };
+    let pose = Pose {
+        orientation: face_on_orientation(),
+        zone: state.highlight,
+        ..live
+    };
+    paint_model(FLAT_SLOT, view, pose, 1.0, 0.0, window);
 }
 
 /// Attitude readout tile, styled like the other recessed stat tiles (label over value).
@@ -419,7 +454,9 @@ pub fn orbit_stage(
                 .child(
                     canvas(
                         |_, _, _| {},
-                        move |bounds, _, window, _| paint_model(bounds, pose, scale, dy, window),
+                        move |bounds, _, window, _| {
+                            paint_model(ORBIT_SLOT, bounds, pose, scale, dy, window)
+                        },
                     )
                     .size_full(),
                 ),

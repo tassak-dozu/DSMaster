@@ -2658,7 +2658,6 @@ impl DsMasterView {
             snap,
             override_lightbar: profile.override_lightbar,
             lightbar_rgb: profile.lightbar_rgb,
-            player_leds: profile.player_leds,
             show_raw_sticks: self.show_raw_sticks,
             highlight: page.highlight_zone(),
             connected,

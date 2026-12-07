@@ -68,21 +68,6 @@ pub fn overlay_shadow() -> Vec<BoxShadow> {
 }
 
 #[inline]
-pub fn lerp_rgb(from: u32, to: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    let r0 = ((from >> 16) & 0xFF) as f32;
-    let g0 = ((from >> 8) & 0xFF) as f32;
-    let b0 = (from & 0xFF) as f32;
-    let r1 = ((to >> 16) & 0xFF) as f32;
-    let g1 = ((to >> 8) & 0xFF) as f32;
-    let b1 = (to & 0xFF) as f32;
-    let r = (r0 + (r1 - r0) * t).round() as u32;
-    let g = (g0 + (g1 - g0) * t).round() as u32;
-    let b = (b0 + (b1 - b0) * t).round() as u32;
-    (r << 16) | (g << 8) | b
-}
-
-#[inline]
 pub fn rgb_to_u32(rgb: [u8; 3]) -> u32 {
     ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32)
 }

@@ -34,7 +34,7 @@ pub const ORBIT_PANEL_GAP: f32 = 24.0;
 
 /// Vertical centre of the controller body as a fraction of the flat stage height
 /// (body path y-centre on the 430×228 logical canvas, see `controller_view`).
-const FLAT_BODY_CY: f32 = 0.54;
+pub const FLAT_BODY_CY: f32 = 0.54;
 /// Vertical centre of the face-on 3D model as a fraction of the viewport height
 /// (measured by `raster::tests::face_on_model_size_matches_the_flat_stage`).
 pub const ORBIT_BODY_CY: f32 = 0.458;
