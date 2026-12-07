@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=DSMaster
+GenericName=Controller Manager
+Comment=DualSense / DualSense Edge controller manager and virtual gamepad emulator
+Exec=dsmaster
+TryExec=dsmaster
+Icon=dsmaster
+Terminal=false
+StartupNotify=true
+StartupWMClass=dsmaster
+Categories=Utility;
+Keywords=DualSense;DualSense Edge;PlayStation;PS5;controller;gamepad;joystick;adaptive triggers;haptics;DS4;Xbox;

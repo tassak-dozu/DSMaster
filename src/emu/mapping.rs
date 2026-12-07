@@ -1,6 +1,6 @@
 use super::vigem::ioctl::XusbReport;
 use crate::engine::processing::ProcessedInput;
-use crate::protocol::{DPad, DualSenseButtons};
+use crate::protocol::{DPad, DualSenseButtons, ParsedOutputReport};
 
 pub const XINPUT_GAMEPAD_DPAD_UP: u16 = 0x0001;
 pub const XINPUT_GAMEPAD_DPAD_DOWN: u16 = 0x0002;
@@ -190,6 +190,45 @@ pub fn map_to_ds4_ex(input: &ProcessedInput, touch_counter: u8) -> [u8; 63] {
     }
 
     out
+}
+
+/// Merges non-`None` feedback fields into a coalescing mailbox so rapid rumble packets
+/// never overwrite pending adaptive trigger or LED updates before the session polls them.
+pub(crate) fn merge_parsed_output(
+    mailbox: &mut Option<ParsedOutputReport>,
+    incoming: ParsedOutputReport,
+) {
+    if incoming.rumble.is_none()
+        && incoming.lightbar_rgb.is_none()
+        && incoming.player_leds.is_none()
+        && incoming.left_trigger_raw.is_none()
+        && incoming.right_trigger_raw.is_none()
+    {
+        return;
+    }
+
+    match mailbox {
+        Some(existing) => {
+            if incoming.rumble.is_some() {
+                existing.rumble = incoming.rumble;
+            }
+            if incoming.lightbar_rgb.is_some() {
+                existing.lightbar_rgb = incoming.lightbar_rgb;
+            }
+            if incoming.player_leds.is_some() {
+                existing.player_leds = incoming.player_leds;
+            }
+            if incoming.left_trigger_raw.is_some() {
+                existing.left_trigger_raw = incoming.left_trigger_raw;
+            }
+            if incoming.right_trigger_raw.is_some() {
+                existing.right_trigger_raw = incoming.right_trigger_raw;
+            }
+        }
+        None => {
+            *mailbox = Some(incoming);
+        }
+    }
 }
 
 #[cfg(test)]

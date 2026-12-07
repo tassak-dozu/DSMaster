@@ -3,10 +3,10 @@ name = "dsmaster"
 version = "0.4.2"
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
-description = "Low-latency DualSense controller manager and virtual gamepad emulator for Windows"
+rust-version = "1.88"
+description = "Low-latency DualSense controller manager and virtual gamepad emulator for Windows and Linux"
 readme = "README.md"
-keywords = ["dualsense", "controller", "gamepad", "vigem", "windows"]
+keywords = ["dualsense", "controller", "gamepad", "windows", "linux"]
 categories = ["hardware-support", "gui"]
 
 [dependencies]
@@ -15,6 +15,8 @@ bitflags = "2"
 crc32fast = "1.5"
 crossbeam-channel = "0.5"
 gpui = { version = "0.2.2", default-features = false }
+# Frame type for GPUI `RenderImage`s (already in GPUI's tree; no codecs needed).
+image = { version = "0.25", default-features = false }
 parking_lot = "0.12"
 raw-window-handle = "0.6"
 resvg = "0.45.1"
@@ -26,6 +28,9 @@ tiny-skia = "0.11.4"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -51,6 +56,16 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# GPUI's Linux platform layer (Wayland + X11, Vulkan via blade, font-kit text).
+gpui = { version = "0.2.2", default-features = false, features = ["wayland", "x11", "font-kit"] }
+libc = "0.2"
+# Foreground-window lookup (_NET_ACTIVE_WINDOW) and X11 window show/hide; already in GPUI's tree.
+x11rb = { version = "0.13", features = ["allow-unsafe-code"] }
+# StatusNotifierItem tray icon + freedesktop notifications over D-Bus (zbus is already in GPUI's tree).
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
 [build-dependencies]
 embed-resource = "3"
 
@@ -66,3 +81,8 @@ opt-level = 2
 debug = false
 debug-assertions = false
 overflow-checks = false
+
+# `xattr 0.2.3` (pulled in by gpui -> zed-async-tar on Unix) references `libc::ENOATTR`,
+# which newer libc releases no longer define for Linux. Use a locally patched copy.
+[patch.crates-io]
+xattr = { path = "third_party/xattr" }

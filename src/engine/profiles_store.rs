@@ -121,6 +121,10 @@ pub struct AppConfig {
     pub dsx_udp_enabled: bool,
     #[serde(default = "default_dsx_udp_port")]
     pub dsx_udp_port: u16,
+    /// "Not now" was clicked on the Linux first-run permission setup banner. Only written
+    /// once set, so configs that never showed the banner (Windows) are unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub setup_prompt_dismissed: bool,
     pub profiles: Vec<NamedProfile>,
 }
 
@@ -147,6 +151,7 @@ impl Default for AppConfig {
             dsu_port: default_dsu_port(),
             dsx_udp_enabled: false,
             dsx_udp_port: default_dsx_udp_port(),
+            setup_prompt_dismissed: false,
             profiles: vec![NamedProfile {
                 name: "Default".to_owned(),
                 linked_exe: None,
@@ -186,20 +191,54 @@ impl AppConfig {
     }
 }
 
+/// `%APPDATA%\DSMaster\profiles.toml` on Windows.
+#[cfg(windows)]
 pub fn config_path() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")?;
     Some(PathBuf::from(base).join("DSMaster").join("profiles.toml"))
 }
 
+/// `$XDG_CONFIG_HOME/DSMaster/profiles.toml` (default `~/.config/DSMaster/profiles.toml`) on Linux.
+#[cfg(target_os = "linux")]
+pub fn config_path() -> Option<PathBuf> {
+    xdg_config_home(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+    .map(|base| base.join("DSMaster").join("profiles.toml"))
+}
+
+/// Resolves the XDG config base directory; relative `XDG_CONFIG_HOME` values are ignored per spec.
+#[cfg(target_os = "linux")]
+fn xdg_config_home(
+    xdg_config_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(dir) = xdg_config_home.map(PathBuf::from) {
+        if dir.is_absolute() {
+            return Some(dir);
+        }
+    }
+    let home = PathBuf::from(home?);
+    home.is_absolute().then(|| home.join(".config"))
+}
+
+const CONFIG_DIR_UNAVAILABLE: &str = if cfg!(windows) {
+    "APPDATA environment variable not set"
+} else {
+    "Neither XDG_CONFIG_HOME nor HOME is set"
+};
+
 pub fn open_config_dir() -> Result<(), String> {
     let Some(path) = config_path() else {
-        return Err("APPDATA environment variable not set".to_owned());
+        return Err(CONFIG_DIR_UNAVAILABLE.to_owned());
     };
     let Some(dir) = path.parent() else {
         return Err("Invalid config directory".to_owned());
     };
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    std::process::Command::new("explorer")
+    let opener = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    std::process::Command::new(opener)
         .arg(dir)
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -242,7 +281,7 @@ pub fn load_config() -> AppConfig {
 
 pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     let Some(path) = config_path() else {
-        return Err("APPDATA environment variable not set".to_owned());
+        return Err(CONFIG_DIR_UNAVAILABLE.to_owned());
     };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -254,6 +293,24 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn xdg_config_home_resolution() {
+        assert_eq!(
+            xdg_config_home(Some("/x/cfg".into()), Some("/home/u".into())),
+            Some(PathBuf::from("/x/cfg"))
+        );
+        assert_eq!(
+            xdg_config_home(Some("relative".into()), Some("/home/u".into())),
+            Some(PathBuf::from("/home/u/.config"))
+        );
+        assert_eq!(
+            xdg_config_home(None, Some("/home/u".into())),
+            Some(PathBuf::from("/home/u/.config"))
+        );
+        assert_eq!(xdg_config_home(None, None), None);
+    }
     use crate::emu::EmulationMode;
     use crate::engine::profile::{ButtonMap, RemappableButton, TriggerPreset};
 

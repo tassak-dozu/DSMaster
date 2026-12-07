@@ -2,15 +2,34 @@
 use std::time::Duration;
 use std::time::Instant;
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-    SendInput,
-};
-
 use super::processing::{ProcessedInput, compute_gyro_delta};
 use super::profile::{ControllerProfile, GyroOutputMode};
 use crate::protocol::DualSenseButtons;
+
+// OS mouse injection backend (`SendInput` on Windows, a uinput virtual mouse on Linux).
+#[cfg_attr(windows, path = "mouse/sys_windows.rs")]
+#[cfg_attr(target_os = "linux", path = "mouse/sys_linux.rs")]
+mod sys;
+
+/// One platform-neutral relative mouse report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MouseEvent {
+    pub dx: i32,
+    pub dy: i32,
+    /// Vertical wheel delta in 1/120-notch units (Windows `WHEEL_DELTA` / Linux hi-res wheel units).
+    pub wheel: i32,
+    pub left_down: bool,
+    pub left_up: bool,
+    pub right_down: bool,
+    pub right_up: bool,
+}
+
+impl MouseEvent {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 pub struct MouseInjector {
     last_active: bool,
@@ -62,8 +81,7 @@ impl MouseInjector {
     pub fn update(&mut self, input: &ProcessedInput, profile: &ControllerProfile) {
         let mut dx_f = 0.0f32;
         let mut dy_f = 0.0f32;
-        let mut flags = MOUSE_EVENT_FLAGS(0);
-        let mut wheel_delta: i32 = 0;
+        let mut ev = MouseEvent::default();
         let mut send_tap_click = false;
 
         if profile.touchpad_mouse {
@@ -79,9 +97,8 @@ impl MouseInjector {
                     self.scroll_rem += -(raw_dy as f32) * sens;
                     let steps = self.scroll_rem.trunc() as i32;
                     if steps != 0 {
-                        wheel_delta = steps;
+                        ev.wheel = steps;
                         self.scroll_rem -= steps as f32;
-                        flags |= MOUSEEVENTF_WHEEL;
                     }
                 }
                 self.two_finger_active = true;
@@ -131,17 +148,17 @@ impl MouseInjector {
             if click && !self.prev_click {
                 self.clicked_right = tp1.active
                     || (profile.touchpad_split_click && tp0.active && tp0.x >= 960);
-                flags |= if self.clicked_right {
-                    MOUSEEVENTF_RIGHTDOWN
+                if self.clicked_right {
+                    ev.right_down = true;
                 } else {
-                    MOUSEEVENTF_LEFTDOWN
-                };
+                    ev.left_down = true;
+                }
             } else if !click && self.prev_click {
-                flags |= if self.clicked_right {
-                    MOUSEEVENTF_RIGHTUP
+                if self.clicked_right {
+                    ev.right_up = true;
                 } else {
-                    MOUSEEVENTF_LEFTUP
-                };
+                    ev.left_up = true;
+                }
             }
             self.prev_click = click;
         } else {
@@ -149,11 +166,11 @@ impl MouseInjector {
             self.two_finger_active = false;
             self.tap_start = None;
             if self.prev_click {
-                flags |= if self.clicked_right {
-                    MOUSEEVENTF_RIGHTUP
+                if self.clicked_right {
+                    ev.right_up = true;
                 } else {
-                    MOUSEEVENTF_LEFTUP
-                };
+                    ev.left_up = true;
+                }
                 self.prev_click = false;
             }
         }
@@ -196,59 +213,24 @@ impl MouseInjector {
         self.rem_x -= move_x as f32;
         self.rem_y -= move_y as f32;
 
-        if move_x != 0 || move_y != 0 {
-            flags |= MOUSEEVENTF_MOVE;
-        }
-
-        if flags.0 != 0 {
-            let ev = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: move_x,
-                        dy: move_y,
-                        mouseData: wheel_delta as u32,
-                        dwFlags: flags,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
-            unsafe {
-                let _ = SendInput(&[ev], size_of::<INPUT>() as i32);
-            }
+        ev.dx = move_x;
+        ev.dy = move_y;
+        if !ev.is_empty() {
+            sys::send_mouse(&ev);
         }
 
         if send_tap_click {
-            let down = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_LEFTDOWN,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
+            // Down + up in one batch so no other input can interleave with the tap.
+            sys::send_mouse_batch(&[
+                MouseEvent {
+                    left_down: true,
+                    ..Default::default()
                 },
-            };
-            let up = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_LEFTUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
+                MouseEvent {
+                    left_up: true,
+                    ..Default::default()
                 },
-            };
-            unsafe {
-                let _ = SendInput(&[down, up], size_of::<INPUT>() as i32);
-            }
+            ]);
         }
     }
 

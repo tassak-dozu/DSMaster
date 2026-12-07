@@ -369,9 +369,9 @@ pub fn status_info_pill(label: impl Into<SharedString>) -> Div {
 /// Compact driver install status pill for Settings rows (crisp 16px vector check / close icon)
 pub fn driver_status_pill(installed: bool) -> Div {
     let status = if installed {
-        "Installed"
+        super::platform_text::DRIVER_STATUS_OK
     } else {
-        "Missing"
+        super::platform_text::DRIVER_STATUS_MISSING
     };
     div()
         .h(px(28.0))

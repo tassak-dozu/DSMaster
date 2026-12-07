@@ -1,15 +1,24 @@
+#[cfg_attr(target_os = "linux", path = "app_watcher_linux.rs")]
 pub mod app_watcher;
 pub mod bt_audio;
 pub mod dsu;
 pub mod dsx_udp;
+pub mod imu;
 pub mod keyboard;
 pub mod mouse;
 pub mod processing;
 pub mod profile;
 pub mod profiles_store;
+pub mod rt;
 pub mod seqlock;
 pub mod session;
 pub mod telemetry;
+#[cfg(target_os = "linux")]
+mod uinput;
+#[cfg(target_os = "linux")]
+#[path = "mic_meter_linux.rs"]
+pub mod mic_meter;
+#[cfg_attr(target_os = "linux", path = "win_mic_linux.rs")]
 pub mod win_mic;
 
 pub use dsu::{DsuServer, DsuStatus};
@@ -110,7 +119,10 @@ impl Engine {
         let vigem = match VigemClient::connect() {
             Ok(c) => Some(c),
             Err(e) => {
+                #[cfg(windows)]
                 warn!(error = %e, "ViGEmBus unavailable; Xbox 360 / DualShock 4 emulation unavailable");
+                #[cfg(not(windows))]
+                warn!(error = %e, "Xbox 360 / DualShock 4 emulation unavailable");
                 None
             }
         };
@@ -249,7 +261,10 @@ impl Engine {
                         }
                         recv(fg_rx) -> msg => {
                             let Ok(exe) = msg else { continue; };
-                            if exe.eq_ignore_ascii_case("dsmaster.exe") {
+                            // Ignore our own window (Windows exe / Linux binary name).
+                            if exe.eq_ignore_ascii_case("dsmaster.exe")
+                                || exe.eq_ignore_ascii_case("dsmaster")
+                            {
                                 continue;
                             }
                             *fg_c.lock() = Some(exe.clone());
@@ -416,6 +431,16 @@ impl Engine {
             .filter(|h| h.telemetry.read().active)
             .map(|h| Arc::clone(&h.telemetry))
             .collect()
+    }
+
+    /// Instance id (on Linux the HID sysfs directory) of the controller with `session_id`.
+    #[cfg(target_os = "linux")]
+    pub fn instance_id_for_session(&self, session_id: u64) -> Option<String> {
+        self.sessions
+            .lock()
+            .values()
+            .find(|h| h.telemetry.read().session_id == session_id)
+            .map(|h| h.instance_id.clone())
     }
 
     pub fn shutdown(&mut self) {

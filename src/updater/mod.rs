@@ -1,44 +1,74 @@
 //! GitHub Releases auto-updater for DSMaster (`tassak-dozu/DSMaster`).
 //!
-//! Uses Windows' built-in `curl.exe` and `tar.exe` plus an in-Rust FIPS 180-4
-//! SHA-256 verifier against `SHA256SUMS.txt` so no extra HTTP/JSON/ZIP crates
-//! are required. Updates are never installed silently — the user must trigger
-//! download and restart explicitly from the in-app UI.
+//! Platform-neutral core: release discovery via the system `curl`, a depth-aware scan of the
+//! GitHub release JSON, semantic-version comparison, `SHA256SUMS.txt` lookup, an in-Rust
+//! FIPS 180-4 SHA-256 verifier and the background download → verify → extract pipeline, so
+//! no extra HTTP/JSON/archive crates are required. The OS-specific steps (archive choice and
+//! extraction, binary validation, in-place swap, relaunch, browser launch, parent wait and
+//! cleanup) live in `windows.rs` / `linux.rs`. Updates are never installed silently — the
+//! user must trigger download and restart explicitly from the in-app UI.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Read};
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use parking_lot::Mutex;
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
-use windows::Win32::UI::Shell::{SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW};
-use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
-use windows::core::PCWSTR;
+
+#[cfg_attr(windows, path = "windows.rs")]
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
+mod platform;
+pub use self::platform::{
+    apply_and_relaunch, cleanup_old_binary, open_release_url, wait_for_parent_exit_if_requested,
+};
 
 const API_LATEST_URL: &str = "https://api.github.com/repos/tassak-dozu/DSMaster/releases/latest";
 const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/tassak-dozu/DSMaster/releases/download/";
 const ALLOWED_RELEASE_PREFIX: &str = "https://github.com/tassak-dozu/DSMaster/releases/";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const MIN_EXE_BYTES: u64 = 100 * 1024;
 const WAIT_PID_ARG: &str = "--wait-pid";
 const WAIT_PARENT_TIMEOUT_MS: u32 = 15_000;
+
+/// Which release asset holds this platform's build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReleaseAssetSpec {
+    /// Required lowercase file-name suffix (the name must also start with `dsmaster-`).
+    suffix: &'static str,
+    /// Error reported when the release lacks the asset.
+    missing_message: &'static str,
+}
+
+impl ReleaseAssetSpec {
+    fn matches(&self, lowercase_name: &str) -> bool {
+        lowercase_name.starts_with("dsmaster-") && lowercase_name.ends_with(self.suffix)
+    }
+}
+
+/// `DSMaster-<tag>-windows-x64.zip` (also exercised by the tests on every platform).
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_X64_ASSET: ReleaseAssetSpec = ReleaseAssetSpec {
+    suffix: "-windows-x64.zip",
+    missing_message: "Release is missing the Windows x64 zip asset",
+};
+
+/// `DSMaster-<tag>-linux-x86_64.tar.gz` (also exercised by the tests on every platform).
+#[cfg_attr(windows, allow(dead_code))]
+const LINUX_X86_64_ASSET: ReleaseAssetSpec = ReleaseAssetSpec {
+    suffix: "-linux-x86_64.tar.gz",
+    missing_message: "Release is missing the Linux x86_64 tar.gz asset",
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
     pub version: String,
     pub tag: String,
     pub release_url: String,
+    /// File name of this platform's release archive (`.zip` on Windows, `.tar.gz` on Linux).
     pub zip_name: String,
+    /// Download URL of this platform's release archive.
     pub zip_url: String,
     pub sums_url: String,
 }
@@ -167,7 +197,7 @@ fn check_latest_release(current_version: &str) -> UpdateCheckOutcome {
 }
 
 fn fetch_latest_release_json() -> Result<String, String> {
-    let out = Command::new("curl.exe")
+    let out = platform::curl_command()
         .args([
             "-fsSL",
             "--connect-timeout",
@@ -180,9 +210,8 @@ fn fetch_latest_release_json() -> Result<String, String> {
             "Accept: application/vnd.github+json",
             API_LATEST_URL,
         ])
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("Failed to invoke curl.exe: {e}"))?;
+        .map_err(|e| format!("Failed to invoke {}: {e}", platform::CURL_PROGRAM))?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -198,7 +227,13 @@ fn fetch_latest_release_json() -> Result<String, String> {
 
 /// Depth-aware scanner for the GitHub `/releases/latest` payload so fields inside
 /// release notes (`body`) cannot shadow top-level keys or asset download URLs.
+///
+/// Picks this platform's archive asset (see [`ReleaseAssetSpec`]).
 pub fn parse_release_json(json: &str) -> Result<ReleaseInfo, String> {
+    parse_release_json_for(json, &platform::RELEASE_ASSET)
+}
+
+fn parse_release_json_for(json: &str, asset: &ReleaseAssetSpec) -> Result<ReleaseInfo, String> {
     let bytes = json.as_bytes();
     let mut i = 0usize;
     let mut obj_depth = 0usize;
@@ -289,9 +324,7 @@ pub fn parse_release_json(json: &str) -> Result<ReleaseInfo, String> {
                             let lower = filename.to_ascii_lowercase();
                             if lower == "sha256sums.txt" {
                                 sums_url = Some(url);
-                            } else if lower.starts_with("dsmaster-")
-                                && lower.ends_with("-windows-x64.zip")
-                            {
+                            } else if asset.matches(&lower) {
                                 zip_asset = Some((sanitize_filename(filename), url));
                             }
                         }
@@ -317,8 +350,7 @@ pub fn parse_release_json(json: &str) -> Result<ReleaseInfo, String> {
         .filter(|u| u.starts_with(ALLOWED_RELEASE_PREFIX))
         .unwrap_or_else(|| format!("{ALLOWED_RELEASE_PREFIX}tag/{tag}"));
 
-    let (zip_name, zip_url) =
-        zip_asset.ok_or_else(|| "Release is missing the Windows x64 zip asset".to_owned())?;
+    let (zip_name, zip_url) = zip_asset.ok_or_else(|| asset.missing_message.to_owned())?;
     let sums_url = sums_url.ok_or_else(|| "Release is missing SHA256SUMS.txt".to_owned())?;
 
     Ok(ReleaseInfo {
@@ -438,6 +470,8 @@ fn prepare_update(
     release: &ReleaseInfo,
     phase: &Arc<Mutex<UpdateInstallPhase>>,
 ) -> Result<PreparedUpdate, String> {
+    platform::preflight_install()?;
+
     if !release.zip_url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
         || !release.sums_url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
     {
@@ -449,10 +483,7 @@ fn prepare_update(
         return Err("Invalid release tag".to_owned());
     }
 
-    let stage_root = std::env::temp_dir()
-        .join("DSMaster")
-        .join("updates")
-        .join(&tag_dir);
+    let stage_root = platform::staging_root().join(&tag_dir);
     let _ = fs::remove_dir_all(&stage_root);
     fs::create_dir_all(&stage_root)
         .map_err(|e| format!("Failed to create temp update folder: {e}"))?;
@@ -463,14 +494,35 @@ fn prepare_update(
     download_file(&release.sums_url, &sums_path)?;
     download_file(&release.zip_url, &zip_path)?;
 
+    verify_and_stage(release, &stage_root, phase)
+}
+
+/// Verifies the downloaded archive in `stage_root` against `SHA256SUMS.txt`, extracts it and
+/// validates the contained binary.
+fn verify_and_stage(
+    release: &ReleaseInfo,
+    stage_root: &Path,
+    phase: &Arc<Mutex<UpdateInstallPhase>>,
+) -> Result<PreparedUpdate, String> {
+    let zip_path = stage_root.join(&release.zip_name);
+    let sums_path = stage_root.join("SHA256SUMS.txt");
+
     *phase.lock() = UpdateInstallPhase::Verifying;
     let sums_text = fs::read_to_string(&sums_path)
         .map_err(|e| format!("Failed to read SHA256SUMS.txt: {e}"))?;
 
     let expected_zip_hash = find_expected_sha256(&sums_text, &release.zip_name)
         .ok_or_else(|| format!("SHA256SUMS.txt has no entry for {}", release.zip_name))?;
-    let expected_exe_hash = find_expected_sha256(&sums_text, "dsmaster.exe")
-        .ok_or_else(|| "SHA256SUMS.txt has no entry for dsmaster.exe".to_owned())?;
+    let expected_exe_hash = match find_expected_sha256(&sums_text, platform::BINARY_NAME) {
+        Some(hash) => Some(hash),
+        None if platform::BINARY_HASH_REQUIRED => {
+            return Err(format!(
+                "SHA256SUMS.txt has no entry for {}",
+                platform::BINARY_NAME
+            ));
+        }
+        None => None,
+    };
 
     let actual_zip_hash = sha256_file(&zip_path)?;
     if actual_zip_hash != expected_zip_hash {
@@ -482,16 +534,21 @@ fn prepare_update(
     let extract_dir = stage_root.join("extracted");
     fs::create_dir_all(&extract_dir)
         .map_err(|e| format!("Failed to create extract folder: {e}"))?;
-    extract_zip(&zip_path, &extract_dir)?;
+    platform::extract_archive(&zip_path, &extract_dir)?;
 
-    let staged_exe = locate_extracted_exe(&extract_dir)
-        .ok_or_else(|| "Release archive did not contain dsmaster.exe".to_owned())?;
+    let staged_exe = platform::locate_extracted_binary(&extract_dir)
+        .ok_or_else(|| format!("Release archive did not contain {}", platform::BINARY_NAME))?;
 
-    validate_exe_file(&staged_exe)?;
-    let actual_exe_hash = sha256_file(&staged_exe)?;
-    if actual_exe_hash != expected_exe_hash {
-        let _ = fs::remove_dir_all(&stage_root);
-        return Err("Extracted dsmaster.exe failed SHA-256 verification".to_owned());
+    platform::validate_binary(&staged_exe)?;
+    if let Some(expected_exe_hash) = expected_exe_hash {
+        let actual_exe_hash = sha256_file(&staged_exe)?;
+        if actual_exe_hash != expected_exe_hash {
+            let _ = fs::remove_dir_all(&stage_root);
+            return Err(format!(
+                "Extracted {} failed SHA-256 verification",
+                platform::BINARY_NAME
+            ));
+        }
     }
 
     let _ = fs::remove_file(&zip_path);
@@ -505,7 +562,7 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
     let dest_str = dest
         .to_str()
         .ok_or_else(|| "Invalid temporary download path".to_owned())?;
-    let out = Command::new("curl.exe")
+    let out = platform::curl_command()
         .args([
             "-fsSL",
             "--retry",
@@ -520,9 +577,8 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
             dest_str,
             url,
         ])
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("Failed to invoke curl.exe: {e}"))?;
+        .map_err(|e| format!("Failed to invoke {}: {e}", platform::CURL_PROGRAM))?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -535,231 +591,19 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
-    let out = Command::new("tar.exe")
-        .arg("-xf")
-        .arg(zip_path)
-        .arg("-C")
-        .arg(dest_dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Failed to invoke tar.exe: {e}"))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            format!("Extraction failed (exit {:?})", out.status.code())
-        } else {
-            format!("Extraction failed: {stderr}")
-        });
-    }
-    Ok(())
-}
-
-fn locate_extracted_exe(extract_dir: &Path) -> Option<PathBuf> {
-    let direct = extract_dir.join("dsmaster.exe");
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let nested = extract_dir.join("DSMaster").join("dsmaster.exe");
-    if nested.is_file() {
-        return Some(nested);
-    }
-    None
-}
-
-fn validate_exe_file(path: &Path) -> Result<(), String> {
-    let meta = fs::metadata(path).map_err(|e| format!("Staged binary unreadable: {e}"))?;
-    if meta.len() < MIN_EXE_BYTES {
-        return Err("Extracted dsmaster.exe is unexpectedly small".to_owned());
-    }
-    let mut f = File::open(path).map_err(|e| format!("Failed to open staged binary: {e}"))?;
-    let mut magic = [0u8; 2];
-    f.read_exact(&mut magic)
-        .map_err(|e| format!("Failed to read staged binary header: {e}"))?;
-    if &magic != b"MZ" {
-        return Err("Extracted dsmaster.exe is not a valid Windows executable".to_owned());
-    }
-    Ok(())
-}
-
-#[derive(Debug)]
-enum SwapError {
-    PermissionDenied,
-    Other(String),
-}
-
 fn old_binary_path(exe_path: &Path) -> PathBuf {
     let mut s = OsString::from(exe_path.as_os_str());
     s.push(".old");
     PathBuf::from(s)
 }
 
-fn swap_binary_in_place(current_exe: &Path, staged_exe: &Path) -> Result<(), SwapError> {
-    let backup = old_binary_path(current_exe);
-    if backup.exists()
-        && let Err(e) = fs::remove_file(&backup)
-    {
-        return if e.kind() == io::ErrorKind::PermissionDenied {
-            Err(SwapError::PermissionDenied)
-        } else {
-            Err(SwapError::Other(format!(
-                "Failed to remove previous backup binary: {e}"
-            )))
-        };
+/// Rejects anything but this repository's GitHub release pages before opening a browser.
+fn check_release_url(url: &str) -> Result<(), String> {
+    if url.starts_with(ALLOWED_RELEASE_PREFIX) {
+        Ok(())
+    } else {
+        Err("Refusing to open untrusted release URL".to_owned())
     }
-
-    if let Err(e) = fs::rename(current_exe, &backup) {
-        return if e.kind() == io::ErrorKind::PermissionDenied {
-            Err(SwapError::PermissionDenied)
-        } else {
-            Err(SwapError::Other(format!(
-                "Failed to move running executable aside: {e}"
-            )))
-        };
-    }
-
-    if let Err(e) = fs::copy(staged_exe, current_exe) {
-        let _ = fs::rename(&backup, current_exe);
-        return if e.kind() == io::ErrorKind::PermissionDenied {
-            Err(SwapError::PermissionDenied)
-        } else {
-            Err(SwapError::Other(format!(
-                "Failed to copy updated executable into place: {e}"
-            )))
-        };
-    }
-
-    Ok(())
-}
-
-/// Applies a verified update and relaunches DSMaster.
-///
-/// `before_relaunch` is invoked only after the replacement has succeeded (or the
-/// elevated helper has been accepted through UAC), so a failure or canceled UAC
-/// prompt leaves the running app completely untouched.
-pub fn apply_and_relaunch<F: FnOnce()>(
-    prepared: &PreparedUpdate,
-    before_relaunch: F,
-) -> Result<(), String> {
-    let current_exe =
-        std::env::current_exe().map_err(|e| format!("Unable to resolve current exe path: {e}"))?;
-    let current_pid = std::process::id();
-
-    match swap_binary_in_place(&current_exe, &prepared.staged_exe) {
-        Ok(()) => {
-            before_relaunch();
-            Command::new(&current_exe)
-                .arg(WAIT_PID_ARG)
-                .arg(current_pid.to_string())
-                .spawn()
-                .map_err(|e| format!("Updated binary installed, but failed to relaunch: {e}"))?;
-            Ok(())
-        }
-        Err(SwapError::PermissionDenied) => {
-            launch_elevated_swap_helper(&current_exe, &prepared.staged_exe, current_pid)?;
-            before_relaunch();
-            Ok(())
-        }
-        Err(SwapError::Other(msg)) => Err(msg),
-    }
-}
-
-fn ps_single_quote(path: &Path) -> String {
-    path.to_string_lossy().replace('\'', "''")
-}
-
-fn encode_utf16le_base64(text: &str) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut raw = Vec::with_capacity(text.len() * 2);
-    for unit in text.encode_utf16() {
-        raw.extend_from_slice(&unit.to_le_bytes());
-    }
-    let mut out = String::with_capacity(raw.len().div_ceil(3) * 4);
-    for chunk in raw.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-fn launch_elevated_swap_helper(
-    current_exe: &Path,
-    staged_exe: &Path,
-    parent_pid: u32,
-) -> Result<(), String> {
-    let exe_q = ps_single_quote(current_exe);
-    let staged_q = ps_single_quote(staged_exe);
-    let backup_q = ps_single_quote(&old_binary_path(current_exe));
-
-    let script = format!(
-        "$p = Get-Process -Id {parent_pid} -ErrorAction SilentlyContinue; \
-         if ($p) {{ $p.WaitForExit(15000) | Out-Null }}; \
-         if (Test-Path -LiteralPath '{backup_q}') {{ Remove-Item -LiteralPath '{backup_q}' -Force -ErrorAction SilentlyContinue }}; \
-         Move-Item -LiteralPath '{exe_q}' -Destination '{backup_q}' -Force; \
-         try {{ Copy-Item -LiteralPath '{staged_q}' -Destination '{exe_q}' -Force }} \
-         catch {{ Move-Item -LiteralPath '{backup_q}' -Destination '{exe_q}' -Force; exit 1 }}; \
-         Start-Process -FilePath '{exe_q}'"
-    );
-
-    let encoded = encode_utf16le_base64(&script);
-    let verb = wide_null(OsStr::new("runas"));
-    let file = wide_null(OsStr::new("powershell.exe"));
-    let params_str = format!("-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}");
-    let params = wide_null(OsStr::new(&params_str));
-
-    let mut sei = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        lpVerb: PCWSTR(verb.as_ptr()),
-        lpFile: PCWSTR(file.as_ptr()),
-        lpParameters: PCWSTR(params.as_ptr()),
-        nShow: SW_HIDE.0,
-        ..Default::default()
-    };
-
-    // SAFETY: `sei` points to valid NUL-terminated UTF-16 buffers for the duration of the call.
-    unsafe {
-        ShellExecuteExW(&mut sei)
-            .map_err(|e| format!("Administrator permission was canceled or failed ({e})"))?;
-    }
-    Ok(())
-}
-
-pub fn open_release_url(url: &str) -> Result<(), String> {
-    if !url.starts_with(ALLOWED_RELEASE_PREFIX) {
-        return Err("Refusing to open untrusted release URL".to_owned());
-    }
-    let verb = wide_null(OsStr::new("open"));
-    let target = wide_null(OsStr::new(url));
-    // SAFETY: `verb` and `target` are valid NUL-terminated UTF-16 strings.
-    let res = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(target.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (res.0 as isize) <= 32 {
-        return Err("Failed to open release notes in browser".to_owned());
-    }
-    Ok(())
 }
 
 fn parse_wait_pid_from_args<I, S>(args: I) -> Option<u32>
@@ -774,45 +618,6 @@ where
         }
     }
     None
-}
-
-/// When relaunched by an update, waits for the exiting previous process to finish
-/// so the single-instance mutex and `.old` executable lock are released first.
-pub fn wait_for_parent_exit_if_requested() {
-    let Some(pid) = parse_wait_pid_from_args(std::env::args().skip(1)) else {
-        return;
-    };
-    if pid == 0 || pid == std::process::id() {
-        return;
-    }
-    // SAFETY: Standard Win32 synchronization wait on the parent process ID.
-    unsafe {
-        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            let _ = WaitForSingleObject(handle, WAIT_PARENT_TIMEOUT_MS);
-            let _ = CloseHandle(handle);
-        }
-    }
-}
-
-/// Removes any leftover `dsmaster.exe.old` left behind by a previous update.
-pub fn cleanup_old_binary() {
-    let Ok(current_exe) = std::env::current_exe() else {
-        return;
-    };
-    let backup = old_binary_path(&current_exe);
-    if !backup.exists() {
-        return;
-    }
-    for _ in 0..3 {
-        if fs::remove_file(&backup).is_ok() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn wide_null(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -839,15 +644,69 @@ impl Sha256 {
     ];
 
     const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
         0xc671_78f2,
     ];
 
@@ -1026,7 +885,7 @@ mod tests {
                 }
             ]
         }"#;
-        let rel = parse_release_json(json).unwrap();
+        let rel = parse_release_json_for(json, &WINDOWS_X64_ASSET).unwrap();
         assert_eq!(rel.version, "0.3.0");
         assert_eq!(rel.tag, "v0.3.0");
         assert_eq!(rel.zip_name, "DSMaster-v0.3.0-windows-x64.zip");
@@ -1045,7 +904,7 @@ mod tests {
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.3.0/SHA256SUMS.txt"}
             ]
         }"#;
-        assert!(parse_release_json(pre).is_err());
+        assert!(parse_release_json_for(pre, &WINDOWS_X64_ASSET).is_err());
 
         let evil = r#"{
             "tag_name": "v0.3.0",
@@ -1056,7 +915,7 @@ mod tests {
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.3.0/SHA256SUMS.txt"}
             ]
         }"#;
-        assert!(parse_release_json(evil).is_err());
+        assert!(parse_release_json_for(evil, &WINDOWS_X64_ASSET).is_err());
 
         let no_sums = r#"{
             "tag_name": "v0.3.0",
@@ -1066,7 +925,7 @@ mod tests {
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.3.0/DSMaster-v0.3.0-windows-x64.zip"}
             ]
         }"#;
-        assert!(parse_release_json(no_sums).is_err());
+        assert!(parse_release_json_for(no_sums, &WINDOWS_X64_ASSET).is_err());
     }
 
     #[test]
@@ -1085,31 +944,6 @@ mod tests {
     }
 
     #[test]
-    fn swap_binary_in_place_replaces_and_rolls_back_on_error() {
-        let base = std::env::temp_dir().join(format!("dsmaster-swap-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-
-        let current = base.join("dsmaster.exe");
-        let staged = base.join("new.exe");
-        let backup = old_binary_path(&current);
-
-        fs::write(&current, b"old-binary").unwrap();
-        fs::write(&staged, b"new-binary").unwrap();
-
-        swap_binary_in_place(&current, &staged).unwrap();
-        assert_eq!(fs::read(&current).unwrap(), b"new-binary");
-        assert_eq!(fs::read(&backup).unwrap(), b"old-binary");
-
-        // Rollback check when staged file is missing
-        let missing = base.join("missing.exe");
-        assert!(swap_binary_in_place(&current, &missing).is_err());
-        assert_eq!(fs::read(&current).unwrap(), b"new-binary");
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
     fn parses_wait_pid_argument() {
         assert_eq!(
             parse_wait_pid_from_args(["--foo", "--wait-pid", "4242"]),
@@ -1117,5 +951,84 @@ mod tests {
         );
         assert_eq!(parse_wait_pid_from_args(["--wait-pid", "nope"]), None);
         assert_eq!(parse_wait_pid_from_args(["--other"]), None);
+    }
+
+    #[test]
+    fn selects_the_platform_archive_from_a_mixed_release() {
+        let json = r#"{
+            "tag_name": "v0.5.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-windows-x64-setup.exe"},
+                {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-windows-x64.zip"},
+                {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-linux-x86_64.tar.gz"},
+                {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/SHA256SUMS.txt"}
+            ]
+        }"#;
+        let win = parse_release_json_for(json, &WINDOWS_X64_ASSET).unwrap();
+        assert_eq!(win.zip_name, "DSMaster-v0.5.0-windows-x64.zip");
+        let linux = parse_release_json_for(json, &LINUX_X86_64_ASSET).unwrap();
+        assert_eq!(linux.zip_name, "DSMaster-v0.5.0-linux-x86_64.tar.gz");
+        assert!(
+            linux
+                .zip_url
+                .ends_with("/v0.5.0/DSMaster-v0.5.0-linux-x86_64.tar.gz")
+        );
+        assert_eq!(linux.version, "0.5.0");
+
+        // The platform entry point picks this OS's asset.
+        let native = parse_release_json(json).unwrap();
+        assert_eq!(
+            native.zip_name,
+            parse_release_json_for(json, &platform::RELEASE_ASSET)
+                .unwrap()
+                .zip_name
+        );
+
+        let windows_only = json.replace("DSMaster-v0.5.0-linux-x86_64.tar.gz", "notes.txt");
+        assert_eq!(
+            parse_release_json_for(&windows_only, &LINUX_X86_64_ASSET),
+            Err("Release is missing the Linux x86_64 tar.gz asset".to_owned())
+        );
+        let evil = json.replace(
+            "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-linux",
+            "https://evil.example.com/DSMaster-v0.5.0-linux",
+        );
+        assert!(parse_release_json_for(&evil, &LINUX_X86_64_ASSET).is_err());
+    }
+
+    #[test]
+    fn asset_specs_match_expected_names() {
+        assert!(WINDOWS_X64_ASSET.matches("dsmaster-v1.2.3-windows-x64.zip"));
+        assert!(!WINDOWS_X64_ASSET.matches("dsmaster-v1.2.3-windows-x64-setup.exe"));
+        assert!(!WINDOWS_X64_ASSET.matches("dsmaster-v1.2.3-linux-x86_64.tar.gz"));
+        assert!(LINUX_X86_64_ASSET.matches("dsmaster-v1.2.3-linux-x86_64.tar.gz"));
+        assert!(!LINUX_X86_64_ASSET.matches("dsmaster-v1.2.3-linux-aarch64.tar.gz"));
+        assert!(!LINUX_X86_64_ASSET.matches("other-v1.2.3-linux-x86_64.tar.gz"));
+    }
+
+    #[test]
+    fn release_url_allow_list() {
+        assert!(
+            check_release_url("https://github.com/tassak-dozu/DSMaster/releases/tag/v1.0.0")
+                .is_ok()
+        );
+        assert!(check_release_url("https://evil.example.com/").is_err());
+        assert!(check_release_url("file:///etc/passwd").is_err());
+    }
+
+    /// Network test against the real GitHub API: `cargo test live_update_check -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_update_check_reaches_github() {
+        let json = fetch_latest_release_json().expect("GitHub API reachable");
+        assert!(json.contains("tag_name"));
+        // Older releases may not carry this platform's asset yet; either outcome is fine
+        // as long as the response parsed far enough to report it.
+        match parse_release_json(&json) {
+            Ok(rel) => assert!(rel.zip_url.starts_with(ALLOWED_DOWNLOAD_PREFIX)),
+            Err(err) => assert!(err.contains("missing"), "unexpected error: {err}"),
+        }
     }
 }

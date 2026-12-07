@@ -36,6 +36,8 @@ pub struct TelemetrySnapshot {
     pub mic_muted_hw: bool,
     pub gyro_dps: [f32; 3],
     pub accel_g: [f32; 3],
+    /// Fused controller orientation `[w, x, y, z]` (body → world, see `engine::imu`).
+    pub orientation: [f32; 4],
     pub bt_audio_streaming: bool,
     pub bt_haptics_streaming: bool,
     pub bt_speaker_level: u8,
@@ -43,6 +45,8 @@ pub struct TelemetrySnapshot {
     #[allow(dead_code)]
     pub bt_mic_streaming: bool,
     pub bt_mic_level: u8,
+    #[cfg(target_os = "linux")]
+    pub bt_mic_driver_conflict: bool,
     #[allow(dead_code)]
     pub virtual_audio_attached: bool,
     #[allow(dead_code)]
@@ -86,12 +90,15 @@ impl Default for TelemetrySnapshot {
             mic_muted_hw: false,
             gyro_dps: [0.0; 3],
             accel_g: [0.0; 3],
+            orientation: [1.0, 0.0, 0.0, 0.0],
             bt_audio_streaming: false,
             bt_haptics_streaming: false,
             bt_speaker_level: 0,
             bt_haptics_level: 0,
             bt_mic_streaming: false,
             bt_mic_level: 0,
+            #[cfg(target_os = "linux")]
+            bt_mic_driver_conflict: false,
             virtual_audio_attached: false,
             virtual_speaker_active: false,
             virtual_mic_active: false,

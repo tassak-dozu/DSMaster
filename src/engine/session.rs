@@ -7,12 +7,10 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
-use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
-};
 
 use super::bt_audio::{BtAudioTestSignal, BtAudioWorkerHandle};
 use super::dsx_udp::DsxOverrideState;
+use super::imu::{self, ImuClock, OrientationFilter, RecenterWatch};
 use super::keyboard::KeyboardInjector;
 use super::mouse::MouseInjector;
 use super::processing::{ProcessedInput, TurboState, apply_turbo_state, process_input};
@@ -30,9 +28,9 @@ use crate::hid::{
 };
 use crate::protocol::{
     AdaptiveTriggerEffect, BatteryStatus, BtAudioRoute, BtMicRoute,
-    DS_FEATURE_REPORT_CALIBRATION_SIZE, DS_GYRO_RES_PER_DEG_S, DualSenseButtons, ImuCalibration,
+    DS_FEATURE_REPORT_CALIBRATION_SIZE, DualSenseButtons, ImuCalibration,
     LedBrightness, MicMuteLed, OutputState, ProtocolError, Transport, VIRTUAL_SERIAL_PREFIX,
-    constants::{DS_ACC_RES_PER_G, DS_BT_MIC_VOLUME_MAX, DS_INPUT_REPORT_BT},
+    constants::{DS_BT_MIC_VOLUME_MAX, DS_INPUT_REPORT_BT},
     encode_output_report, extract_bt_mic_opus, parse_input_report,
 };
 
@@ -213,9 +211,7 @@ fn session_loop(
     dsx_override: Arc<ArcSwap<DsxOverrideState>>,
     active_usb_macs: Arc<Mutex<HashMap<u64, [u8; 6]>>>,
 ) {
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    }
+    super::rt::boost_current_thread(super::rt::ThreadPriority::Highest);
     let info = device.info().clone();
     let _usb_mac_guard = if info.transport == Transport::Usb {
         Some(UsbMacRegistration {
@@ -262,6 +258,9 @@ fn session_loop(
     let mut last_bt_activate = Instant::now();
 
     let (bt_audio_bridge, mut bt_audio_worker) = if info.transport == Transport::Bluetooth {
+        #[cfg(target_os = "linux")]
+        let bridge = Arc::new(SharedAudioBridge::for_session(session_id));
+        #[cfg(not(target_os = "linux"))]
         let bridge = Arc::new(SharedAudioBridge::new());
         let worker = BtAudioWorkerHandle::spawn(
             info.device_path.clone(),
@@ -299,6 +298,8 @@ fn session_loop(
     let mut mouse = MouseInjector::default();
     let mut keyboard = KeyboardInjector::default();
     let win_mic = WindowsMicControl::new();
+    #[cfg(target_os = "linux")]
+    let mut mic_guard = super::bt_audio::MicMuteGuard::default();
     let mut prev_mic_btn = false;
     let mut last_win_mic_poll = Instant::now() - Duration::from_secs(1);
     let mut win_mic_muted: Option<bool> = None;
@@ -306,6 +307,10 @@ fn session_loop(
     let mut clear_win_mic_led = false;
     let mut turbo_state = TurboState::default();
     let mut last_base_proc: Option<ProcessedInput> = None;
+    let mut imu_clock = ImuClock::default();
+    let mut imu_filter = OrientationFilter::new();
+    let mut imu_recenter = RecenterWatch::new();
+    let mut imu_accel_g = [0.0f32; 3];
     let mut bt_seq: u8 = 0;
     let session_start = Instant::now();
     let mut last_activity = Instant::now();
@@ -385,6 +390,22 @@ fn session_loop(
             &mut bt_seq,
         );
     }
+    // Linux: the kernel's USB audio stack never sets the DualSense's internal microphone gain
+    // (Windows/PS5 do), leaving the USB mic ~-45 dB quiet. Set it once per USB session; the
+    // user's level is then controlled through PipeWire/PulseAudio as usual.
+    #[cfg(target_os = "linux")]
+    if info.transport == Transport::Usb {
+        flush_output(
+            &mut device,
+            None,
+            &OutputState {
+                update_mic_volume: true,
+                mic_volume: DS_BT_MIC_VOLUME_MAX,
+                ..Default::default()
+            },
+            &mut bt_seq,
+        );
+    }
     let mut last_output_write = Instant::now();
 
     let mut rate_window_start = Instant::now();
@@ -427,6 +448,8 @@ fn session_loop(
                     if let (Some(br), Some(pkt)) =
                         (bt_audio_bridge.as_ref(), extract_bt_mic_opus(bytes))
                     {
+                        #[cfg(target_os = "linux")]
+                        mic_guard.audio_packet(last_report_at, bytes[11] & 0x04 != 0);
                         let _ = br.mic_opus_tx.try_send(pkt);
                     }
                     continue;
@@ -442,6 +465,15 @@ fn session_loop(
                     }
                     Err(_) => continue,
                 };
+
+                #[cfg(target_os = "linux")]
+                if let Some(br) = &bt_audio_bridge
+                    && !br.mic_driver_conflict.load(Ordering::Relaxed)
+                    && mic_guard.state_report(last_report_at, raw.buttons.contains(DualSenseButtons::MIC_MUTE), raw.mic_muted_hw)
+                {
+                    br.mic_driver_conflict.store(true, Ordering::Release);
+                    warn!("Bluetooth microphone stopped: the controller driver is treating audio packets as mute-button presses");
+                }
 
                 if !bt_link_active {
                     if let Some(fresh_mac) = device.read_feature_pairing_mac() {
@@ -499,6 +531,16 @@ fn session_loop(
                 let prof = profile_swap.load();
                 let mut proc_in = process_input(&raw, &calibration, &prof);
                 last_base_proc = Some(proc_in);
+
+                imu_accel_g = imu::accel_g(&calibration, raw.accel);
+                if imu_recenter.poll(session_id) {
+                    imu_filter.recenter(imu_accel_g);
+                }
+                imu_filter.update(
+                    imu::gyro_dps(proc_in.calibrated_gyro),
+                    imu_accel_g,
+                    imu_clock.step(raw.sensor_timestamp, now),
+                );
                 apply_turbo_state(&mut proc_in, &prof.turbo, &mut turbo_state, now);
                 mouse.update(&proc_in, &prof);
                 keyboard.update(&raw, &prof, now);
@@ -651,7 +693,7 @@ fn session_loop(
                     && cloak_enabled.load(Ordering::Acquire)
                     && bt_audio_bridge
                         .as_ref()
-                        .is_some_and(|b| b.mic_endpoint_open.load(Ordering::Acquire));
+                        .is_some_and(|b| b.mic_requested());
                 let bt_any_audio = bt_spk_active || bt_hap_active || bt_mic_active;
                 sync_virtual_audio(
                     &bt_audio_bridge,
@@ -1367,22 +1409,17 @@ fn session_loop(
             headphone_connected: processed.headphone_connected,
             mic_connected: processed.mic_connected,
             mic_muted_hw: processed.mic_muted_hw,
-            gyro_dps: [
-                processed.calibrated_gyro[0] as f32 / (DS_GYRO_RES_PER_DEG_S as f32),
-                processed.calibrated_gyro[1] as f32 / (DS_GYRO_RES_PER_DEG_S as f32),
-                processed.calibrated_gyro[2] as f32 / (DS_GYRO_RES_PER_DEG_S as f32),
-            ],
-            accel_g: [
-                processed.accel[0] as f32 / (DS_ACC_RES_PER_G as f32),
-                processed.accel[1] as f32 / (DS_ACC_RES_PER_G as f32),
-                processed.accel[2] as f32 / (DS_ACC_RES_PER_G as f32),
-            ],
+            gyro_dps: imu::gyro_dps(processed.calibrated_gyro),
+            accel_g: imu_accel_g,
+            orientation: imu_filter.quat().to_array(),
             bt_audio_streaming,
             bt_haptics_streaming,
             bt_speaker_level,
             bt_haptics_level,
             bt_mic_streaming,
             bt_mic_level,
+            #[cfg(target_os = "linux")]
+            bt_mic_driver_conflict: bt_audio_bridge.as_ref().is_some_and(|br| br.mic_driver_conflict.load(Ordering::Acquire)),
             virtual_audio_attached,
             virtual_speaker_active,
             virtual_mic_active,
@@ -1542,7 +1579,10 @@ fn reconcile_target(
                     Err(e) => warn!(error = %e, "Failed to plug in Xbox 360 virtual target"),
                 }
             } else {
+                #[cfg(windows)]
                 warn!("Xbox 360 emulation requested, but ViGEmBus is unavailable");
+                #[cfg(not(windows))]
+                warn!("Xbox 360 emulation requested, but virtual controllers are unavailable (set up permissions in Settings)");
             }
         }
         EmulationMode::DualShock4 => {
@@ -1555,7 +1595,10 @@ fn reconcile_target(
                     Err(e) => warn!(error = %e, "Failed to plug in DualShock 4 virtual target"),
                 }
             } else {
+                #[cfg(windows)]
                 warn!("DualShock 4 emulation requested, but ViGEmBus is unavailable");
+                #[cfg(not(windows))]
+                warn!("DualShock 4 emulation requested, but virtual controllers are unavailable (set up permissions in Settings)");
             }
         }
         EmulationMode::DualSense => {
