@@ -528,9 +528,7 @@ impl DsMasterView {
             cx.notify();
         });
         let focus_handle = cx.focus_handle();
-        if KEY_EVENT_HOTKEY_RECORDING {
-            window.focus(&focus_handle);
-        }
+        window.focus(&focus_handle);
 
         let mut this = Self {
             engine,
