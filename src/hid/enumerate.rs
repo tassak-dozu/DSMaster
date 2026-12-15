@@ -10,7 +10,9 @@ use crate::protocol::Transport;
 #[cfg_attr(target_os = "linux", path = "enumerate/sys_linux.rs")]
 #[cfg_attr(target_os = "macos", path = "enumerate/sys_macos.rs")]
 pub(crate) mod sys;
-pub use self::sys::{enumerate_dualsense_devices, inspect_hid_path, is_virtual_dualsense_instance};
+pub use self::sys::{enumerate_dualsense_devices, inspect_hid_path};
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
+pub use self::sys::is_virtual_dualsense_instance;
 #[cfg(windows)]
 pub(crate) use self::sys::{to_wide_null, wide_to_string};
 

@@ -48,10 +48,10 @@ pub(crate) unsafe fn device_info_from_hid(dev: IOHIDDeviceRef) -> Option<DeviceI
         .and_then(|bytes| ReportDescriptorSummary::parse(&bytes).ok());
     let is_gamepad = match &desc_summary {
         Some(summary) => summary.is_gamepad(),
-        None => {
-            unsafe { device_prop_i64(dev, "PrimaryUsagePage") } == Some(USAGE_PAGE_GENERIC_DESKTOP)
-                && unsafe { device_prop_i64(dev, "PrimaryUsage") } == Some(USAGE_GAMEPAD)
-        }
+        None => unsafe {
+            device_prop_i64(dev, "PrimaryUsagePage") == Some(USAGE_PAGE_GENERIC_DESKTOP)
+                && device_prop_i64(dev, "PrimaryUsage") == Some(USAGE_GAMEPAD)
+        },
     };
     if !is_gamepad {
         return None;

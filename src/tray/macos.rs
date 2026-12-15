@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -646,9 +646,14 @@ impl SystemTray {
         });
     }
 
-    pub fn show_notification(&self, title: &str, body: &str, _critical: bool) {
-        let title = escape_applescript(title);
-        let body = escape_applescript(body);
+    pub fn show_notification(
+        &self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        _critical: bool,
+    ) {
+        let title = escape_applescript(&title.into());
+        let body = escape_applescript(&body.into());
         let script = format!("display notification \"{body}\" with title \"{title}\"");
         let _ = thread::Builder::new()
             .name("ds-notify".to_owned())
