@@ -206,7 +206,7 @@ jobs:
 
   release-macos:
     name: Release (macOS ${{ matrix.arch }})
-    runs-on: macos-14
+    runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:
