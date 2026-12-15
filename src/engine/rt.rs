@@ -23,6 +23,25 @@ pub fn boost_current_thread(priority: ThreadPriority) {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn boost_current_thread(priority: ThreadPriority) {
+    // QOS_CLASS_USER_INTERACTIVE = 0x21, QOS_CLASS_USER_INITIATED = 0x19.
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: libc::c_int) -> libc::c_int;
+    }
+
+    let qos = match priority {
+        ThreadPriority::Highest => QOS_CLASS_USER_INTERACTIVE,
+        ThreadPriority::AboveNormal => QOS_CLASS_USER_INITIATED,
+    };
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(qos, 0);
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::boost_current_thread;
 

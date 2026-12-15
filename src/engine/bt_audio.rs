@@ -17,6 +17,7 @@ use crate::emu::audio_device::SharedAudioBridge;
 // and per-thread audio init. Everything else in this module is platform-independent.
 #[cfg_attr(windows, path = "bt_audio/sys_windows.rs")]
 #[cfg_attr(target_os = "linux", path = "bt_audio/sys_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "bt_audio/sys_macos.rs")]
 mod sys;
 #[cfg(target_os = "linux")]
 pub(crate) use self::sys::MicMuteGuard;

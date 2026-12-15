@@ -1,4 +1,5 @@
 #[cfg_attr(target_os = "linux", path = "app_watcher_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "app_watcher_macos.rs")]
 pub mod app_watcher;
 pub mod bt_audio;
 pub mod dsu;
@@ -20,6 +21,7 @@ mod uinput;
 #[path = "mic_meter_linux.rs"]
 pub mod mic_meter;
 #[cfg_attr(target_os = "linux", path = "win_mic_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "win_mic_macos.rs")]
 pub mod win_mic;
 
 pub use dsu::{DsuServer, DsuStatus};

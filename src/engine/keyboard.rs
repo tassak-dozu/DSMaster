@@ -4,10 +4,11 @@ use std::time::{Duration, Instant};
 use super::profile::{ButtonAction, ControllerProfile, MAX_MACRO_STEPS, RemappableButton};
 use crate::protocol::{DPad, DualSenseButtons, RawInputState};
 
-// OS key injection backend (`SendInput` on Windows, a uinput virtual keyboard on Linux).
+// OS key injection backend (`SendInput` on Windows, uinput on Linux, CoreGraphics on macOS).
 // Key codes are Windows virtual-key codes on every platform so profiles stay portable.
 #[cfg_attr(windows, path = "keyboard/sys_windows.rs")]
 #[cfg_attr(target_os = "linux", path = "keyboard/sys_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "keyboard/sys_macos.rs")]
 mod sys;
 use self::sys::{send_combo_down, send_combo_up};
 pub use self::sys::{poll_recorded_hotkey, send_combo_tap};

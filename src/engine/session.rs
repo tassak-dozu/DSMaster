@@ -1616,9 +1616,13 @@ fn reconcile_target(
             } else {
                 #[cfg(windows)]
                 warn!("Xbox 360 emulation requested, but ViGEmBus is unavailable");
-                #[cfg(not(windows))]
+                #[cfg(target_os = "linux")]
                 warn!(
                     "Xbox 360 emulation requested, but virtual controllers are unavailable (set up permissions in Settings)"
+                );
+                #[cfg(target_os = "macos")]
+                warn!(
+                    "Xbox 360 emulation requested, but virtual controllers are unavailable on macOS (use Passthrough mode)"
                 );
             }
         }
@@ -1634,9 +1638,13 @@ fn reconcile_target(
             } else {
                 #[cfg(windows)]
                 warn!("DualShock 4 emulation requested, but ViGEmBus is unavailable");
-                #[cfg(not(windows))]
+                #[cfg(target_os = "linux")]
                 warn!(
                     "DualShock 4 emulation requested, but virtual controllers are unavailable (set up permissions in Settings)"
+                );
+                #[cfg(target_os = "macos")]
+                warn!(
+                    "DualShock 4 emulation requested, but virtual controllers are unavailable on macOS (use Passthrough mode)"
                 );
             }
         }

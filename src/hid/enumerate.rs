@@ -5,9 +5,10 @@ use parking_lot::Mutex;
 
 use crate::protocol::Transport;
 
-// OS device enumeration (SetupAPI/CfgMgr32 on Windows, sysfs + hidraw on Linux).
+// OS device enumeration (SetupAPI/CfgMgr32 on Windows, sysfs + hidraw on Linux, IOKit on macOS).
 #[cfg_attr(windows, path = "enumerate/sys_windows.rs")]
 #[cfg_attr(target_os = "linux", path = "enumerate/sys_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "enumerate/sys_macos.rs")]
 pub(crate) mod sys;
 pub use self::sys::{enumerate_dualsense_devices, inspect_hid_path, is_virtual_dualsense_instance};
 #[cfg(windows)]

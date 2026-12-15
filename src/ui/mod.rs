@@ -4,6 +4,7 @@ mod gyro_view;
 mod icons;
 #[cfg_attr(windows, path = "native_window_windows.rs")]
 #[cfg_attr(target_os = "linux", path = "native_window_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "native_window_macos.rs")]
 pub(crate) mod native_window;
 mod platform_text;
 mod profiles_page;
@@ -518,7 +519,7 @@ impl DsMasterView {
         let window_activation_sub = cx.observe_window_activation(window, |view, window, cx| {
             // Linux can minimize to the taskbar when hiding to the tray is unavailable.
             // Restoring it there must also update the tray menu.
-            if cfg!(target_os = "linux")
+            if cfg!(any(target_os = "linux", target_os = "macos"))
                 && window.is_window_active()
                 && view.window_ctl.window_hidden.load(Ordering::Acquire)
             {
@@ -2393,12 +2394,20 @@ impl DsMasterView {
             .flex_1()
             .h_full()
             .px_4()
+            .when(cfg!(target_os = "macos"), |d| d.pl(px(80.0)))
             .flex()
             .items_center()
             .gap_3()
             .child(title);
-        if window_chrome::NATIVE_CAPTION_HIT_TEST {
+        if window_chrome::NATIVE_CAPTION_HIT_TEST || cfg!(target_os = "macos") {
             drag_area = drag_area.window_control_area(WindowControlArea::Drag);
+            if cfg!(target_os = "macos") {
+                drag_area = drag_area.on_click(|ev, window, _| {
+                    if ev.click_count() == 2 {
+                        window.zoom_window();
+                    }
+                });
+            }
         } else if frame.custom_window_controls() {
             // Start the compositor-driven move on the first drag motion (not on press), so a
             // plain click or double-click on the title bar does not begin a move grab.

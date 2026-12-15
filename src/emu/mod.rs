@@ -1,13 +1,16 @@
 pub mod audio_bridge;
 // Virtual system audio endpoints: USB/IP UAC device on Windows, PipeWire/PulseAudio on Linux.
 #[cfg_attr(target_os = "linux", path = "audio_device_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "audio_device_macos.rs")]
 pub mod audio_device;
 // Virtual DualSense: USB/IP (`usbip-win2`) on Windows, UHID on Linux.
 #[cfg_attr(target_os = "linux", path = "dualsense_linux/mod.rs")]
+#[cfg_attr(target_os = "macos", path = "dualsense_macos/mod.rs")]
 pub mod dualsense;
 pub mod mapping;
 // Virtual Xbox 360 / DualShock 4: ViGEmBus on Windows, uinput/UHID on Linux.
 #[cfg_attr(target_os = "linux", path = "vigem_linux/mod.rs")]
+#[cfg_attr(target_os = "macos", path = "vigem_macos/mod.rs")]
 pub mod vigem;
 
 use serde::{Deserialize, Serialize};
@@ -55,8 +58,12 @@ impl From<ParsedOutputReport> for FeedbackState {
 pub enum EmuError {
     #[cfg_attr(windows, error("ViGEmBus driver not found; install Nefarius ViGEmBus"))]
     #[cfg_attr(
-        not(windows),
+        target_os = "linux",
         error("virtual controllers are unavailable; set up permissions in Settings > System permissions")
+    )]
+    #[cfg_attr(
+        target_os = "macos",
+        error("virtual controller emulation is unavailable on macOS; use Passthrough mode")
     )]
     DriverNotFound,
     #[error("ViGEmBus version mismatch or rejected")]

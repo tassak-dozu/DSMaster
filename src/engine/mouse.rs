@@ -6,9 +6,10 @@ use super::processing::{ProcessedInput, compute_gyro_delta};
 use super::profile::{ControllerProfile, GyroOutputMode};
 use crate::protocol::DualSenseButtons;
 
-// OS mouse injection backend (`SendInput` on Windows, a uinput virtual mouse on Linux).
+// OS mouse injection backend (`SendInput` on Windows, uinput on Linux, CoreGraphics on macOS).
 #[cfg_attr(windows, path = "mouse/sys_windows.rs")]
 #[cfg_attr(target_os = "linux", path = "mouse/sys_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "mouse/sys_macos.rs")]
 mod sys;
 
 /// One platform-neutral relative mouse report.

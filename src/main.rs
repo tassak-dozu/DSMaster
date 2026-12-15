@@ -1,14 +1,17 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg_attr(target_os = "linux", path = "cloak/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "cloak/macos.rs")]
 mod cloak;
 #[cfg_attr(target_os = "linux", path = "drivers_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "drivers_macos.rs")]
 mod drivers;
 mod emu;
 mod engine;
 mod hid;
 mod protocol;
 #[cfg_attr(target_os = "linux", path = "startup_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "startup_macos.rs")]
 mod startup;
 mod tray;
 mod ui;
@@ -41,7 +44,7 @@ const LINUX_APP_ID: &str = "dsmaster";
 /// tracing's default (errors only); on Linux the app is often started from a terminal or
 /// under systemd/journald, where warnings and DSMaster's own info messages are useful.
 fn default_log_filter() -> tracing_subscriber::EnvFilter {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if std::env::var_os(tracing_subscriber::EnvFilter::DEFAULT_ENV).is_none() {
         return tracing_subscriber::EnvFilter::new("warn,dsmaster=info");
     }
@@ -66,12 +69,21 @@ fn platform_window_options(options: WindowOptions) -> WindowOptions {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn platform_window_options(mut options: WindowOptions) -> WindowOptions {
+    if let Some(tb) = options.titlebar.as_mut() {
+        tb.traffic_light_position = Some(gpui::point(px(14.0), px(14.0)));
+    }
+    options
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn platform_window_options(options: WindowOptions) -> WindowOptions {
     options
 }
 
-/// Raw native window id used for hide-to-tray and the window icon: the `HWND` on Windows.
+/// Raw native window id used for hide-to-tray and the window icon: the `HWND` on Windows,
+/// or the `NSView` pointer on macOS.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn native_window_id(window: &gpui::Window, _cx: &App) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -80,6 +92,7 @@ pub(crate) fn native_window_id(window: &gpui::Window, _cx: &App) -> isize {
         .ok()
         .and_then(|h| match h.as_raw() {
             RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+            RawWindowHandle::AppKit(w) => Some(w.ns_view.as_ptr() as isize),
             _ => None,
         })
         .unwrap_or(0)
@@ -99,7 +112,7 @@ pub(crate) fn native_window_id(_window: &gpui::Window, cx: &App) -> isize {
 
 fn main() {
     // Must run before any other thread exists so every thread inherits the blocked mask.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     install_termination_handler();
 
     let _ = tracing_subscriber::fmt()
@@ -182,8 +195,8 @@ fn main() {
                 view_for_close.update(cx, |v, cx| v.handle_close_request(window, cx))
             });
 
-            // GPUI on Linux ignores `show: false`; hide (or minimize) once the window exists.
-            if start_hidden && cfg!(target_os = "linux") {
+            // GPUI on Linux/macOS ignores `show: false`; hide (or minimize) once the window exists.
+            if start_hidden && cfg!(any(target_os = "linux", target_os = "macos")) {
                 let view_for_hide = view.clone();
                 window.on_next_frame(move |window, cx| {
                     view_for_hide.update(cx, |v, cx| v.hide_to_tray(window, cx));
@@ -203,7 +216,7 @@ fn main() {
 /// virtual controllers, evdev grabs and PipeWire endpoints are torn down instead of leaking.
 /// The signals are blocked process-wide and consumed by a dedicated `sigwait` thread; child
 /// processes get a reset signal mask from `std::process::Command`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn install_termination_handler() {
     // SAFETY: plain libc signal-set manipulation on locals; called before other threads exist.
     let set = unsafe {

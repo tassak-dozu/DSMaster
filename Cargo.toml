@@ -4,9 +4,9 @@ version = "0.5.1"
 edition = "2024"
 license = "MIT"
 rust-version = "1.88"
-description = "Low-latency DualSense controller manager and virtual gamepad emulator for Windows and Linux"
+description = "Low-latency DualSense controller manager and virtual gamepad emulator for Windows, Linux, and macOS"
 readme = "README.md"
-keywords = ["dualsense", "controller", "gamepad", "windows", "linux"]
+keywords = ["dualsense", "controller", "gamepad", "windows", "linux", "macos"]
 categories = ["hardware-support", "gui"]
 
 [dependencies]
@@ -68,6 +68,9 @@ x11rb = { version = "0.13", features = ["allow-unsafe-code"] }
 # StatusNotifierItem tray icon + freedesktop notifications over D-Bus (zbus is already in GPUI's tree).
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [build-dependencies]
 embed-resource = "3"
