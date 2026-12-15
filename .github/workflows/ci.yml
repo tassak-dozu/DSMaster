@@ -144,17 +144,17 @@ jobs:
 
   build-macos:
     name: Build & Test (experimental macOS ${{ matrix.arch }})
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: aarch64
             target: aarch64-apple-darwin
-            run_tests: true
+            run_tests: false
           - arch: x86_64
             target: x86_64-apple-darwin
-            run_tests: false
+            run_tests: true
 
     steps:
       - name: Checkout repository
