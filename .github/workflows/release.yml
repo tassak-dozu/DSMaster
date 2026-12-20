@@ -87,7 +87,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
           Copy-Item "target\release\dsmaster.exe" $stage -Force
-          Copy-Item "README.md" $stage -Force
+          Copy-Item "docs\README.md" $stage -Force
           Copy-Item "LICENSE" $stage -Force
 
           $zipName = "DSMaster-$tag-windows-$arch.zip"
