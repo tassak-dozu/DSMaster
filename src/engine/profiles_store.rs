@@ -286,8 +286,24 @@ fn xdg_config_home(
     home.is_absolute().then(|| home.join(".config"))
 }
 
+/// `~/Library/Application Support/DSMaster/profiles.toml` on macOS.
+#[cfg(target_os = "macos")]
+pub fn config_path() -> Option<PathBuf> {
+    macos_config_home(std::env::var_os("HOME"))
+        .map(|base| base.join("DSMaster").join("profiles.toml"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_config_home(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let home = PathBuf::from(home?);
+    home.is_absolute()
+        .then(|| home.join("Library").join("Application Support"))
+}
+
 const CONFIG_DIR_UNAVAILABLE: &str = if cfg!(windows) {
     "APPDATA environment variable not set"
+} else if cfg!(target_os = "macos") {
+    "HOME environment variable not set"
 } else {
     "Neither XDG_CONFIG_HOME nor HOME is set"
 };
@@ -302,6 +318,8 @@ pub fn open_config_dir() -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let opener = if cfg!(windows) {
         "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
     } else {
         "xdg-open"
     };
@@ -395,6 +413,17 @@ mod tests {
         assert_eq!(cfg.profile_name_for(a), "Default");
         let back: AppConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(back.controller_profiles.len(), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_config_home_resolution() {
+        assert_eq!(
+            macos_config_home(Some("/Users/u".into())),
+            Some(PathBuf::from("/Users/u/Library/Application Support"))
+        );
+        assert_eq!(macos_config_home(Some("relative".into())), None);
+        assert_eq!(macos_config_home(None), None);
     }
 
     #[test]

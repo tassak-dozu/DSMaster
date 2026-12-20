@@ -204,9 +204,61 @@ jobs:
             dist/DSMaster-*-linux-${{ matrix.arch }}.tar.gz
             dist/SHA256SUMS-linux-${{ matrix.arch }}.txt
 
+  release-macos:
+    name: Release (macOS ${{ matrix.arch }})
+    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+            run_tests: false
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            run_tests: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        if: matrix.run_tests
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package macOS bundle & partial checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="dev-${GITHUB_SHA:0:7}"
+          fi
+          sh packaging/macos/package.sh "$tag" "${{ matrix.arch }}" "target/${{ matrix.target }}/release/dsmaster"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsmaster-release-macos-${{ matrix.arch }}
+          path: |
+            dist/DSMaster-*-macos-${{ matrix.arch }}.tar.gz
+            dist/SHA256SUMS-macos-${{ matrix.arch }}.txt
+
   publish:
     name: Publish release
-    needs: [release-windows, release-linux]
+    needs: [release-windows, release-linux, release-macos]
     runs-on: ubuntu-latest
 
     steps:

@@ -1,8 +1,10 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg_attr(target_os = "linux", path = "cloak/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "cloak/macos.rs")]
 mod cloak;
 #[cfg_attr(target_os = "linux", path = "drivers_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "drivers_macos.rs")]
 mod drivers;
 mod emu;
 mod engine;
@@ -10,6 +12,7 @@ mod hid;
 pub(crate) mod perf;
 mod protocol;
 #[cfg_attr(target_os = "linux", path = "startup_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "startup_macos.rs")]
 mod startup;
 mod tray;
 mod ui;
@@ -39,7 +42,7 @@ const LINUX_APP_ID: &str = "dsmaster";
 /// tracing's default (errors only); on Linux the app is often started from a terminal or
 /// under systemd/journald, where warnings and DSMaster's own info messages are useful.
 fn default_log_filter() -> tracing_subscriber::EnvFilter {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if std::env::var_os(tracing_subscriber::EnvFilter::DEFAULT_ENV).is_none() {
         return tracing_subscriber::EnvFilter::new("warn,dsmaster=info");
     }
@@ -64,7 +67,15 @@ pub(crate) fn platform_window_options(options: WindowOptions) -> WindowOptions {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(crate) fn platform_window_options(mut options: WindowOptions) -> WindowOptions {
+    if let Some(tb) = options.titlebar.as_mut() {
+        tb.traffic_light_position = Some(gpui::point(px(14.0), px(14.0)));
+    }
+    options
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn platform_window_options(options: WindowOptions) -> WindowOptions {
     options
 }
@@ -85,7 +96,8 @@ pub(crate) fn main_window_options(show: bool, cx: &App) -> WindowOptions {
     platform_window_options(options)
 }
 
-/// Raw native window id used for hide-to-tray and the window icon: the `HWND` on Windows.
+/// Raw native window id used for hide-to-tray and the window icon: the `HWND` on Windows,
+/// or the `NSView` pointer on macOS.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn native_window_id(window: &gpui::Window, _cx: &App) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -94,6 +106,7 @@ pub(crate) fn native_window_id(window: &gpui::Window, _cx: &App) -> isize {
         .ok()
         .and_then(|h| match h.as_raw() {
             RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+            RawWindowHandle::AppKit(w) => Some(w.ns_view.as_ptr() as isize),
             _ => None,
         })
         .unwrap_or(0)
@@ -121,7 +134,7 @@ pub(crate) fn native_window_id(window: &gpui::Window, cx: &App) -> isize {
 
 fn main() {
     // Must run before any other thread exists so every thread inherits the blocked mask.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     install_termination_handler();
 
     let _ = tracing_subscriber::fmt()
@@ -160,7 +173,10 @@ fn main() {
     let start_hidden = initial_config.work_in_background && initial_config.start_minimized;
     let mut engine_opt = Some(Engine::start(initial_config.clone()).map_err(|e| e.to_string()));
 
-    Application::new().run(move |cx: &mut App| {
+    let app = Application::new();
+    #[cfg(target_os = "macos")]
+    app.on_reopen(|cx| ui::handle_macos_reopen(cx));
+    app.run(move |cx: &mut App| {
         let _ = cx.text_system().add_fonts(vec![
             Cow::Borrowed(include_bytes!("../assets/fonts/DMSans-400.ttf").as_slice()),
             Cow::Borrowed(include_bytes!("../assets/fonts/DMSans-500.ttf").as_slice()),
@@ -188,7 +204,7 @@ fn main() {
 /// virtual controllers, evdev grabs and PipeWire endpoints are torn down instead of leaking.
 /// The signals are blocked process-wide and consumed by a dedicated `sigwait` thread; child
 /// processes get a reset signal mask from `std::process::Command`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn install_termination_handler() {
     // SAFETY: plain libc signal-set manipulation on locals; called before other threads exist.
     let set = unsafe {
@@ -217,6 +233,7 @@ fn install_termination_handler() {
             } else {
                 // App hadn't registered its quit channel yet; still wait for any virtual audio
                 // teardown so PipeWire/PulseAudio modules are not left behind.
+                #[cfg(target_os = "linux")]
                 emu::audio_device::wait_for_teardown(std::time::Duration::from_secs(2));
             }
             std::process::exit(0);

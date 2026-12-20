@@ -19,6 +19,7 @@ use parking_lot::Mutex;
 
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
+#[cfg_attr(target_os = "macos", path = "macos.rs")]
 mod platform;
 pub use self::platform::{
     apply_and_relaunch, cleanup_old_binary, open_release_url, wait_for_parent_exit_if_requested,
@@ -79,6 +80,26 @@ const LINUX_X86_64_ASSET: ReleaseAssetSpec = ReleaseAssetSpec {
 const LINUX_AARCH64_ASSET: ReleaseAssetSpec = ReleaseAssetSpec {
     suffix: "-linux-aarch64.tar.gz",
     missing_message: "Release is missing the Linux aarch64 tar.gz asset",
+};
+
+/// `DSMaster-<tag>-macos-x86_64.tar.gz` (also exercised by the tests on every platform).
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+const MACOS_X86_64_ASSET: ReleaseAssetSpec = ReleaseAssetSpec {
+    suffix: "-macos-x86_64.tar.gz",
+    missing_message: "Release is missing the macOS x86_64 tar.gz asset",
+};
+
+/// `DSMaster-<tag>-macos-aarch64.tar.gz` (also exercised by the tests on every platform).
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+const MACOS_AARCH64_ASSET: ReleaseAssetSpec = ReleaseAssetSpec {
+    suffix: "-macos-aarch64.tar.gz",
+    missing_message: "Release is missing the macOS aarch64 tar.gz asset",
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -988,6 +1009,8 @@ mod tests {
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-windows-arm64.zip"},
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-linux-x86_64.tar.gz"},
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-linux-aarch64.tar.gz"},
+                {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-macos-x86_64.tar.gz"},
+                {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/DSMaster-v0.5.0-macos-aarch64.tar.gz"},
                 {"browser_download_url": "https://github.com/tassak-dozu/DSMaster/releases/download/v0.5.0/SHA256SUMS.txt"}
             ]
         }"#;
@@ -1069,6 +1092,10 @@ mod tests {
         assert!(LINUX_AARCH64_ASSET.matches("dsmaster-v1.2.3-linux-aarch64.tar.gz"));
         assert!(!LINUX_AARCH64_ASSET.matches("dsmaster-v1.2.3-linux-x86_64.tar.gz"));
         assert!(!LINUX_AARCH64_ASSET.matches("other-v1.2.3-linux-aarch64.tar.gz"));
+        assert!(MACOS_X86_64_ASSET.matches("dsmaster-v1.2.3-macos-x86_64.tar.gz"));
+        assert!(!MACOS_X86_64_ASSET.matches("dsmaster-v1.2.3-macos-aarch64.tar.gz"));
+        assert!(MACOS_AARCH64_ASSET.matches("dsmaster-v1.2.3-macos-aarch64.tar.gz"));
+        assert!(!MACOS_AARCH64_ASSET.matches("dsmaster-v1.2.3-macos-x86_64.tar.gz"));
     }
 
     #[test]

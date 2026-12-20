@@ -4,6 +4,7 @@ pub(crate) mod gyro_view;
 mod icons;
 #[cfg_attr(windows, path = "native_window_windows.rs")]
 #[cfg_attr(target_os = "linux", path = "native_window_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "native_window_macos.rs")]
 pub(crate) mod native_window;
 mod platform_text;
 mod profiles_page;
@@ -1275,6 +1276,12 @@ fn open_main_window(stash: BackgroundStash, show: bool, cx: &mut App) {
         window.on_window_should_close(cx, move |window, cx| {
             view_for_close.update(cx, |v, cx| v.handle_close_request(window, cx))
         });
+        if !show && cfg!(target_os = "macos") {
+            let view_for_hide = view.clone();
+            window.on_next_frame(move |window, cx| {
+                view_for_hide.update(cx, |v, cx| v.hide_to_tray(window, cx));
+            });
+        }
         view
     }) else {
         return;
@@ -1367,6 +1374,12 @@ fn dispatch_tray_action(action: TrayAction, cx: &mut App) {
             }
         }
     }
+}
+
+/// Restores the main window when the user clicks DSMaster's Dock icon on macOS.
+#[cfg(target_os = "macos")]
+pub fn handle_macos_reopen(cx: &mut App) {
+    dispatch_tray_action(TrayAction::ShowWindow, cx);
 }
 
 /// Application entry point invoked inside GPUI's `Application::run`.
@@ -1585,7 +1598,7 @@ impl DsMasterView {
             }
             // Linux can minimize to the taskbar when hiding to the tray is unavailable.
             // Restoring it there must also update the tray menu.
-            if cfg!(target_os = "linux")
+            if cfg!(any(target_os = "linux", target_os = "macos"))
                 && view.window_active
                 && view.window_ctl.window_hidden.load(Ordering::Acquire)
             {
@@ -1943,9 +1956,13 @@ impl DsMasterView {
             cx.notify();
             return;
         }
-        if cfg!(target_os = "linux")
+        if cfg!(any(target_os = "linux", target_os = "macos"))
             && self.recording_hotkey.is_none()
-            && ev.keystroke.modifiers.control
+            && (if cfg!(target_os = "macos") {
+                ev.keystroke.modifiers.platform
+            } else {
+                ev.keystroke.modifiers.control
+            })
             && !ev.keystroke.modifiers.alt
             && !ev.keystroke.modifiers.shift
             && ev.keystroke.key.eq_ignore_ascii_case("q")
@@ -3394,12 +3411,20 @@ impl DsMasterView {
             .flex_1()
             .h_full()
             .px_4()
+            .when(cfg!(target_os = "macos"), |d| d.pl(px(80.0)))
             .flex()
             .items_center()
             .gap_3()
             .child(title);
-        if window_chrome::NATIVE_CAPTION_HIT_TEST {
+        if window_chrome::NATIVE_CAPTION_HIT_TEST || cfg!(target_os = "macos") {
             drag_area = drag_area.window_control_area(WindowControlArea::Drag);
+            if cfg!(target_os = "macos") {
+                drag_area = drag_area.on_click(|ev, window, _| {
+                    if ev.click_count() == 2 {
+                        window.zoom_window();
+                    }
+                });
+            }
         } else if frame.custom_window_controls() {
             // Start the compositor-driven move on the first drag motion (not on press), so a
             // plain click or double-click on the title bar does not begin a move grab.

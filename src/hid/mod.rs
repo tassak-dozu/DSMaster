@@ -1,16 +1,21 @@
 #[cfg_attr(target_os = "linux", path = "bt_power_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "bt_power_macos.rs")]
 pub mod bt_power;
 #[cfg_attr(target_os = "linux", path = "device_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "device_macos.rs")]
 pub mod device;
 pub mod enumerate;
 #[cfg_attr(target_os = "linux", path = "hotplug_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "hotplug_macos.rs")]
 pub mod hotplug;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_sys;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_sys;
 #[cfg(all(test, target_os = "linux"))]
 mod live_uhid_tests;
 pub mod mac;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod report_descriptor;
 
 use thiserror::Error;

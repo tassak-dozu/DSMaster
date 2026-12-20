@@ -53,6 +53,7 @@ fn steam_libraries() -> Vec<PathBuf> {
         home.join(".local/share/Steam"),
         home.join(".steam/steam"),
         home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+        home.join("Library/Application Support/Steam"),
     ];
     let mut libs = Vec::new();
     let mut push_unique = |p: PathBuf| {

@@ -141,3 +141,57 @@ jobs:
           path: dist/DSMaster-*-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
           retention-days: 14
+
+  build-macos:
+    name: Build & Test (experimental macOS ${{ matrix.arch }})
+    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+            run_tests: false
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            run_tests: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        if: matrix.run_tests
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package macOS app bundle
+        run: |
+          sh -n packaging/macos/package.sh
+          tag="dev-${GITHUB_SHA:0:7}"
+          sh packaging/macos/package.sh "$tag" "${{ matrix.arch }}" "target/${{ matrix.target }}/release/dsmaster"
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          name="DSMaster-${tag}-macos-${{ matrix.arch }}"
+          tar -xzf "dist/$name.tar.gz" -C "$work"
+          test -x "$work/$name/DSMaster.app/Contents/MacOS/dsmaster"
+          test -f "$work/$name/DSMaster.app/Contents/Resources/DSMaster.icns"
+          plutil -lint "$work/$name/DSMaster.app/Contents/Info.plist"
+
+      - name: Upload macOS archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsmaster-macos-${{ matrix.arch }}
+          path: dist/DSMaster-*-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14

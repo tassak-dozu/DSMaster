@@ -4,9 +4,9 @@ version = "0.5.1"
 edition = "2024"
 license = "MIT"
 rust-version = "1.88"
-description = "Low-latency DualSense controller manager and virtual gamepad emulator for Windows and Linux"
+description = "Low-latency DualSense controller manager and virtual gamepad emulator for Windows, Linux, and macOS"
 readme = "README.md"
-keywords = ["dualsense", "controller", "gamepad", "windows", "linux"]
+keywords = ["dualsense", "controller", "gamepad", "windows", "linux", "macos"]
 categories = ["hardware-support", "gui"]
 
 [features]
@@ -78,6 +78,9 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

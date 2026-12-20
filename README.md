@@ -142,6 +142,17 @@ sh packaging/linux/package.sh v0.5.0 aarch64 target/aarch64-unknown-linux-gnu/re
 
 Set `RUST_LOG` (e.g. `RUST_LOG=dsmaster=debug`) to change the log level; Linux builds log warnings and DSMaster's own info messages to stderr by default.
 
+### Build on macOS
+
+Requires macOS 12+ with Xcode Command Line Tools (`xcode-select --install`) and the current stable Rust toolchain:
+
+```sh
+cargo build --locked --release
+sh packaging/macos/package.sh v0.5.1
+```
+
+This creates `dist/DSMaster-v0.5.1-macos-<arch>.tar.gz` containing `DSMaster.app`. Grant **Input Monitoring** and **Accessibility** in **System Settings → Privacy & Security** so DSMaster can read DualSense HID reports and inject touchpad mouse / gyro aim / keyboard hotkeys. Virtual gamepad emulation (Xbox 360 / DS4 / Virtual DualSense) is unavailable on macOS without a signed Apple DriverKit extension; use **Passthrough** mode for native DualSense support.
+
 ### Tests
 
 ```sh
