@@ -29,9 +29,6 @@ const SHOW_REQUEST: &str = "show";
 
 const TAG_TOGGLE_VISIBILITY: isize = 1;
 const TAG_EMU_NONE: isize = 10;
-const TAG_EMU_X360: isize = 11;
-const TAG_EMU_DS4: isize = 12;
-const TAG_EMU_DS: isize = 13;
 const TAG_QUIT: isize = 99;
 
 #[repr(C)]
@@ -344,6 +341,7 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
         .ok()?;
 
@@ -404,9 +402,6 @@ unsafe extern "C" fn on_menu_item(_this: *mut c_void, _sel: *mut c_void, sender:
     let action = match tag {
         TAG_TOGGLE_VISIBILITY => TrayAction::ToggleVisibility,
         TAG_EMU_NONE => TrayAction::SetEmulation(EmulationMode::None),
-        TAG_EMU_X360 => TrayAction::SetEmulation(EmulationMode::Xbox360),
-        TAG_EMU_DS4 => TrayAction::SetEmulation(EmulationMode::DualShock4),
-        TAG_EMU_DS => TrayAction::SetEmulation(EmulationMode::DualSense),
         TAG_QUIT => TrayAction::Quit,
         _ => return,
     };
@@ -499,21 +494,6 @@ unsafe fn build_menu(state: &TrayState) -> *mut c_void {
         "Mode: Passthrough",
         TAG_EMU_NONE,
         state.emulation == EmulationMode::None,
-    );
-    add_entry(
-        "Mode: Xbox 360",
-        TAG_EMU_X360,
-        state.emulation == EmulationMode::Xbox360,
-    );
-    add_entry(
-        "Mode: DualShock 4",
-        TAG_EMU_DS4,
-        state.emulation == EmulationMode::DualShock4,
-    );
-    add_entry(
-        "Mode: DualSense",
-        TAG_EMU_DS,
-        state.emulation == EmulationMode::DualSense,
     );
     add_sep();
     add_entry("Quit DSMaster", TAG_QUIT, false);
@@ -627,31 +607,38 @@ impl SystemTray {
 
     pub fn update_state(&self, next: TrayState) {
         let items = Arc::clone(&self.items);
+        let tooltip = next.tooltip();
+        let (mw, mh, mrgba) = if !next.separate_battery_icon && next.connected_count > 0 {
+            render_battery_icon_rgba(36, 36, next.battery_percent, next.battery_charging)
+        } else if let Some(rgba) = cached_tray_app_icon_rgba() {
+            (36, 36, rgba.to_vec())
+        } else {
+            render_battery_icon_rgba(36, 36, None, false)
+        };
+        let battery_icon = if next.separate_battery_icon && next.connected_count > 0 {
+            Some(render_battery_icon_rgba(
+                36,
+                36,
+                next.battery_percent,
+                next.battery_charging,
+            ))
+        } else {
+            None
+        };
+
         run_on_main_thread(move || unsafe {
             let pool = objc_autoreleasePoolPush();
             let mut guard = items.lock();
             if guard.main_item == 0 {
                 guard.main_item = create_status_item();
             }
-            let tooltip = next.tooltip();
             let menu = build_menu(&next);
-
-            let (mw, mh, mrgba) = if !next.separate_battery_icon && next.connected_count > 0 {
-                render_battery_icon_rgba(36, 36, next.battery_percent, next.battery_charging)
-            } else if let Some(rgba) = render_app_icon_rgba(36) {
-                (36, 36, rgba)
-            } else {
-                render_battery_icon_rgba(36, 36, None, false)
-            };
             apply_status_item(guard.main_item, &mrgba, mw, mh, &tooltip, menu);
 
-            let want_battery_item = next.separate_battery_icon && next.connected_count > 0;
-            if want_battery_item {
+            if let Some((bw, bh, brgba)) = battery_icon {
                 if guard.battery_item == 0 {
                     guard.battery_item = create_status_item();
                 }
-                let (bw, bh, brgba) =
-                    render_battery_icon_rgba(36, 36, next.battery_percent, next.battery_charging);
                 let bmenu = build_menu(&next);
                 apply_status_item(guard.battery_item, &brgba, bw, bh, &tooltip, bmenu);
             } else if guard.battery_item != 0 {
@@ -701,6 +688,11 @@ impl Drop for SystemTray {
             objc_autoreleasePoolPop(pool);
         });
     }
+}
+
+fn cached_tray_app_icon_rgba() -> Option<&'static [u8]> {
+    static ICON: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    ICON.get_or_init(|| render_app_icon_rgba(36)).as_deref()
 }
 
 fn escape_applescript(s: &str) -> String {

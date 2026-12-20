@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -246,7 +246,7 @@ struct AsyncWriter {
 }
 
 impl AsyncWriter {
-    fn spawn(dev_ptr: usize, slot_len: usize) -> Result<Self, HidError> {
+    fn spawn(dev_ptr: usize, slot_len: usize, io_lock: Arc<Mutex<()>>) -> Result<Self, HidError> {
         let shared = Arc::new(WriterShared {
             queue: Mutex::new(WriteQueue {
                 slots: (0..WRITE_QUEUE_DEPTH)
@@ -264,7 +264,7 @@ impl AsyncWriter {
         let shared_c = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("ds-hid-writer".to_owned())
-            .spawn(move || writer_loop(dev_ptr, &shared_c, slot_len))
+            .spawn(move || writer_loop(dev_ptr, &shared_c, slot_len, &io_lock))
             .map_err(|e| HidError::Os("spawn(hid writer)", e.raw_os_error().unwrap_or(1) as u32))?;
         Ok(Self {
             shared,
@@ -318,7 +318,7 @@ impl Drop for AsyncWriter {
     }
 }
 
-fn writer_loop(dev_ptr: usize, shared: &WriterShared, slot_len: usize) {
+fn writer_loop(dev_ptr: usize, shared: &WriterShared, slot_len: usize, io_lock: &Mutex<()>) {
     let mut local = vec![0u8; slot_len];
     let mut logged = false;
     loop {
@@ -339,7 +339,10 @@ fn writer_loop(dev_ptr: usize, shared: &WriterShared, slot_len: usize) {
         };
         shared.not_full.notify_one();
 
-        let rc = set_output_report(dev_ptr, &local[..len]);
+        let rc = {
+            let _io = io_lock.lock();
+            set_output_report(dev_ptr, &local[..len])
+        };
         if rc == kIOReturnSuccess {
             logged = false;
         } else {
@@ -358,8 +361,9 @@ fn writer_loop(dev_ptr: usize, shared: &WriterShared, slot_len: usize) {
 pub struct DualSenseDevice {
     info: DeviceInfo,
     dev: CfRef,
+    io_lock: Arc<Mutex<()>>,
     read_shared: Arc<ReadShared>,
-    runloop_ptr: Arc<AtomicUsize>,
+    runloop_ptr: Arc<Mutex<Option<usize>>>,
     runloop_stop: Arc<AtomicBool>,
     runloop_thread: Option<JoinHandle<()>>,
     writer: Option<AsyncWriter>,
@@ -369,8 +373,9 @@ pub struct DualSenseDevice {
     raw_calibration_05: Cell<Option<[u8; DS_FEATURE_REPORT_CALIBRATION_SIZE]>>,
 }
 
-// `IOHIDDeviceRef` is opened and scheduled on its dedicated runloop thread; feature/output
-// reports are thread-safe in IOKit, and `DualSenseDevice` is owned by one session thread.
+// `IOHIDDeviceRef` is opened and scheduled on its dedicated runloop thread; synchronous
+// feature/output report calls are serialized via `io_lock`, and `DualSenseDevice` is owned
+// by one session thread.
 unsafe impl Send for DualSenseDevice {}
 
 impl DualSenseDevice {
@@ -402,8 +407,10 @@ impl DualSenseDevice {
             cancelled: AtomicBool::new(false),
         });
 
+        let io_lock = Arc::new(Mutex::new(()));
         let dev_ptr = dev.as_mut_ptr() as usize;
-        let writer = match AsyncWriter::spawn(dev_ptr, info.output_report_len) {
+        let writer = match AsyncWriter::spawn(dev_ptr, info.output_report_len, Arc::clone(&io_lock))
+        {
             Ok(w) => w,
             Err(e) => {
                 unsafe { IOHIDDeviceClose(dev.as_mut_ptr(), kIOHIDOptionsTypeNone) };
@@ -411,7 +418,7 @@ impl DualSenseDevice {
             }
         };
 
-        let runloop_ptr = Arc::new(AtomicUsize::new(0));
+        let runloop_ptr = Arc::new(Mutex::new(None));
         let runloop_stop = Arc::new(AtomicBool::new(false));
         let rl_ready = Arc::new((Mutex::new(false), Condvar::new()));
         let rl_ptr_c = Arc::clone(&runloop_ptr);
@@ -445,7 +452,7 @@ impl DualSenseDevice {
                         kCFRunLoopDefaultMode,
                     );
                 }
-                rl_ptr_c.store(rl as usize, Ordering::Release);
+                *rl_ptr_c.lock() = Some(rl as usize);
                 {
                     let mut started = rl_ready_c.0.lock();
                     *started = true;
@@ -455,6 +462,10 @@ impl DualSenseDevice {
                 while !rl_stop_c.load(Ordering::Acquire) {
                     unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0) };
                 }
+
+                // Clear the stored CFRunLoopRef while this thread (and its runloop) is still
+                // alive so `Drop` can never pass a destroyed CFRunLoopRef to `CFRunLoopStop`.
+                *rl_ptr_c.lock() = None;
 
                 unsafe {
                     IOHIDDeviceRegisterInputReportCallback(
@@ -501,6 +512,7 @@ impl DualSenseDevice {
         Ok(Self {
             info,
             dev,
+            io_lock,
             read_shared,
             runloop_ptr,
             runloop_stop,
@@ -537,30 +549,27 @@ impl DualSenseDevice {
 
     fn get_feature(&self, id: u8, min_len: usize) -> Result<Vec<u8>, IOReturn> {
         let cap = self.info.feature_report_len.max(min_len).min(MAX_REPORT_LEN);
-        let mut buf = vec![0u8; cap];
+        // Reserve one extra byte so prepending a stripped report ID never drops the last byte.
+        let mut buf = vec![0u8; cap + 1];
         buf[0] = id;
         let mut len = cap as CFIndex;
-        let rc = unsafe {
-            IOHIDDeviceGetReport(
-                self.dev.as_mut_ptr(),
-                kIOHIDReportTypeFeature,
-                CFIndex::from(id),
-                buf.as_mut_ptr(),
-                &mut len,
-            )
+        let rc = {
+            let _io = self.io_lock.lock();
+            unsafe {
+                IOHIDDeviceGetReport(
+                    self.dev.as_mut_ptr(),
+                    kIOHIDReportTypeFeature,
+                    CFIndex::from(id),
+                    buf.as_mut_ptr(),
+                    &mut len,
+                )
+            }
         };
         if rc != kIOReturnSuccess {
             return Err(rc);
         }
-        let actual = usize::try_from(len).unwrap_or(0).min(buf.len());
-        if id != 0 && actual > 0 && buf[0] != id {
-            let shifted = actual.min(buf.len().saturating_sub(1));
-            buf.copy_within(..shifted, 1);
-            buf[0] = id;
-            buf.truncate((shifted + 1).max(min_len.min(buf.len())));
-        } else {
-            buf.truncate(actual.max(min_len.min(buf.len())));
-        }
+        let actual = usize::try_from(len).unwrap_or(0).min(cap);
+        normalize_feature_report(&mut buf, id, actual);
         Ok(buf)
     }
 
@@ -646,14 +655,30 @@ impl Drop for DualSenseDevice {
         // Stop writer before closing the IOHIDDevice.
         drop(self.writer.take());
         self.runloop_stop.store(true, Ordering::Release);
-        let rl = self.runloop_ptr.load(Ordering::Acquire) as CFRunLoopRef;
-        if !rl.is_null() {
-            unsafe { CFRunLoopStop(rl) };
+        {
+            let rl_guard = self.runloop_ptr.lock();
+            if let Some(rl) = *rl_guard {
+                unsafe { CFRunLoopStop(rl as CFRunLoopRef) };
+            }
         }
         if let Some(t) = self.runloop_thread.take() {
             let _ = t.join();
         }
         unsafe { IOHIDDeviceClose(self.dev.as_mut_ptr(), kIOHIDOptionsTypeNone) };
+    }
+}
+
+fn normalize_feature_report(buf: &mut Vec<u8>, id: u8, actual: usize) {
+    let actual = actual.min(buf.len());
+    if id != 0 && actual > 0 && buf[0] != id {
+        if buf.len() < actual + 1 {
+            buf.resize(actual + 1, 0);
+        }
+        buf.copy_within(..actual, 1);
+        buf[0] = id;
+        buf.truncate(actual + 1);
+    } else {
+        buf.truncate(actual);
     }
 }
 
@@ -753,5 +778,18 @@ mod tests {
         assert_eq!(len, 2);
         assert_eq!(out[0], 0x01);
         assert_eq!(out[1], 3);
+    }
+
+    #[test]
+    fn normalize_feature_report_prepends_missing_id_without_truncating() {
+        // IOKit stripped the leading report ID and filled the 4-byte payload.
+        let mut buf = vec![0xAA, 0xBB, 0xCC, 0xDD, 0x00];
+        normalize_feature_report(&mut buf, 0x05, 4);
+        assert_eq!(buf, vec![0x05, 0xAA, 0xBB, 0xCC, 0xDD]);
+
+        // IOKit kept the leading report ID and returned a short 3-byte report.
+        let mut short = vec![0x05, 0x11, 0x22, 0x00, 0x00];
+        normalize_feature_report(&mut short, 0x05, 3);
+        assert_eq!(short, vec![0x05, 0x11, 0x22]);
     }
 }

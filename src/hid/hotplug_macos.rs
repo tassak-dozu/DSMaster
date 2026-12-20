@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -30,7 +30,7 @@ pub enum HotPlugEvent {
 
 pub struct HotPlugMonitor {
     rx: Receiver<HotPlugEvent>,
-    runloop_ptr: Arc<AtomicUsize>,
+    runloop_ptr: Arc<Mutex<Option<usize>>>,
     runloop_stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -75,7 +75,7 @@ unsafe extern "C" fn on_device_removed(
 impl HotPlugMonitor {
     pub fn new() -> Result<Self, HidError> {
         let (tx, rx) = bounded(64);
-        let runloop_ptr = Arc::new(AtomicUsize::new(0));
+        let runloop_ptr = Arc::new(Mutex::new(None));
         let runloop_stop = Arc::new(AtomicBool::new(false));
         let ready = Arc::new((Mutex::new(false), Condvar::new()));
 
@@ -126,6 +126,16 @@ impl HotPlugMonitor {
                         "IOHIDManagerOpen failed; controller hot-plug detection unavailable"
                     );
                     unsafe {
+                        IOHIDManagerRegisterDeviceMatchingCallback(
+                            mgr.as_mut_ptr(),
+                            None,
+                            ptr::null_mut(),
+                        );
+                        IOHIDManagerRegisterDeviceRemovalCallback(
+                            mgr.as_mut_ptr(),
+                            None,
+                            ptr::null_mut(),
+                        );
                         IOHIDManagerUnscheduleFromRunLoop(
                             mgr.as_mut_ptr(),
                             rl,
@@ -138,7 +148,7 @@ impl HotPlugMonitor {
                     return;
                 }
 
-                rl_ptr_c.store(rl as usize, Ordering::Release);
+                *rl_ptr_c.lock() = Some(rl as usize);
                 {
                     let mut done = ready_c.0.lock();
                     *done = true;
@@ -148,6 +158,10 @@ impl HotPlugMonitor {
                 while !rl_stop_c.load(Ordering::Acquire) {
                     unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0) };
                 }
+
+                // Clear the stored CFRunLoopRef while this thread (and its runloop) is still
+                // alive so `Drop` can never pass a destroyed CFRunLoopRef to `CFRunLoopStop`.
+                *rl_ptr_c.lock() = None;
 
                 unsafe {
                     IOHIDManagerRegisterDeviceMatchingCallback(
@@ -191,9 +205,11 @@ impl HotPlugMonitor {
 impl Drop for HotPlugMonitor {
     fn drop(&mut self) {
         self.runloop_stop.store(true, Ordering::Release);
-        let rl = self.runloop_ptr.load(Ordering::Acquire) as CFRunLoopRef;
-        if !rl.is_null() {
-            unsafe { CFRunLoopStop(rl) };
+        {
+            let rl_guard = self.runloop_ptr.lock();
+            if let Some(rl) = *rl_guard {
+                unsafe { CFRunLoopStop(rl as CFRunLoopRef) };
+            }
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();

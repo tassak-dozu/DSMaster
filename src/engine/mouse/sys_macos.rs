@@ -86,6 +86,11 @@ unsafe extern "C" {
     fn CGEventSetIntegerValueField(event: CGEventRef, field: CGEventField, value: i64);
     fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
     fn CGMainDisplayID() -> CGDirectDisplayID;
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut CGDirectDisplayID,
+        display_count: *mut u32,
+    ) -> i32;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
 }
 
@@ -166,25 +171,76 @@ fn post_scroll(pixels: i32) {
     }
 }
 
+fn active_display_bounds() -> Vec<CGRect> {
+    let mut ids = [0 as CGDirectDisplayID; 16];
+    let mut count: u32 = 0;
+    let rc = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if rc == 0 && count > 0 {
+        let n = (count as usize).min(ids.len());
+        let mut rects = Vec::with_capacity(n);
+        for &id in &ids[..n] {
+            let r = unsafe { CGDisplayBounds(id) };
+            if r.size.width > 0.0 && r.size.height > 0.0 {
+                rects.push(r);
+            }
+        }
+        if !rects.is_empty() {
+            return rects;
+        }
+    }
+    let main = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+    if main.size.width > 0.0 && main.size.height > 0.0 {
+        vec![main]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Clamps `pt` to the closest point inside any active display so the cursor can traverse
+/// multi-monitor arrangements without escaping off-screen.
+fn clamp_to_displays(pt: CGPoint, displays: &[CGRect]) -> CGPoint {
+    if displays.is_empty() {
+        return pt;
+    }
+    let mut best = pt;
+    let mut best_dist_sq = f64::INFINITY;
+    for r in displays {
+        if r.size.width <= 0.0 || r.size.height <= 0.0 {
+            continue;
+        }
+        let max_x = (r.origin.x + r.size.width - 1.0).max(r.origin.x);
+        let max_y = (r.origin.y + r.size.height - 1.0).max(r.origin.y);
+        let cx = pt.x.clamp(r.origin.x, max_x);
+        let cy = pt.y.clamp(r.origin.y, max_y);
+        let dx = pt.x - cx;
+        let dy = pt.y - cy;
+        let dist_sq = dx * dx + dy * dy;
+        if dist_sq == 0.0 {
+            return pt;
+        }
+        if dist_sq < best_dist_sq {
+            best_dist_sq = dist_sq;
+            best = CGPoint { x: cx, y: cy };
+        }
+    }
+    best
+}
+
 pub(super) fn send_mouse_batch(events: &[MouseEvent]) {
     if events.is_empty() {
         return;
     }
     let mut pos = current_cursor_pos();
-    let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
-    let max_x = (bounds.origin.x + bounds.size.width - 1.0).max(bounds.origin.x);
-    let max_y = (bounds.origin.y + bounds.size.height - 1.0).max(bounds.origin.y);
+    let displays = active_display_bounds();
     let mut wheel_rem = WHEEL_REMAINDER.lock();
 
     for ev in events {
         if ev.dx != 0 || ev.dy != 0 {
-            if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
-                pos.x = (pos.x + f64::from(ev.dx)).clamp(bounds.origin.x, max_x);
-                pos.y = (pos.y + f64::from(ev.dy)).clamp(bounds.origin.y, max_y);
-            } else {
-                pos.x += f64::from(ev.dx);
-                pos.y += f64::from(ev.dy);
-            }
+            let next = CGPoint {
+                x: pos.x + f64::from(ev.dx),
+                y: pos.y + f64::from(ev.dy),
+            };
+            pos = clamp_to_displays(next, &displays);
             let (ev_type, btn) = motion_event_type(
                 LEFT_HELD.load(Ordering::Relaxed),
                 RIGHT_HELD.load(Ordering::Relaxed),
@@ -245,5 +301,30 @@ mod tests {
         assert_eq!(rem, 0);
         assert_eq!(accumulate_wheel_pixels(-120, &mut rem), -PIXELS_PER_NOTCH);
         assert_eq!(rem, 0);
+    }
+
+    #[test]
+    fn clamp_to_displays_allows_moving_across_monitors() {
+        let displays = [
+            CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: 1920.0,
+                    height: 1080.0,
+                },
+            },
+            CGRect {
+                origin: CGPoint { x: 1920.0, y: 0.0 },
+                size: CGSize {
+                    width: 2560.0,
+                    height: 1440.0,
+                },
+            },
+        ];
+        let on_second = clamp_to_displays(CGPoint { x: 2500.0, y: 1200.0 }, &displays);
+        assert_eq!((on_second.x, on_second.y), (2500.0, 1200.0));
+
+        let off_right = clamp_to_displays(CGPoint { x: 5000.0, y: 500.0 }, &displays);
+        assert_eq!((off_right.x, off_right.y), (4479.0, 500.0));
     }
 }

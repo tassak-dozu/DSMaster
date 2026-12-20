@@ -259,7 +259,57 @@ fn install_binary(staged: &Path, target: &Path) -> Result<(), String> {
         .and_then(|f| f.sync_all())
         .map_err(|e| cleanup_err(e, "flush the updated binary"))?;
     fs::rename(&tmp, target).map_err(|e| cleanup_err(e, "replace the running binary"))?;
+    sync_app_bundle_metadata(staged, target);
     Ok(())
+}
+
+/// Returns the enclosing `*.app` bundle path when `exe` is `<App>.app/Contents/MacOS/<bin>`.
+fn app_bundle_root(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.as_bytes() != b"MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.as_bytes() != b"Contents" {
+        return None;
+    }
+    let bundle = contents_dir.parent()?;
+    let is_app = bundle
+        .extension()
+        .is_some_and(|ext| ext.as_bytes().eq_ignore_ascii_case(b"app"));
+    is_app.then(|| bundle.to_path_buf())
+}
+
+/// Keeps `Info.plist`, `DSMaster.icns`, and the ad-hoc bundle signature in sync when updating
+/// an installed `.app` bundle in place.
+fn sync_app_bundle_metadata(staged_exe: &Path, target_exe: &Path) {
+    let Some(target_bundle) = app_bundle_root(target_exe) else {
+        return;
+    };
+    if let Some(staged_bundle) = app_bundle_root(staged_exe) {
+        for rel in ["Contents/Info.plist", "Contents/Resources/DSMaster.icns"] {
+            let src = staged_bundle.join(rel);
+            let dst = target_bundle.join(rel);
+            if src.is_file() {
+                if let Some(parent) = dst.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Err(err) = fs::copy(&src, &dst) {
+                    debug!("Failed to update {rel} in {}: {err}", target_bundle.display());
+                }
+            }
+        }
+    }
+    let status = Command::new("/usr/bin/codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(&target_bundle)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if let Err(err) = status {
+        debug!("Failed to re-sign {}: {err}", target_bundle.display());
+    }
 }
 
 pub fn apply_and_relaunch<F: FnOnce()>(
@@ -399,5 +449,14 @@ mod tests {
         assert!(validate_macho_header_for(&fat, ARCH_X86_64).is_ok());
 
         assert!(validate_macho_header_for(b"\x7fELF\x02\x01\x01\x00", ARCH_AARCH64).is_err());
+    }
+
+    #[test]
+    fn app_bundle_root_detects_macos_bundle() {
+        assert_eq!(
+            app_bundle_root(Path::new("/Applications/DSMaster.app/Contents/MacOS/dsmaster")),
+            Some(PathBuf::from("/Applications/DSMaster.app"))
+        );
+        assert_eq!(app_bundle_root(Path::new("/usr/local/bin/dsmaster")), None);
     }
 }
