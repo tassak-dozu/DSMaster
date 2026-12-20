@@ -22,12 +22,10 @@ unsafe extern "C" {
     fn IOHIDRequestAccess(request_type: u32) -> u8;
 }
 
-#[allow(dead_code)]
 pub fn accessibility_granted() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
-#[allow(dead_code)]
 pub fn input_monitoring_granted() -> bool {
     unsafe { IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted }
 }

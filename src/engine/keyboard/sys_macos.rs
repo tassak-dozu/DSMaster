@@ -43,6 +43,9 @@ unsafe extern "C" {
     fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
 }
 
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+
 #[link(name = "objc")]
 unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> *mut c_void;

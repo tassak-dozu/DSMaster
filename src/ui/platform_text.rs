@@ -191,17 +191,17 @@ platform_strings! {
     VIGEM_ROW_TITLE {
         windows: "ViGEmBus",
         linux: "Virtual controllers",
-        macos: "Virtual controllers",
+        macos: "Accessibility",
     }
     VIGEM_ROW_DESC {
         windows: "Emulates virtual Xbox 360 and DualShock 4 controllers",
         linux: "Lets DSMaster emulate an Xbox 360 controller, mouse and keyboard",
-        macos: "Requires Accessibility permission for mouse/keyboard injection · gamepads use Passthrough mode",
+        macos: "Required for mouse, keyboard, and media-key injection from controller remaps",
     }
     HIDHIDE_ROW_TITLE {
         windows: "HidHide",
         linux: "Controller access",
-        macos: "Input permissions",
+        macos: "Input Monitoring",
     }
     HIDHIDE_ROW_DESC {
         windows: if cfg!(target_arch = "aarch64") {
@@ -210,17 +210,17 @@ platform_strings! {
             "Cloaks the physical DualSense to prevent double input"
         },
         linux: "Lets DSMaster read the DualSense and hide it from games to prevent double input",
-        macos: "Grant Input Monitoring & Accessibility in System Settings for DualSense & hotkeys",
+        macos: "Required to read DualSense input reports over USB and Bluetooth",
     }
     VDS_ROW_TITLE {
         windows: "usbip-win2",
         linux: "Virtual DualSense",
-        macos: "Virtual DualSense",
+        macos: "Virtual controllers & cloaking",
     }
     VDS_ROW_DESC {
         windows: "Virtual USB host for DualSense emulation · use Passthrough for strict anti-cheat",
         linux: "Lets DSMaster emulate a DualShock 4 or DualSense · use Passthrough for strict anti-cheat",
-        macos: "Not available on macOS — use native Passthrough mode",
+        macos: "Virtual Xbox 360 / DS4 / DualSense emulation and cloaking are unavailable on macOS — use native Passthrough mode",
     }
     DRIVER_INSTALL_BUTTON {
         windows: "Install",
@@ -230,12 +230,12 @@ platform_strings! {
     DRIVER_STATUS_OK {
         windows: "Installed",
         linux: "Ready",
-        macos: "Ready",
+        macos: "Granted",
     }
     DRIVER_STATUS_MISSING {
         windows: "Missing",
         linux: "No access",
-        macos: "Unavailable",
+        macos: "Not granted",
     }
     DRIVER_PHASE_DOWNLOADING {
         windows: "Downloading…",

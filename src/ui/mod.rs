@@ -1279,7 +1279,11 @@ fn open_main_window(stash: BackgroundStash, show: bool, cx: &mut App) {
         if !show && cfg!(target_os = "macos") {
             let view_for_hide = view.clone();
             window.on_next_frame(move |window, cx| {
-                view_for_hide.update(cx, |v, cx| v.hide_to_tray(window, cx));
+                view_for_hide.update(cx, |v, cx| {
+                    if v.window_ctl.window_hidden.load(Ordering::Acquire) {
+                        v.hide_to_tray(window, cx);
+                    }
+                });
             });
         }
         view
@@ -2460,6 +2464,14 @@ impl DsMasterView {
                 self.last_install_phase = None;
                 let was_vigem = self.vigem_available;
                 let (vigem, hidhide, vds) = self.recheck_drivers();
+                #[cfg(target_os = "macos")]
+                let now_installed = match kind {
+                    DriverKind::HidHide => crate::drivers::input_monitoring_granted(),
+                    DriverKind::VigemBus | DriverKind::UsbipWin2 => {
+                        crate::drivers::accessibility_granted()
+                    }
+                };
+                #[cfg(not(target_os = "macos"))]
                 let now_installed = match kind {
                     // Every Linux setup button installs the same permissions.
                     _ if cfg!(target_os = "linux") => vigem && hidhide && vds,
@@ -5918,7 +5930,12 @@ impl DsMasterView {
         let mic_test: Option<Div> = None;
         let mut virtual_audio_card = section_card(platform_text::AUDIO_DEVICE_CARD_TITLE);
 
-        if platform_text::VIRTUAL_AUDIO_REQUIRES_VDS && !self.vds_available {
+        if cfg!(target_os = "macos") {
+            virtual_audio_card = virtual_audio_card.child(
+                div().text_xs().text_color(color(TEXT_SECONDARY))
+                    .child(platform_text::AUDIO_DEVICE_REQUIREMENT),
+            );
+        } else if platform_text::VIRTUAL_AUDIO_REQUIRES_VDS && !self.vds_available {
             virtual_audio_card = virtual_audio_card.child(
                 div()
                     .flex()
@@ -5946,7 +5963,7 @@ impl DsMasterView {
             );
         }
 
-        if profile.virtual_mic_device && !cloak_on {
+        if !cfg!(target_os = "macos") && profile.virtual_mic_device && !cloak_on {
             let can_cloak_now = self.hidhide_available && profile.emulation != EmulationMode::None;
             let mut cloak_warn = div()
                 .flex()
@@ -5995,7 +6012,7 @@ impl DsMasterView {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(
+                        .when(!cfg!(target_os = "macos"), |d| d.child(
                             div()
                                 .pb_3()
                                 .border_b_1()
@@ -6017,7 +6034,7 @@ impl DsMasterView {
                                         this.commit_config(cx);
                                     })),
                                 )),
-                        )
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -6053,7 +6070,7 @@ impl DsMasterView {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(
+                        .when(!cfg!(target_os = "macos"), |d| d.child(
                             div()
                                 .pb_3()
                                 .border_b_1()
@@ -6085,7 +6102,7 @@ impl DsMasterView {
                                             this.commit_config(cx);
                                         })),
                                 )),
-                        )
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -8230,8 +8247,14 @@ impl DsMasterView {
         let start_min_on = self.config.start_minimized;
         let sep_batt_tray_on = self.config.separate_battery_tray_icon;
         let startup_on = self.run_at_startup;
-        let all_drivers_ok =
-            self.vigem_available && self.hidhide_available && self.vds_available;
+        #[cfg(target_os = "macos")]
+        let (vigem, hidhide) = (
+            crate::drivers::accessibility_granted(),
+            crate::drivers::input_monitoring_granted(),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let (vigem, hidhide) = (self.vigem_available, self.hidhide_available);
+        let all_drivers_ok = vigem && hidhide && (cfg!(target_os = "macos") || self.vds_available);
 
         let hardware_summary = if let Some(s) = self.selected_snapshot() {
             let model = if s.is_edge {
@@ -8489,17 +8512,21 @@ impl DsMasterView {
                 .child(setting_row(
                     platform_text::VIGEM_ROW_TITLE,
                     platform_text::VIGEM_ROW_DESC,
-                    driver_row_control(DriverKind::VigemBus, self.vigem_available, "drv-inst-vigem"),
+                    driver_row_control(DriverKind::VigemBus, vigem, "drv-inst-vigem"),
                 ))
                 .child(setting_row(
                     platform_text::HIDHIDE_ROW_TITLE,
                     platform_text::HIDHIDE_ROW_DESC,
-                    driver_row_control(DriverKind::HidHide, self.hidhide_available, "drv-inst-hidhide"),
+                    driver_row_control(DriverKind::HidHide, hidhide, "drv-inst-hidhide"),
                 ))
                 .child(setting_row(
                     platform_text::VDS_ROW_TITLE,
                     platform_text::VDS_ROW_DESC,
-                    driver_row_control(DriverKind::UsbipWin2, self.vds_available, "drv-inst-usbip"),
+                    if cfg!(target_os = "macos") {
+                        status_info_pill("Not supported")
+                    } else {
+                        driver_row_control(DriverKind::UsbipWin2, self.vds_available, "drv-inst-usbip")
+                    },
                 ))
                 .child(setting_row(
                     "Active hardware",
