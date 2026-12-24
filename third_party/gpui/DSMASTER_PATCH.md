@@ -1,6 +1,6 @@
 # Patched `gpui 0.2.2`
 
-Vendored from crates.io (Apache-2.0, `examples/` and `tests/` omitted) with minimal Linux platform fixes wired via `[patch.crates-io]` in the top-level `Cargo.toml`:
+Vendored from crates.io (Apache-2.0, `examples/` and `tests/` omitted) with platform fixes wired via `[patch.crates-io]` in the top-level `Cargo.toml`:
 
 1. **Headless / tray-backed lifecycle (`linux_set_quit_on_last_window_closed`)**:
    Guards `state.common.signal.stop()` in `WaylandClient::drop_window` and `X11Client::drop_window` so closing the main window to the system tray does not terminate the event loop on Wayland or X11.
@@ -18,3 +18,5 @@ Vendored from crates.io (Apache-2.0, `examples/` and `tests/` omitted) with mini
    Binds `zwlr_layer_shell_v1` (`wayland-protocols-wlr`) and creates `WindowKind::PopUp` windows as `Layer::Overlay` surfaces anchored to the requested screen corner/margins (starting with `Exclusive` keyboard interactivity and downgrading to `OnDemand` on first keyboard enter so Escape and click-outside dismiss work cleanly on KWin and wlroots compositors).
 8. **Wayland fractional-scaled logical output bounds (`zxdg_output_manager_v1`)**:
    Binds `zxdg_output_manager_v1` so `WaylandClient::displays()` and `WaylandWindow::display()` report exact compositor logical geometry under fractional scaling (e.g. `2048×1280` for `2560×1600 @ 1.25×`) instead of dividing physical pixels by the rounded-up integer `wl_output::Scale`.
+9. **Windows tray visibility on monitor disconnect (`windows/events.rs`)**:
+   Only restore visible windows on `WM_DISPLAYCHANGE`. Update the monitor for hidden windows without showing them.

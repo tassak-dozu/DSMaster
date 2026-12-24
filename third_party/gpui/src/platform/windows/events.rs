@@ -836,12 +836,13 @@ impl WindowsWindowInner {
             // we are fine, other display changed
             return None;
         }
-        // display disconnected
-        // in this case, the OS will move our window to another monitor, and minimize it.
-        // we deminimize the window and query the monitor after moving
+        // Windows can minimize a visible window when moving it to another monitor.
+        // Keep hidden windows in the tray, but still refresh their monitor below.
         unsafe {
-            let _ = ShowWindow(handle, SW_SHOWNORMAL);
-        };
+            if IsWindowVisible(handle).as_bool() {
+                let _ = ShowWindow(handle, SW_SHOWNORMAL);
+            }
+        }
         let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
         // all monitors disconnected
         if new_monitor.is_invalid() {
