@@ -25,7 +25,7 @@ if [ ! -f "$bin" ]; then
 fi
 
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
-version=${version:-0.5.1}
+version=${version:-0.6.0}
 
 name="DSMaster-$tag-macos-$arch"
 work=$(mktemp -d)
