@@ -4,7 +4,7 @@
 </h1>
 
 <p align="center">
-  Fast, lightweight controller manager for PlayStation 5 DualSense &amp; DualSense Edge.<br/>
+  Fast, lightweight controller manager for DualShock 4, DualSense &amp; DualSense Edge.<br/>
   Built in Rust with a GPU-accelerated <a href="https://gpui.rs/">GPUI</a> interface.
 </p>
 
@@ -25,7 +25,7 @@
 
 ## Features
 
-- **USB & Bluetooth DualSense / Edge** — Live input monitoring, 3D gyro view, battery telemetry, and firmware diagnostics.
+- **USB & Bluetooth DualShock 4 / DualSense / Edge** — Live input monitoring, 3D gyro view, battery telemetry, and firmware diagnostics.
 - **Controller Emulation & Cloaking** — Emulate Xbox 360, DualShock 4, or a Virtual DualSense (native triggers, lightbar, and rumble over Bluetooth) with double-input protection.
 - **Adaptive Triggers & Rumble** — Independent L2/R2 trigger presets, custom force/position curves, rumble scaling, and live motor testing.
 - **Lighting & Themes** — Full RGB lightbar animations, player & mic LEDs, idle dim, plus built-in UI themes.
@@ -33,6 +33,8 @@
 - **Remapping, Gyro & Flick Stick** — Deadzones, response curves, hair-triggers, Turbo, keyboard hotkeys & macros, touchpad mouse, gyro aim, and Flick Stick.
 - **Emulators, Mods & Profiles** — CemuHook/DSU motion server (`:26760`), DSX UDP mod server (`:6969`), per-app auto-switching, TOML export/import, and DSX profile import.
 - **Desktop QoL** — System tray with live battery icon, desktop notifications, Bluetooth idle auto-disconnect, launch at startup, and built-in auto-updater.
+
+Both DualShock 4 revisions support direct USB and Bluetooth connections, remapping, gyro, touchpad, standard rumble, and RGB lightbar control. Share uses the Create binding in existing profiles. Adaptive triggers, player and mic LEDs, and Bluetooth audio streaming are DualSense features.
 
 Choose the interface language under **Settings → General → Appearance → Language**. All 22 bundled locales cover the full interface message catalog, including controller settings, platform permissions, profile management, and notifications.
 

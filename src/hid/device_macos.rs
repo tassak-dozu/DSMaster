@@ -30,12 +30,7 @@ use super::macos_sys::{
     kIOReturnSuccess, parse_entry_path,
 };
 use super::report_descriptor::{ReportDescriptorSummary, ReportKind};
-use crate::protocol::{
-    DS_FEATURE_REPORT_CALIBRATION, DS_FEATURE_REPORT_CALIBRATION_SIZE, FEATURE_REPORT_FIRMWARE_ID,
-    FEATURE_REPORT_FIRMWARE_SIZE, FEATURE_REPORT_PAIRING_ID, FEATURE_REPORT_PAIRING_SIZE,
-    FirmwareInfo, ImuCalibration, parse_calibration_report, parse_firmware_feature_20,
-    parse_pairing_feature_09,
-};
+use crate::protocol::DS_FEATURE_REPORT_CALIBRATION_SIZE;
 
 const MAX_REPORT_LEN: usize = 4096;
 const READ_RING_DEPTH: usize = 16;
@@ -370,7 +365,7 @@ pub struct DualSenseDevice {
     out_lengths: OutputLengths,
     read_buf: Box<[u8]>,
     write_buf: Box<[u8]>,
-    raw_calibration_05: Cell<Option<[u8; DS_FEATURE_REPORT_CALIBRATION_SIZE]>>,
+    pub(super) raw_calibration_05: Cell<Option<[u8; DS_FEATURE_REPORT_CALIBRATION_SIZE]>>,
 }
 
 // `IOHIDDeviceRef` is opened and scheduled on its dedicated runloop thread; synchronous
@@ -531,11 +526,6 @@ impl DualSenseDevice {
     }
 
     #[inline]
-    pub fn raw_calibration_05(&self) -> Option<[u8; DS_FEATURE_REPORT_CALIBRATION_SIZE]> {
-        self.raw_calibration_05.get()
-    }
-
-    #[inline]
     pub fn cancel_handle(&self) -> CancelHandle {
         CancelHandle {
             shared: Arc::clone(&self.read_shared),
@@ -547,7 +537,7 @@ impl DualSenseDevice {
         &mut self.write_buf
     }
 
-    fn get_feature(&self, id: u8, min_len: usize) -> Result<Vec<u8>, IOReturn> {
+    pub(super) fn get_feature(&self, id: u8, min_len: usize) -> Result<Vec<u8>, HidError> {
         let cap = self.info.feature_report_len.max(min_len).min(MAX_REPORT_LEN);
         // Reserve one extra byte so prepending a stripped report ID never drops the last byte.
         let mut buf = vec![0u8; cap + 1];
@@ -566,43 +556,11 @@ impl DualSenseDevice {
             }
         };
         if rc != kIOReturnSuccess {
-            return Err(rc);
+            return Err(HidError::Os("IOHIDDeviceGetReport", rc as u32));
         }
         let actual = usize::try_from(len).unwrap_or(0).min(cap);
         normalize_feature_report(&mut buf, id, actual);
         Ok(buf)
-    }
-
-    pub fn read_feature_calibration(&self) -> Result<Option<ImuCalibration>, HidError> {
-        let buf = self
-            .get_feature(
-                DS_FEATURE_REPORT_CALIBRATION,
-                DS_FEATURE_REPORT_CALIBRATION_SIZE,
-            )
-            .map_err(|rc| HidError::Os("IOHIDDeviceGetReport(0x05)", rc as u32))?;
-        match parse_calibration_report(&buf) {
-            Ok(cal) => {
-                let mut raw = [0u8; DS_FEATURE_REPORT_CALIBRATION_SIZE];
-                raw.copy_from_slice(&buf[..DS_FEATURE_REPORT_CALIBRATION_SIZE]);
-                self.raw_calibration_05.set(Some(raw));
-                Ok(Some(cal))
-            }
-            Err(_) => Ok(None),
-        }
-    }
-
-    pub fn read_feature_pairing_mac(&self) -> Option<[u8; 6]> {
-        let buf = self
-            .get_feature(FEATURE_REPORT_PAIRING_ID, FEATURE_REPORT_PAIRING_SIZE)
-            .ok()?;
-        parse_pairing_feature_09(&buf)
-    }
-
-    pub fn read_feature_firmware_info(&self) -> Option<FirmwareInfo> {
-        let buf = self
-            .get_feature(FEATURE_REPORT_FIRMWARE_ID, FEATURE_REPORT_FIRMWARE_SIZE)
-            .ok()?;
-        parse_firmware_feature_20(&buf)
     }
 
     #[inline]

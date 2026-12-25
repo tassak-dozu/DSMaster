@@ -324,11 +324,7 @@ impl DsMasterView {
         let (status_label, status_tone, batt_text, batt_color, poll_text, audio_text, session_text) =
             match snap {
                 Some(s) => {
-                    let model = if s.is_edge {
-                        "DualSense Edge"
-                    } else {
-                        "DualSense"
-                    };
+                    let model = crate::protocol::constants::model_name(s.product_id);
                     let transport = match s.transport {
                         Transport::Usb => "USB",
                         Transport::Bluetooth => "Bluetooth",

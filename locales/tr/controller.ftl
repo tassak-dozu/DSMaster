@@ -104,7 +104,7 @@ overview-lightbar-native = Yerel
 overview-hue-deg = Ton { $deg }°
 overview-effect-mode = Efekt modu
 overview-touchpad-mouse = Dokunmatik yüzey faresi
-overview-touchpad-mouse-desc = DualSense dokunmatik yüzeyini masaüstü imleci olarak kullan
+overview-touchpad-mouse-desc = Dokunmatik yüzeyi masaüstü imleci olarak kullan
 overview-gyro-aim = Jiroskop nişan
 overview-motion-link = Hareket →
 overview-gyro-active-mode = Etkin mod: { $mode }
@@ -216,7 +216,7 @@ audio-haptics-output = Titreşim çıkışı
 
 # Cihaz bilgisi sayfası
 devinfo-title = Cihaz bilgisi
-devinfo-subtitle = Canlı DualSense donanım yazılımı, donanım kimlikleri ve yetenek durumu
+devinfo-subtitle = Oyun kolunun donanım yazılımı, donanım kimlikleri ve desteklenen özellikleri
 devinfo-unavailable = Kullanılamıyor
 devinfo-batt-full = Dolu
 devinfo-batt-discharging = Pil Kullanımda
@@ -279,7 +279,7 @@ motion-gyro-yaw = Sapma (Yaw)
 motion-gyro-roll = Yuvarlanma (Roll)
 
 motion-tp-card = Dokunmatik yüzey faresi
-motion-tp-desc = DualSense dokunmatik yüzeyini hassas masaüstü izleme dörtgeni olarak kullan
+motion-tp-desc = Dokunmatik yüzeyi hassas masaüstü izleme dörtgeni olarak kullan
 motion-tp-sens = İmleç hassasiyeti
 motion-tp-gestures = Hareketler
 motion-tp-scroll = 2 parmakla kaydırma
@@ -297,11 +297,11 @@ motion-fs-speed-fast = Hızlı (80ms)
 motion-fs-speed-smooth = Akıcı (130ms)
 motion-fs-threshold = Devreye girme eşiği
 
-motion-remap-card = Etkileşimli DualSense tuş atama
+motion-remap-card = Etkileşimli tuş atama
 motion-remap-default-badge = 1:1 varsayılan
 motion-remap-custom-badge = { $count } özelleştirildi
 motion-remap-reset-all = Tümünü sıfırla
-motion-remap-hint = Oyun kolu çıkışını, kısayolu, medya tuşunu veya makroyu düzenlemek için DualSense üzerindeki herhangi bir tuşa tıklayın. Canlı basışlar yeşil renkle vurgulanır.
+motion-remap-hint = Oyun kolu çıkışını, kısayolu, medya tuşunu veya makroyu düzenlemek için şemadaki bir etikete veya tuşa tıklayın. Basılan tuşlar yeşil renkle vurgulanır.
 
 motion-turbo-card = Turbo ve donanım
 motion-turbo-label = Turbo
@@ -349,7 +349,7 @@ gyro-stage-roll = Yuvarlanma (Roll)
 gyro-stage-rotation-rate = Dönüş hızı
 gyro-stage-gravity = Yerçekimi
 gyro-stage-hint = Ortala, sapmayı sıfırlar ve hizalar. Jiroskop kaymasını yeniden öğrenmek için kontrolcüyü kısa süre sabit bırakın.
-gyro-stage-connect-hint = USB veya Bluetooth ile bir DualSense bağlayın
+gyro-stage-connect-hint = USB veya Bluetooth ile DualShock 4 veya DualSense bağlayın
 
 notice-connect-first = Önce bir kontrolcü bağlayın
 notice-controller-disconnected = Kontrolcü bağlantısı kesildi

@@ -5,6 +5,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::ptr;
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_DRP_SERVICE, CM_Get_DevNode_Registry_PropertyW,
     CM_Get_Device_IDW, CM_Get_Device_Interface_PropertyW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL,
     CM_Locate_DevNodeW, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
     SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
@@ -25,7 +26,8 @@ use tracing::debug;
 
 use super::{DeviceInfo, is_excluded_virtual_identifier, parse_bt_mac_from_pnp_id, parse_mac_str};
 use crate::hid::HidError;
-use crate::protocol::{DUALSENSE_EDGE_PID, DUALSENSE_PID, SONY_VID, Transport};
+use super::SUPPORTED_PIDS;
+use crate::protocol::{DUALSENSE_EDGE_PID, SONY_VID, Transport};
 
 const USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x01;
 const USAGE_GAMEPAD: u16 = 0x05;
@@ -39,6 +41,23 @@ pub(super) fn is_bluetooth_pnp_id(id: &str) -> bool {
     lower.starts_with("bthenum\\")
         || lower.starts_with("bth\\")
         || lower.contains("{00001124-0000-1000-8000-00805f9b34fb}")
+}
+
+// ViGEm's DS4 has the same VID/PID as a retail v1. Its bus can be named
+// ROOT\SYSTEM\000x, so check the ancestor's service as well as the ID.
+fn is_virtual_bus(devinst: u32) -> bool {
+    let mut buf = [0u16; 128];
+    let mut len = std::mem::size_of_val(&buf) as u32;
+    let result = unsafe {
+        CM_Get_DevNode_Registry_PropertyW(
+            devinst, CM_DRP_SERVICE, None, Some(buf.as_mut_ptr().cast()), &mut len, 0,
+        )
+    };
+    if result != CR_SUCCESS {
+        return false;
+    }
+    let service = wide_to_string(&buf).to_ascii_lowercase();
+    service.ends_with("vigembus") || service == "nssvpd"
 }
 
 /// Walks up the Windows PnP devnode ancestor chain (up to 8 hops) for `instance_id` and
@@ -67,6 +86,9 @@ fn has_virtual_pnp_ancestor(instance_id: &str) -> bool {
         let mut parent = 0u32;
         if unsafe { CM_Get_Parent(&mut parent, current, 0) } != CR_SUCCESS || parent == 0 {
             break;
+        }
+        if is_virtual_bus(parent) {
+            return true;
         }
         buf.fill(0);
         if unsafe { CM_Get_Device_IDW(parent, &mut buf, 0) } == CR_SUCCESS {
@@ -266,7 +288,7 @@ pub fn inspect_hid_path(device_path: &str) -> Option<DeviceInfo> {
         return None;
     }
     if attrs.VendorID != SONY_VID
-        || (attrs.ProductID != DUALSENSE_PID && attrs.ProductID != DUALSENSE_EDGE_PID)
+        || !SUPPORTED_PIDS.contains(&attrs.ProductID)
     {
         return None;
     }
@@ -298,7 +320,9 @@ pub fn inspect_hid_path(device_path: &str) -> Option<DeviceInfo> {
     }
 
     let instance_id = query_instance_id(&path_w);
-    if !instance_id.is_empty() && is_virtual_dualsense_instance(&instance_id) {
+    if (crate::protocol::constants::is_ds4(attrs.ProductID) && instance_id.is_empty())
+        || is_virtual_dualsense_instance(&instance_id)
+    {
         debug!(
             path = %device_path,
             instance_id = %instance_id,

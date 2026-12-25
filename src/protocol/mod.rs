@@ -2,6 +2,7 @@ pub mod bt_audio;
 pub mod calibration;
 pub mod constants;
 pub mod descriptors;
+pub mod ds4;
 pub mod features;
 pub mod input;
 pub mod output;
@@ -16,11 +17,11 @@ pub use bt_audio::{
 pub use calibration::{ImuCalibration, parse_calibration_report};
 pub use constants::{
     DS_FEATURE_REPORT_CALIBRATION, DS_FEATURE_REPORT_CALIBRATION_SIZE, DS_GYRO_RES_PER_DEG_S,
-    DUALSENSE_EDGE_PID, DUALSENSE_PID, ProtocolError, SONY_VID, Transport,
+    DUALSENSE_EDGE_PID, ProtocolError, SONY_VID, Transport,
 };
 #[allow(unused_imports)]
 pub use constants::{
-    FEATURE_REPORT_FIRMWARE_ID, FEATURE_REPORT_FIRMWARE_SIZE, FEATURE_REPORT_PAIRING_ID,
+    DUALSENSE_PID, FEATURE_REPORT_FIRMWARE_ID, FEATURE_REPORT_FIRMWARE_SIZE, FEATURE_REPORT_PAIRING_ID,
     FEATURE_REPORT_PAIRING_SIZE, VIRTUAL_SERIAL_PREFIX,
 };
 #[allow(unused_imports)]
@@ -31,7 +32,7 @@ pub use descriptors::{
 #[allow(unused_imports)]
 pub use features::{
     FirmwareInfo, build_calibration_feature_05, build_firmware_feature_20,
-    build_pairing_feature_09, parse_firmware_feature_20, parse_pairing_feature_09,
+    build_pairing_feature_09, parse_firmware_feature_20, parse_pairing_mac,
 };
 pub use input::{BatteryStatus, DPad, DualSenseButtons, RawInputState, parse_input_report};
 #[allow(unused_imports)]

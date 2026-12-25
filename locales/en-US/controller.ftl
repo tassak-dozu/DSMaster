@@ -104,7 +104,7 @@ overview-lightbar-native = Native
 overview-hue-deg = Hue { $deg }°
 overview-effect-mode = Effect mode
 overview-touchpad-mouse = Touchpad mouse
-overview-touchpad-mouse-desc = Use the DualSense touchpad as a desktop pointer
+overview-touchpad-mouse-desc = Use the touchpad as a desktop pointer
 overview-gyro-aim = Gyro aim
 overview-motion-link = Motion →
 overview-gyro-active-mode = Active mode: { $mode }
@@ -216,7 +216,7 @@ audio-haptics-output = Haptics output
 
 # Device info page
 devinfo-title = Device info
-devinfo-subtitle = Live DualSense firmware, hardware identifiers, and capability status
+devinfo-subtitle = Controller firmware, hardware identifiers, and supported features
 devinfo-unavailable = Unavailable
 devinfo-batt-full = Full
 devinfo-batt-discharging = Discharging
@@ -279,7 +279,7 @@ motion-gyro-yaw = Yaw
 motion-gyro-roll = Roll
 
 motion-tp-card = Touchpad mouse
-motion-tp-desc = Use the DualSense touchpad as a precision desktop trackpad
+motion-tp-desc = Use the touchpad as a precision desktop trackpad
 motion-tp-sens = Pointer sensitivity
 motion-tp-gestures = Gestures
 motion-tp-scroll = 2-finger scroll
@@ -297,11 +297,11 @@ motion-fs-speed-fast = Fast (80ms)
 motion-fs-speed-smooth = Smooth (130ms)
 motion-fs-threshold = Engage threshold
 
-motion-remap-card = Interactive DualSense remap
+motion-remap-card = Interactive button remapping
 motion-remap-default-badge = 1:1 default
 motion-remap-custom-badge = { $count } customized
 motion-remap-reset-all = Reset all
-motion-remap-hint = Click any callout or physical button on the DualSense to edit its gamepad output, hotkey, media key, or macro. Live presses highlight in green.
+motion-remap-hint = Click a label or button on the controller diagram to edit its gamepad output, hotkey, media key, or macro. Live presses highlight in green.
 
 motion-turbo-card = Turbo & hardware
 motion-turbo-label = Turbo
@@ -349,7 +349,7 @@ gyro-stage-roll = Roll
 gyro-stage-rotation-rate = Rotation rate
 gyro-stage-gravity = Gravity
 gyro-stage-hint = Recenter zeroes yaw and re-levels. Rest the controller briefly to re-learn gyro drift.
-gyro-stage-connect-hint = Connect a DualSense over USB or Bluetooth
+gyro-stage-connect-hint = Connect a DualShock 4 or DualSense over USB or Bluetooth
 
 notice-connect-first = Connect a controller first
 notice-controller-disconnected = Controller disconnected

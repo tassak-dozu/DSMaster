@@ -3,6 +3,21 @@ use thiserror::Error;
 pub const SONY_VID: u16 = 0x054C;
 pub const DUALSENSE_PID: u16 = 0x0CE6;
 pub const DUALSENSE_EDGE_PID: u16 = 0x0DF2;
+pub const DS4_PID: u16 = 0x05C4;
+pub const DS4_V2_PID: u16 = 0x09CC;
+pub const SUPPORTED_PIDS: [u16; 4] = [DUALSENSE_PID, DUALSENSE_EDGE_PID, DS4_PID, DS4_V2_PID];
+
+pub const fn is_ds4(pid: u16) -> bool {
+    matches!(pid, DS4_PID | DS4_V2_PID)
+}
+
+pub const fn model_name(pid: u16) -> &'static str {
+    match pid {
+        DS4_PID | DS4_V2_PID => "DualShock 4",
+        DUALSENSE_EDGE_PID => "DualSense Edge",
+        _ => "DualSense",
+    }
+}
 
 /// Prefix embedded in virtual DualSense USB serial strings for self-exclusion & HidHide safety.
 #[allow(dead_code)]
@@ -85,4 +100,15 @@ pub fn crc32_with_seed(seed: u8, data: &[u8]) -> u32 {
     hasher.update(&[seed]);
     hasher.update(data);
     hasher.finalize()
+}
+
+/// Verify the trailing checksum on a length-checked Bluetooth report.
+pub(super) fn check_crc(data: &[u8], seed: u8) -> Result<(), ProtocolError> {
+    let (body, tail) = data.split_at(data.len() - 4);
+    let expected = crc32_with_seed(seed, body);
+    let actual = u32::from_le_bytes(tail.try_into().unwrap());
+    if actual != expected {
+        return Err(ProtocolError::InvalidCrc { expected, actual });
+    }
+    Ok(())
 }

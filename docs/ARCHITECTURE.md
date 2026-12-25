@@ -4,7 +4,7 @@ Platform-independent code (protocol, input processing, profiles, UI) is shared a
 
 ## Module Layout
 
-- **`src/protocol/`** — Zero-allocation DualSense USB/Bluetooth report parser & encoder, output parser/encoder, IMU calibration, adaptive trigger payloads, Bluetooth audio framing, synthetic feature reports (`0x05`, `0x09`, `0x20`), and clean-room USB/HID descriptors.
+- **`src/protocol/`** — Zero-allocation DualShock 4 and DualSense USB/Bluetooth report parser & encoder, output parser/encoder, IMU calibration, adaptive trigger payloads, Bluetooth audio framing, synthetic feature reports (`0x05`, `0x09`, `0x20`), and clean-room USB/HID descriptors.
 - **`src/hid/`** — HID transport (`device.rs` Win32 overlapped HID · `device_linux.rs` `hidraw` · `device_macos.rs` IOKit), enumeration (`enumerate/sys_*.rs`), hotplug monitoring (`hotplug*.rs`), virtual-device self-exclusion, and Bluetooth disconnect (`bt_power*.rs`).
 - **`src/emu/`** — DualSense-to-XUSB/DS4 mapping; Xbox 360 / DS4 backends (`vigem/` pure-Rust `ViGEmBus` IOCTL client · `vigem_linux/` `uinput` + UHID · `vigem_macos/` stubs); Virtual DualSense (`dualsense/` clean-room USB/IP v1.1.1 for `usbip-win2` · `dualsense_linux/` UHID · `dualsense_macos/` stubs); virtual speaker/mic (`audio_device*.rs`).
 - **`src/cloak/`** — Physical-controller cloaking (`mod.rs` direct `HidHide` IOCTL client · `linux.rs` `EVIOCGRAB` on evdev nodes · `macos.rs` stub), with virtual-device safety guards.

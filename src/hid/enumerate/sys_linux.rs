@@ -20,7 +20,8 @@ use tracing::debug;
 use super::{DeviceInfo, is_excluded_virtual_identifier, parse_mac_str};
 use crate::hid::HidError;
 use crate::hid::report_descriptor::{ReportDescriptorSummary, ReportKind};
-use crate::protocol::{DUALSENSE_EDGE_PID, DUALSENSE_PID, SONY_VID, Transport};
+use super::SUPPORTED_PIDS;
+use crate::protocol::{DUALSENSE_EDGE_PID, SONY_VID, Transport};
 
 pub(crate) const SYSFS_ROOT: &str = "/sys";
 pub(crate) const DEV_ROOT: &str = "/dev";
@@ -92,9 +93,9 @@ fn hid_dir_for_hidraw(sysfs_root: &Path, name: &str) -> Option<PathBuf> {
 }
 
 #[inline]
-fn is_sony_dualsense_id(ev: &HidUevent) -> bool {
+fn is_supported_controller(ev: &HidUevent) -> bool {
     ev.vendor == SONY_VID
-        && (ev.product == DUALSENSE_PID || ev.product == DUALSENSE_EDGE_PID)
+        && SUPPORTED_PIDS.contains(&ev.product)
         && (ev.bus == BUS_USB || ev.bus == BUS_BLUETOOTH)
 }
 
@@ -149,7 +150,7 @@ pub(crate) fn probe_hidraw(sysfs_root: &Path, name: &str, device_path: &str) -> 
     let Some(ev) = read_hid_uevent(&hid_dir) else {
         return HidrawProbe::NotReady;
     };
-    if !is_sony_dualsense_id(&ev) {
+    if !is_supported_controller(&ev) {
         return HidrawProbe::Ignore;
     }
     if is_virtual_hid_device(sysfs_root, &hid_dir, &ev) {
@@ -338,6 +339,7 @@ mod tests {
     use super::*;
     use crate::hid::enumerate::{register_virtual_serial, unregister_virtual_serial};
     use crate::hid::report_descriptor::tests::DUALSENSE_BT_DESCRIPTOR;
+    use crate::protocol::DUALSENSE_PID;
     use crate::protocol::HID_REPORT_DESCRIPTOR;
 
     const USB_PARENT: &str = "devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2:1.3";
@@ -369,7 +371,7 @@ mod tests {
         assert_eq!(ev.product, 0x0DF2);
         assert_eq!(ev.uniq, "a1:b2:c3:d4:e5:f6");
         assert_eq!(ev.phys, "aa:bb:cc:dd:ee:01");
-        assert!(is_sony_dualsense_id(&ev));
+        assert!(is_supported_controller(&ev));
         assert!(parse_hid_uevent("HID_NAME=x\n").is_none());
         assert!(parse_hid_uevent("HID_ID=zz:1:2\n").is_none());
         assert!(parse_hid_uevent("HID_ID=0003:0000054C\n").is_none());
@@ -386,6 +388,34 @@ mod tests {
             hidraw_name(r"\\?\hid#vid_054c&pid_0ce6#1#{4d1e55b2-f16f-11cf-88cb-001111000030}"),
             None
         );
+    }
+
+    #[test]
+    fn accepts_physical_ds4_but_excludes_uhid_emulation() {
+        use crate::protocol::constants::{DS4_PID, DS4_V2_PID};
+        let tmp = TempDir::new("ds4");
+        let root = tmp.path();
+        FakeHid { product: DS4_PID, ..usb(1, 1) }.create(root);
+        FakeHid {
+            parent: UHID_PARENT,
+            product: DS4_V2_PID,
+            bus: BUS_BLUETOOTH,
+            phys: "00:11:22:33:44:55",
+            uniq: "a1:b2:c3:d4:e5:f6",
+            descriptor: DUALSENSE_BT_DESCRIPTOR,
+            ..usb(2, 2)
+        }.create(root);
+        FakeHid {
+            parent: UHID_PARENT,
+            product: DS4_V2_PID,
+            phys: VIRTUAL_PHYS,
+            ..usb(3, 3)
+        }.create(root);
+        let devices = enumerate_in(root, Path::new("/dev"));
+        assert_eq!(devices.len(), 2);
+        assert!(devices.iter().all(DeviceInfo::is_ds4));
+        assert_eq!(devices[0].transport, Transport::Usb);
+        assert_eq!(devices[1].transport, Transport::Bluetooth);
     }
 
     #[test]
@@ -531,9 +561,9 @@ mod tests {
             ..usb(6, 6)
         }
         .create(root);
-        // DualShock 4 is not a DualSense.
+        // An unsupported Sony peripheral.
         FakeHid {
-            product: 0x05C4,
+            product: 0x0268,
             ..usb(8, 8)
         }
         .create(root);

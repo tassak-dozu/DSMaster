@@ -20,10 +20,8 @@ impl DsMasterView {
 
         let model_str = if !connected {
             t_str("state-disconnected")
-        } else if snap.is_edge {
-            "DualSense Edge".to_owned()
         } else {
-            "DualSense".to_owned()
+            crate::protocol::constants::model_name(snap.product_id).to_owned()
         };
         let vid_pid_str = if connected && snap.product_id != 0 {
             format!("0x054C:0x{:04X}", snap.product_id)
@@ -103,6 +101,8 @@ impl DsMasterView {
                 t_str("devinfo-mic-muted")
             } else if snap.mic_connected {
                 t_str("devinfo-mic-ready")
+            } else if snap.is_ds4() {
+                t_str("devinfo-unavailable")
             } else {
                 t_str("devinfo-mic-internal")
             };
@@ -152,14 +152,14 @@ impl DsMasterView {
             );
 
         let caps = [
-            "devinfo-cap-triggers",
-            "devinfo-cap-haptics",
-            "devinfo-cap-lightbar",
-            "devinfo-cap-player-leds",
-            "devinfo-cap-mic-led",
-            "devinfo-cap-touchpad",
-            "devinfo-cap-imu",
-            "devinfo-cap-rumble",
+            ("devinfo-cap-triggers", !snap.is_ds4()),
+            ("devinfo-cap-haptics", !snap.is_ds4()),
+            ("devinfo-cap-lightbar", true),
+            ("devinfo-cap-player-leds", !snap.is_ds4()),
+            ("devinfo-cap-mic-led", !snap.is_ds4()),
+            ("devinfo-cap-touchpad", true),
+            ("devinfo-cap-imu", true),
+            ("devinfo-cap-rumble", true),
         ];
         let cap_tone = if connected {
             StatusTone::Positive
@@ -167,7 +167,10 @@ impl DsMasterView {
             StatusTone::Neutral
         };
         let mut caps_grid = div().flex().flex_wrap().gap_x_5().gap_y_3();
-        for cap in caps {
+        for (cap, supported) in caps {
+            if !supported {
+                continue;
+            }
             caps_grid = caps_grid.child(SpStatusLight::new(t(cap), cap_tone));
         }
 

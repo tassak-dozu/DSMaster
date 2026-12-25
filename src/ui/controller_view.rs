@@ -14,6 +14,8 @@ use super::spectrum::motion::{EMPHASIS_MS, lerp};
 use super::theme::{Theme, color};
 use crate::engine::TelemetrySnapshot;
 
+pub(super) const DS4_FRONT: &[u8] = include_bytes!("../../assets/dualshock4.png");
+
 const LOGICAL_W: f32 = 430.0;
 const LOGICAL_H: f32 = 228.0;
 /// Opacity of the model while no controller is connected (matches the Motion stage).
@@ -69,7 +71,7 @@ impl CanvasXform {
 }
 
 pub fn resolve_lightbar_preview(state: &ControllerPreviewState) -> Option<([u8; 3], bool)> {
-    if !state.override_lightbar {
+    if !state.override_lightbar && state.snap.active_lightbar_rgb.is_none() {
         return Some(([0, 112, 255], true));
     }
     let rgb = state.snap.active_lightbar_rgb.unwrap_or(state.lightbar_rgb);

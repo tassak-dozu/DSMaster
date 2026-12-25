@@ -645,44 +645,49 @@ impl DsMasterView {
             }
         });
 
-        let leds_card = SpSection::new(t("lighting-leds-card"))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(color(theme.text_muted))
-                    .child(t("lighting-leds-desc")),
-            )
-            .child(led_rows)
-            .child(SpDivider::horizontal())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(theme.text_secondary))
-                            .child(t("lighting-led-brightness")),
-                    )
-                    .child(led_br_seg),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(theme.text_secondary))
-                            .child(t("lighting-mic-mute-led")),
-                    )
-                    .child(mute_seg),
-            )
-            .child(SpDivider::horizontal())
+        let leds_card = if snap.is_ds4() {
+            SpSection::new(t("devinfo-kv-battery"))
+        } else {
+            SpSection::new(t("lighting-leds-card"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(color(theme.text_muted))
+                        .child(t("lighting-leds-desc")),
+                )
+                .child(led_rows)
+                .child(SpDivider::horizontal())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(theme.text_secondary))
+                                .child(t("lighting-led-brightness")),
+                        )
+                        .child(led_br_seg),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(theme.text_secondary))
+                                .child(t("lighting-mic-mute-led")),
+                        )
+                        .child(mute_seg),
+                )
+                .child(SpDivider::horizontal())
+        };
+        let leds_card = leds_card
             .child(
                 SpSettingRow::new(
                     t("lighting-low-batt-flash"),
@@ -742,8 +747,8 @@ impl DsMasterView {
                     .justify_between()
                     .gap_4()
                     .child(page_header(
-                        t("lighting-title"),
-                        t("lighting-subtitle"),
+                        t(if snap.is_ds4() { "nav-lighting" } else { "lighting-title" }),
+                        t(if snap.is_ds4() { "devinfo-cap-lightbar" } else { "lighting-subtitle" }),
                         &theme,
                     ))
                     .child(self.render_raw_output_toggle(cx)),

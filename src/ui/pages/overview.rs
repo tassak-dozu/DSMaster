@@ -2,16 +2,16 @@ use std::rc::Rc;
 
 use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px};
 
-use crate::engine::profile::{GyroAimMode, LightbarMode, TriggerPreset};
+use crate::engine::profile::{GyroAimMode, LightbarMode};
 use crate::i18n::{t, t_args, t_args_str, t_str};
 use crate::ui::spectrum::{
-    SpActionButton, SpButton, SpColorPreview, SpColorSlider, SpDivider, SpPicker, SpSection,
+    SpActionButton, SpButton, SpColorPreview, SpColorSlider, SpDivider, SpSection,
     SpSegmentedControl, SpSettingRow, SpSwatch, SpSwitch,
 };
 use crate::ui::theme::{FONT_MONO, Theme, color, metrics, rgb_to_u32};
 use crate::ui::widgets::{meter_row_with_width, text_tooltip};
 use crate::ui::{
-    ActivePage, ActiveSlider, DsMasterView, MAX_TRIGGER_DZ_PCT, RGB_SWATCHES, trigger_preset_desc,
+    ActivePage, ActiveSlider, DsMasterView, MAX_TRIGGER_DZ_PCT, RGB_SWATCHES,
 };
 
 use super::page_header;
@@ -26,55 +26,6 @@ impl DsMasterView {
         let s = self.selected_snapshot().copied().unwrap_or_default();
 
         // Card 1: Adaptive triggers & haptics
-        let l2_idx = TriggerPreset::ALL
-            .iter()
-            .position(|&p| p == profile.left_trigger_preset)
-            .unwrap_or(0);
-        let r2_idx = TriggerPreset::ALL
-            .iter()
-            .position(|&p| p == profile.right_trigger_preset)
-            .unwrap_or(0);
-
-        let l2_picker = SpPicker::new(
-            "qs-l2-picker",
-            TriggerPreset::ALL.iter().map(|p| p.label()).collect(),
-        )
-        .selected(l2_idx)
-        .min_w(px(164.0))
-        .on_select({
-            let view = view_weak.clone();
-            move |idx, _, cx| {
-                if let Some(&preset) = TriggerPreset::ALL.get(idx) {
-                    let _ = view.update(cx, |this, cx| {
-                        let st = this.config.settings_mut_for(this.edit_mac());
-                        st.override_triggers = true;
-                        st.left_trigger_preset = preset;
-                        this.commit_config(cx);
-                    });
-                }
-            }
-        });
-
-        let r2_picker = SpPicker::new(
-            "qs-r2-picker",
-            TriggerPreset::ALL.iter().map(|p| p.label()).collect(),
-        )
-        .selected(r2_idx)
-        .min_w(px(164.0))
-        .on_select({
-            let view = view_weak.clone();
-            move |idx, _, cx| {
-                if let Some(&preset) = TriggerPreset::ALL.get(idx) {
-                    let _ = view.update(cx, |this, cx| {
-                        let st = this.config.settings_mut_for(this.edit_mac());
-                        st.override_triggers = true;
-                        st.right_trigger_preset = preset;
-                        this.commit_config(cx);
-                    });
-                }
-            }
-        });
-
         let trig_dz_pct = (profile.triggers.deadzone as f32 * 100.0 / 255.0).round() as u32;
         let trig_dz_slider = self.render_sp_slider(
             "qs-trig-dz-slider",
@@ -100,29 +51,7 @@ impl DsMasterView {
             .flex()
             .items_center()
             .gap_2()
-            .when(!profile.override_triggers, |d| {
-                d.child(
-                    div()
-                        .text_xs()
-                        .text_color(color(theme.text_muted))
-                        .child(t("emu-passthrough")),
-                )
-            })
-            .child(
-                SpSwitch::new("qs-trig-override", profile.override_triggers)
-                    .emphasized(true)
-                    .on_change({
-                        let view = view_weak.clone();
-                        move |checked, _, cx| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.config
-                                    .settings_mut_for(this.edit_mac())
-                                    .override_triggers = checked;
-                                this.commit_config(cx);
-                            });
-                        }
-                    }),
-            )
+            .when(!s.is_ds4(), |d| d.child(self.trigger_override("qs-trig-override", cx)))
             .child(
                 SpButton::new("qs-open-triggers", t("overview-triggers-link"))
                     .quiet()
@@ -138,27 +67,15 @@ impl DsMasterView {
                     }),
             );
 
-        let triggers_card = SpSection::new(t("overview-triggers-card"))
-            .action(triggers_action)
-            .child(
-                SpSettingRow::new(t("overview-l2-trigger"), l2_picker).description(
-                    if profile.override_triggers {
-                        trigger_preset_desc(profile.left_trigger_preset)
-                    } else {
-                        t("overview-native-resistance-hint")
-                    },
-                ),
-            )
-            .child(
-                SpSettingRow::new(t("overview-r2-trigger"), r2_picker).description(
-                    if profile.override_triggers {
-                        trigger_preset_desc(profile.right_trigger_preset)
-                    } else {
-                        t("overview-native-resistance-hint")
-                    },
-                ),
-            )
-            .child(SpDivider::horizontal())
+        let triggers_card = if s.is_ds4() {
+            SpSection::new(t("triggers-title"))
+        } else {
+            SpSection::new(t("overview-triggers-card"))
+                .child(self.trigger_preset_row(true, cx))
+                .child(self.trigger_preset_row(false, cx))
+                .child(SpDivider::horizontal())
+        }
+        .action(triggers_action)
             .child(trig_dz_slider)
             .child(
                 SpSettingRow::new(

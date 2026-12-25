@@ -29,7 +29,7 @@ use crate::hid::{
 use crate::protocol::{
     AdaptiveTriggerEffect, BatteryStatus, BtAudioRoute, BtMicRoute,
     DS_FEATURE_REPORT_CALIBRATION_SIZE, DualSenseButtons, ImuCalibration, LedBrightness,
-    MicMuteLed, OutputState, ProtocolError, Transport, VIRTUAL_SERIAL_PREFIX,
+    MicMuteLed, OutputState, Transport, VIRTUAL_SERIAL_PREFIX,
     constants::{DS_BT_MIC_VOLUME_MAX, DS_INPUT_REPORT_BT},
     encode_output_report, extract_bt_mic_opus, parse_input_report,
 };
@@ -120,6 +120,7 @@ impl ControllerSessionHandle {
             session_id,
             active: info.transport != Transport::Bluetooth,
             is_edge: info.is_edge,
+            product_id: info.product_id,
             transport: info.transport,
             emulation: profile.load().emulation,
             mac_address: initial_mac,
@@ -233,7 +234,7 @@ fn session_loop(
 
     let mut calibration = match device.read_feature_calibration() {
         Ok(Some(cal)) => {
-            debug!(path = %info.device_path, "Loaded DualSense calibration");
+            debug!(path = %info.device_path, "Loaded controller calibration");
             cal
         }
         Ok(None) => {
@@ -241,7 +242,7 @@ fn session_loop(
             ImuCalibration::default()
         }
         Err(e) => {
-            warn!(path = %info.device_path, error = %e, "Failed to query calibration 0x05");
+            warn!(path = %info.device_path, error = %e, "Failed to query controller calibration");
             ImuCalibration::default()
         }
     };
@@ -265,8 +266,9 @@ fn session_loop(
         firmware_date[12..20].copy_from_slice(&fw.build_time);
     }
     let mut last_bt_activate = Instant::now();
+    let mut ds4_parser = crate::protocol::ds4::InputParser::default();
 
-    let (bt_audio_bridge, mut bt_audio_worker) = if info.transport == Transport::Bluetooth {
+    let (bt_audio_bridge, mut bt_audio_worker) = if info.transport == Transport::Bluetooth && !info.is_ds4() {
         #[cfg(target_os = "linux")]
         let bridge = Arc::new(SharedAudioBridge::for_session(session_id));
         #[cfg(not(target_os = "linux"))]
@@ -312,7 +314,7 @@ fn session_loop(
     let mut prev_mic_btn = false;
     let mut last_win_mic_poll = Instant::now() - Duration::from_secs(1);
     let mut win_mic_muted: Option<bool> = None;
-    let mut last_win_mic_mode = initial_prof.mic_button_controls_windows_mic;
+    let mut last_win_mic_mode = !info.is_ds4() && initial_prof.mic_button_controls_windows_mic;
     let mut clear_win_mic_led = false;
     let mut turbo_state = TurboState::default();
     let mut last_base_proc: Option<ProcessedInput> = None;
@@ -406,7 +408,7 @@ fn session_loop(
     // (Windows/PS5 do), leaving the USB mic ~-45 dB quiet. Set it once per USB session; the
     // user's level is then controlled through PipeWire/PulseAudio as usual.
     #[cfg(target_os = "linux")]
-    if info.transport == Transport::Usb {
+    if info.transport == Transport::Usb && !info.is_ds4() {
         flush_output(
             &mut device,
             None,
@@ -470,17 +472,23 @@ fn session_loop(
                     }
                     continue;
                 }
-                let raw = match parse_input_report(bytes, info.transport, info.is_edge) {
-                    Ok(p) => p,
-                    Err(ProtocolError::MinimalBluetoothReport) => {
-                        if last_bt_activate.elapsed() >= Duration::from_millis(500) {
-                            let _ = device.read_feature_calibration();
-                            last_bt_activate = Instant::now();
-                        }
-                        continue;
-                    }
-                    Err(_) => continue,
+                let report = if info.is_ds4() {
+                    ds4_parser.parse(bytes, info.transport)
+                } else {
+                    parse_input_report(bytes, info.transport, info.is_edge)
                 };
+                // Both controllers start in basic Bluetooth mode. DS4 already exposes
+                // usable controls there, so keep forwarding them while requesting full reports.
+                if info.transport == Transport::Bluetooth
+                    && bytes.first() == Some(&0x01)
+                    && last_bt_activate.elapsed() >= Duration::from_millis(500)
+                {
+                    if let Ok(Some(cal)) = device.read_feature_calibration() {
+                        calibration = cal;
+                    }
+                    last_bt_activate = Instant::now();
+                }
+                let Ok(raw) = report else { continue };
 
                 #[cfg(target_os = "linux")]
                 if let Some(br) = &bt_audio_bridge
@@ -706,11 +714,11 @@ fn session_loop(
                 let bt_hap_test_active = bt_audio_worker
                     .as_ref()
                     .is_some_and(|w| w.telemetry.haptics_test_active.load(Ordering::Acquire));
-                let bt_spk_active = info.transport == Transport::Bluetooth
+                let bt_spk_active = bt_audio_bridge.is_some()
                     && (prof.virtual_speaker_device || bt_spk_test_active);
-                let bt_hap_active = info.transport == Transport::Bluetooth
+                let bt_hap_active = bt_audio_bridge.is_some()
                     && (prof.bt_haptics_enabled || bt_hap_test_active);
-                let bt_mic_active = info.transport == Transport::Bluetooth
+                let bt_mic_active = bt_audio_bridge.is_some()
                     && prof.virtual_mic_device
                     && cloak_enabled.load(Ordering::Acquire)
                     && bt_audio_bridge.as_ref().is_some_and(|b| b.mic_requested());
@@ -881,7 +889,8 @@ fn session_loop(
                 }
 
                 let mic_btn_now = raw.buttons.contains(DualSenseButtons::MIC_MUTE);
-                if prof.mic_button_controls_windows_mic {
+                let mic_mode = !info.is_ds4() && prof.mic_button_controls_windows_mic;
+                if mic_mode {
                     if mic_btn_now && !prev_mic_btn {
                         if let Some(muted) = win_mic.toggle_mute() {
                             win_mic_muted = Some(muted);
@@ -905,7 +914,7 @@ fn session_loop(
                     clear_win_mic_led = true;
                     dirty_mic_mute_led = true;
                 }
-                last_win_mic_mode = prof.mic_button_controls_windows_mic;
+                last_win_mic_mode = mic_mode;
                 prev_mic_btn = mic_btn_now;
 
                 if prof.mic_mute_led != last_mic_mute_led {
@@ -1037,8 +1046,8 @@ fn session_loop(
                         } else {
                             let update_lb = dirty_lightbar
                                 && (lightbar_controlled || dsx_rgb.is_some() || game_rgb.is_some());
-                            let reset_lb = update_lb && !lightbar_reset_sent;
-                            let send_lb_rgb = update_lb && lightbar_reset_sent;
+                            let reset_lb = update_lb && !lightbar_reset_sent && !info.is_ds4();
+                            let send_lb_rgb = update_lb && !reset_lb;
                             let rgb = if low_batt_active {
                                 last_rgb
                             } else if let Some(mod_rgb) = dsx_rgb {
@@ -1071,7 +1080,7 @@ fn session_loop(
                         } else {
                             last_led_brightness
                         };
-                        let win_mic_led = if prof.mic_button_controls_windows_mic {
+                        let win_mic_led = if mic_mode {
                             win_mic_muted.map(|m| {
                                 if m {
                                     MicMuteLed::Solid
@@ -1162,7 +1171,7 @@ fn session_loop(
                         dirty_rumble = false;
                         if release_lightbar {
                             release_lightbar = false;
-                            if info.transport == Transport::Bluetooth {
+                            if info.transport == Transport::Bluetooth && !info.is_ds4() {
                                 pending_fade_blue = true;
                             } else {
                                 lightbar_touched = false;
@@ -1297,7 +1306,7 @@ fn session_loop(
                 let bt_hap_test_active = bt_audio_worker
                     .as_ref()
                     .is_some_and(|w| w.telemetry.haptics_test_active.load(Ordering::Acquire));
-                let bt_any_audio = info.transport == Transport::Bluetooth
+                let bt_any_audio = bt_audio_bridge.is_some()
                     && (prof.bt_haptics_enabled
                         || prof.virtual_audio_any()
                         || bt_spk_test_active
@@ -1684,6 +1693,14 @@ fn flush_output(
         }
     }
     let transport = device.info().transport;
+    if device.info().is_ds4() {
+        if (state.update_rumble || state.update_lightbar)
+            && crate::protocol::ds4::encode_output(state, transport, device.write_buf_mut()).is_ok()
+        {
+            let _ = device.write_report(50);
+        }
+        return;
+    }
     let seq = *bt_seq;
     if encode_output_report(state, transport, seq, device.write_buf_mut()).is_ok() {
         if transport == Transport::Bluetooth {

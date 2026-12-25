@@ -309,11 +309,7 @@ impl DsMasterView {
             self.vigem_available && self.hidhide_available && self.vds_available;
 
         let hardware_summary = if let Some(s) = self.selected_snapshot() {
-            let model = if s.is_edge {
-                "DualSense Edge"
-            } else {
-                "DualSense"
-            };
+            let model = crate::protocol::constants::model_name(s.product_id);
             let tr = match s.transport {
                 Transport::Usb => "USB",
                 Transport::Bluetooth => "BT",
@@ -1289,11 +1285,7 @@ impl DsMasterView {
                                     this.show_connection_popup(payload, cx);
                                 } else if let Some(tray) = &this.tray {
                                     let sample = this.sample_toast_payload(false);
-                                    let model = if sample.is_edge {
-                                        "DualSense Edge"
-                                    } else {
-                                        "DualSense"
-                                    };
+                                    let model = crate::protocol::constants::model_name(sample.product_id);
                                     let body = format_connected_notification_body(
                                         sample.transport,
                                         sample.battery_percent.unwrap_or(85),

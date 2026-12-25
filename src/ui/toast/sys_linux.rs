@@ -1075,7 +1075,7 @@ mod tests {
 
     fn payload(kind: ToastKind) -> ToastPayload {
         ToastPayload {
-            is_edge: false,
+            product_id: crate::protocol::DUALSENSE_PID,
             appearance: ControllerAppearance::AutoWhite,
             kind,
             transport: Transport::Usb,

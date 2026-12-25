@@ -21,6 +21,24 @@ impl DsMasterView {
         let profile = self.config.settings_for(self.edit_mac());
         let snap = self.selected_snapshot().copied().unwrap_or_default();
 
+        if snap.is_ds4() {
+            let jack = if snap.headphone_connected {
+                "devinfo-jack-in"
+            } else {
+                "devinfo-no-jack"
+            };
+            let mic = if snap.mic_connected {
+                "devinfo-mic-ready"
+            } else {
+                "devinfo-unavailable"
+            };
+            return div().child(
+                SpSection::new(t("audio-title"))
+                    .child(SpSettingRow::new(t("enum-bt-audio-headphones"), div().child(t(jack))))
+                    .child(SpSettingRow::new(t("audio-mic-input"), div().child(t(mic)))),
+            );
+        }
+
         let mic_gain_row = self.render_sp_slider(
             "bt-mic-gain-slider",
             t("audio-mic-gain"),

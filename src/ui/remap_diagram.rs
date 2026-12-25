@@ -102,6 +102,36 @@ pub fn diagram_anchor(btn: RemappableButton) -> Option<(f32, f32)> {
     })
 }
 
+/// Match the DS4 front render (740 × 475 pixels) to the diagram's 912-unit width.
+/// The trigger callouts sit above the shoulder buttons so both remain clickable.
+fn physical_anchor(btn: RemappableButton, ds4: bool) -> Option<(f32, f32)> {
+    if !ds4 {
+        return diagram_anchor(btn);
+    }
+    use RemappableButton::*;
+    let (x, y) = match btn {
+        L2 => (135., -22.),
+        R2 => (605., -22.),
+        L1 => (135., 12.),
+        R1 => (605., 12.),
+        Create => (209., 64.),
+        Options => (531., 64.),
+        Touchpad => (370., 103.),
+        DpadUp => (120., 104.),
+        DpadLeft => (81., 143.),
+        DpadDown => (120., 181.),
+        DpadRight => (159., 143.),
+        Triangle => (620., 85.),
+        Circle => (678., 143.),
+        Cross => (620., 201.),
+        Square => (563., 143.),
+        L3 => (242., 253.),
+        R3 => (498., 253.),
+        _ => return Option::None,
+    };
+    Some((x * DS_W / 740., 142. + y * DS_W / 740.))
+}
+
 /// Live physical button press state from `TelemetrySnapshot`.
 pub fn is_button_pressed(btn: RemappableButton, snap: &TelemetrySnapshot) -> bool {
     if !snap.active {
@@ -243,7 +273,7 @@ fn paint_stroke(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ButtonVisualState {
     selected: bool,
     custom: bool,
@@ -379,6 +409,7 @@ struct DiagramCalloutPill {
     st: ButtonVisualState,
     badge: String,
     align_right: bool,
+    ds4: bool,
     on_select: RemapSelectHandler,
 }
 
@@ -459,7 +490,11 @@ impl RenderOnce for DiagramCalloutPill {
             })
             .text_color(color(theme.text_primary))
             .whitespace_nowrap()
-            .child(btn.display_label());
+            .child(if self.ds4 && btn == RemappableButton::Create {
+                "Share".to_owned()
+            } else {
+                btn.display_label()
+            });
 
         let badge_el = div()
             .text_size(px(11.0))
@@ -572,72 +607,35 @@ pub fn render_remap_diagram(props: RemapDiagramProps<'_>, theme: &Theme) -> Div 
         show_edge,
         on_select,
     } = props;
+    let ds4 = snap.is_ds4();
 
-    // Precompute visual state for all 22 buttons so the canvas closure owns plain Copy values.
-    let states: Vec<(RemappableButton, ButtonVisualState)> = RemappableButton::SOURCES
-        .iter()
-        .map(|&b| {
-            (
-                b,
-                ButtonVisualState::of(b, selected, button_map, action_map, mic_controls_sys, &snap),
-            )
-        })
-        .collect();
-    let state_of = |btn: RemappableButton| -> ButtonVisualState {
-        states
-            .iter()
-            .find(|&&(b, _)| b == btn)
-            .map(|&(_, s)| s)
-            .unwrap_or(ButtonVisualState {
-                selected: false,
-                custom: false,
-                pressed: false,
-                disabled_out: false,
-                sys_mic: false,
-            })
+    let mut states = [ButtonVisualState::default(); RemappableButton::ALL.len()];
+    for btn in RemappableButton::SOURCES {
+        states[btn as usize] =
+            ButtonVisualState::of(btn, selected, button_map, action_map, mic_controls_sys, &snap);
+    }
+    let pill = |btn: RemappableButton, align_right| DiagramCalloutPill {
+        btn,
+        st: states[btn as usize],
+        badge: binding_badge(btn, button_map, action_map, mic_controls_sys),
+        ds4,
+        align_right,
+        on_select: Rc::clone(&on_select),
     };
-
-    // Left rail (8 pills)
-    let mut left_rail = div()
-        .w(px(192.0))
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(PILL_GAP));
-    for btn in LEFT_RAIL_BUTTONS {
-        let badge = binding_badge(btn, button_map, action_map, mic_controls_sys);
-        left_rail = left_rail.child(DiagramCalloutPill {
-            btn,
-            st: state_of(btn),
-            badge,
-            align_right: false,
-            on_select: Rc::clone(&on_select),
-        });
-    }
-
-    // Right rail (8 pills)
-    let mut right_rail = div()
-        .w(px(192.0))
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(PILL_GAP));
-    for btn in RIGHT_RAIL_BUTTONS {
-        let badge = binding_badge(btn, button_map, action_map, mic_controls_sys);
-        right_rail = right_rail.child(DiagramCalloutPill {
-            btn,
-            st: state_of(btn),
-            badge,
-            align_right: true,
-            on_select: Rc::clone(&on_select),
-        });
-    }
+    let rail = |buttons: &[RemappableButton], right| {
+        div()
+            .w(px(192.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(PILL_GAP))
+            .children(buttons.iter().map(|&btn| pill(btn, right)))
+    };
 
     // Center DualSense orthographic vector canvas + direct hit-testing
     let canvas_bounds = Rc::new(std::cell::RefCell::new(Bounds::default()));
     let bounds_for_paint = Rc::clone(&canvas_bounds);
     let bounds_for_click = Rc::clone(&canvas_bounds);
-    let states_for_paint = states.clone();
     let theme_copy = *theme;
     let on_canvas_select = Rc::clone(&on_select);
 
@@ -659,7 +657,7 @@ pub fn render_remap_diagram(props: RemapDiagramProps<'_>, theme: &Theme) -> Div 
                 if btn.is_edge_only() && !show_edge {
                     continue;
                 }
-                if let Some((ax, ay)) = diagram_anchor(btn) {
+                if let Some((ax, ay)) = physical_anchor(btn, ds4) {
                     let dist = ((dx - ax).powi(2) + (dy - ay).powi(2)).sqrt();
                     let hit_r = match btn {
                         RemappableButton::Touchpad => 86.0,
@@ -682,7 +680,7 @@ pub fn render_remap_diagram(props: RemapDiagramProps<'_>, theme: &Theme) -> Div 
                     bounds
                 },
                 move |bounds, _, window, _| {
-                    paint_dualsense_diagram(window, bounds, &states_for_paint, show_edge, &theme_copy);
+                    paint_remap_diagram(window, bounds, &states, show_edge, ds4, &theme_copy);
                 },
             )
             .size_full(),
@@ -691,14 +689,10 @@ pub fn render_remap_diagram(props: RemapDiagramProps<'_>, theme: &Theme) -> Div 
     // Bottom rail: Touchpad + Mic Mute (+ optional DualSense Edge Fn/Paddle row)
     let mut bottom_core = div().flex().items_center().justify_center().gap_3();
     for btn in BOTTOM_CORE_BUTTONS {
-        let badge = binding_badge(btn, button_map, action_map, mic_controls_sys);
-        bottom_core = bottom_core.child(div().w(px(210.0)).child(DiagramCalloutPill {
-            btn,
-            st: state_of(btn),
-            badge,
-            align_right: true,
-            on_select: Rc::clone(&on_select),
-        }));
+        if ds4 && btn == RemappableButton::MicMute {
+            continue;
+        }
+        bottom_core = bottom_core.child(div().w(px(210.0)).child(pill(btn, true)));
     }
 
     let mut root = div()
@@ -712,9 +706,9 @@ pub fn render_remap_diagram(props: RemapDiagramProps<'_>, theme: &Theme) -> Div 
                 .flex()
                 .items_center()
                 .gap(px(4.0))
-                .child(left_rail)
+                .child(rail(&LEFT_RAIL_BUTTONS, false))
                 .child(center_canvas)
-                .child(right_rail),
+                .child(rail(&RIGHT_RAIL_BUTTONS, true)),
         )
         .child(bottom_core);
 
@@ -737,14 +731,7 @@ pub fn render_remap_diagram(props: RemapDiagramProps<'_>, theme: &Theme) -> Div 
                     .child("DualSense Edge"),
             );
         for btn in BOTTOM_EDGE_BUTTONS {
-            let badge = binding_badge(btn, button_map, action_map, mic_controls_sys);
-            edge_row = edge_row.child(div().w(px(178.0)).child(DiagramCalloutPill {
-                btn,
-                st: state_of(btn),
-                badge,
-                align_right: true,
-                on_select: Rc::clone(&on_select),
-            }));
+            edge_row = edge_row.child(div().w(px(178.0)).child(pill(btn, true)));
         }
         root = root.child(edge_row);
     }
@@ -752,27 +739,16 @@ pub fn render_remap_diagram(props: RemapDiagramProps<'_>, theme: &Theme) -> Div 
     root
 }
 
-fn paint_dualsense_diagram(
+fn paint_remap_diagram(
     window: &mut Window,
     bounds: Bounds<Pixels>,
-    states: &[(RemappableButton, ButtonVisualState)],
+    states: &[ButtonVisualState],
     show_edge: bool,
+    ds4: bool,
     theme: &Theme,
 ) {
     let xf = DiagramXform::from_bounds(bounds);
-    let state_of = |btn: RemappableButton| -> ButtonVisualState {
-        states
-            .iter()
-            .find(|&&(b, _)| b == btn)
-            .map(|&(_, s)| s)
-            .unwrap_or(ButtonVisualState {
-                selected: false,
-                custom: false,
-                pressed: false,
-                disabled_out: false,
-                sys_mic: false,
-            })
-    };
+    let state_of = |btn: RemappableButton| states[btn as usize];
 
     // 1. Triggers & Bumpers (behind main shell)
     for (btn, segs) in [
@@ -786,6 +762,41 @@ fn paint_dualsense_diagram(
         paint_stroke(window, px(sw), stroke, |b| add_segs(b, &xf, segs));
     }
 
+    if ds4 {
+        use std::sync::{Arc, LazyLock};
+        static FRONT: LazyLock<Arc<gpui::RenderImage>> = LazyLock::new(|| {
+            let mut pixels = image::load_from_memory(super::controller_view::DS4_FRONT)
+                .expect("bundled DS4 front render")
+                .into_rgba8();
+            for p in pixels.pixels_mut() {
+                p.0.swap(0, 2);
+            }
+            Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]))
+        });
+        let width = DS_W * xf.s;
+        let rect = Bounds::new(xf.pt(0., 142.), gpui::size(px(width), px(width * 475. / 740.)));
+        let _ = window.paint_image(rect, gpui::Corners::all(px(0.)), FRONT.clone(), 0, false);
+        for btn in RemappableButton::SOURCES {
+            let st = state_of(btn);
+            if (st.selected || st.pressed) && let Some((x, y)) = physical_anchor(btn, true) {
+                let (_, stroke, sw) = st.fill_and_stroke(theme);
+                paint_stroke(window, px(sw), stroke, |b| add_circle(b, &xf, x, y, 31.));
+            }
+        }
+    } else {
+        paint_dualsense_body(window, xf, show_edge, theme, state_of);
+    }
+
+    paint_leaders(window, xf, states, ds4, theme);
+}
+
+fn paint_dualsense_body(
+    window: &mut Window,
+    xf: DiagramXform,
+    show_edge: bool,
+    theme: &Theme,
+    state_of: impl Fn(RemappableButton) -> ButtonVisualState,
+) {
     // 2. Main DualSense silhouette (outer chassis + wings + center deck)
     let wing_fill = if theme.is_dark {
         theme.ds_shell_mid
@@ -942,13 +953,21 @@ fn paint_dualsense_diagram(
             paint_stroke(window, px(sw), stroke, |b| add_circle(b, &xf, cx, cy, 14.0));
         }
     }
+}
 
+fn paint_leaders(
+    window: &mut Window,
+    xf: DiagramXform,
+    states: &[ButtonVisualState],
+    ds4: bool,
+    theme: &Theme,
+) {
     // 7. Elbow leader lines connecting physical anchors to side & bottom callout rails
     let left_edge = f32::from(xf.bounds.origin.x);
     let right_edge = f32::from(xf.bounds.origin.x) + f32::from(xf.bounds.size.width);
     let top_edge = f32::from(xf.bounds.origin.y);
     let bottom_edge = top_edge + f32::from(xf.bounds.size.height);
-    let any_selected = states.iter().any(|&(_, s)| s.selected);
+    let any_selected = states.iter().any(|s| s.selected);
     let paint_anchor_dot = |window: &mut Window, ax_ds: f32, ay_ds: f32, st: ButtonVisualState, lcol: Background| {
         let dot_r = if st.selected { 8.0 } else if st.pressed { 7.0 } else { 5.2 };
         let halo_alpha = if st.selected || st.pressed {
@@ -969,45 +988,27 @@ fn paint_dualsense_diagram(
 
     // Draw non-selected leaders first, then selected leader on top so it never gets obscured.
     for pass_selected in [false, true] {
-        for (idx, &btn) in LEFT_RAIL_BUTTONS.iter().enumerate() {
-            let st = state_of(btn);
-            if st.selected != pass_selected {
-                continue;
+        for (side, direction, buttons) in [
+            (left_edge, 1., LEFT_RAIL_BUTTONS),
+            (right_edge, -1., RIGHT_RAIL_BUTTONS),
+        ] {
+            for (idx, btn) in buttons.into_iter().enumerate() {
+                let st = states[btn as usize];
+                if st.selected != pass_selected {
+                    continue;
+                }
+                let Some((x, y)) = physical_anchor(btn, ds4) else { continue };
+                let (ax, ay) = xf.pt_f32(x, y);
+                let py = top_edge + idx as f32 * (PILL_H + PILL_GAP) + PILL_H * 0.5;
+                let inset = (14.0 + idx as f32 * 2.5).min((ax - side).abs() - 8.).max(6.);
+                let (lcol, lw) = st.leader_color(theme, any_selected);
+                paint_stroke(window, px(lw), lcol, |b| {
+                    b.move_to(point(px(side), px(py)));
+                    b.line_to(point(px(side + direction * inset), px(py)));
+                    b.line_to(point(px(ax), px(ay)));
+                });
+                paint_anchor_dot(window, x, y, st, lcol);
             }
-            let Some((ax_ds, ay_ds)) = diagram_anchor(btn) else {
-                continue;
-            };
-            let (ax, ay) = xf.pt_f32(ax_ds, ay_ds);
-            let py = top_edge + idx as f32 * (PILL_H + PILL_GAP) + PILL_H * 0.5;
-            let elbow_x = (left_edge + 14.0 + idx as f32 * 2.5).min(ax - 8.0).max(left_edge + 6.0);
-            let (lcol, lw) = st.leader_color(theme, any_selected);
-            paint_stroke(window, px(lw), lcol, |b| {
-                b.move_to(point(px(left_edge), px(py)));
-                b.line_to(point(px(elbow_x), px(py)));
-                b.line_to(point(px(ax), px(ay)));
-            });
-            paint_anchor_dot(window, ax_ds, ay_ds, st, lcol);
-        }
-
-        for (idx, &btn) in RIGHT_RAIL_BUTTONS.iter().enumerate() {
-            let st = state_of(btn);
-            if st.selected != pass_selected {
-                continue;
-            }
-            let Some((ax_ds, ay_ds)) = diagram_anchor(btn) else {
-                continue;
-            };
-            let (ax, ay) = xf.pt_f32(ax_ds, ay_ds);
-            let py = top_edge + idx as f32 * (PILL_H + PILL_GAP) + PILL_H * 0.5;
-            let elbow_x =
-                (right_edge - 14.0 - idx as f32 * 2.5).max(ax + 8.0).min(right_edge - 6.0);
-            let (lcol, lw) = st.leader_color(theme, any_selected);
-            paint_stroke(window, px(lw), lcol, |b| {
-                b.move_to(point(px(right_edge), px(py)));
-                b.line_to(point(px(elbow_x), px(py)));
-                b.line_to(point(px(ax), px(ay)));
-            });
-            paint_anchor_dot(window, ax_ds, ay_ds, st, lcol);
         }
 
         // Bottom anchors for Touchpad (left of center) and MicMute (right of center)
@@ -1015,11 +1016,11 @@ fn paint_dualsense_diagram(
             (RemappableButton::Touchpad, -56.0f32),
             (RemappableButton::MicMute, 56.0f32),
         ] {
-            let st = state_of(btn);
+            let st = states[btn as usize];
             if st.selected != pass_selected {
                 continue;
             }
-            let Some((ax_ds, ay_ds)) = diagram_anchor(btn) else {
+            let Some((ax_ds, ay_ds)) = physical_anchor(btn, ds4) else {
                 continue;
             };
             let (ax, ay) = xf.pt_f32(ax_ds, ay_ds);
@@ -1054,6 +1055,11 @@ mod tests {
         );
 
         for btn in RemappableButton::SOURCES {
+            assert_eq!(
+                physical_anchor(btn, true).is_some(),
+                !btn.is_edge_only() && btn != RemappableButton::MicMute,
+                "wrong DS4 anchor for {btn:?}",
+            );
             let anchor = diagram_anchor(btn);
             assert!(
                 anchor.is_some(),

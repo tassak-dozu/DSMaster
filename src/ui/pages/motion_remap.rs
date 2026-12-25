@@ -742,10 +742,12 @@ impl DsMasterView {
             src.is_edge_only()
                 && (profile.button_map.get(src) != src || !profile.action_map.get(src).is_none())
         });
-        let show_edge = snap.is_edge || has_edge_custom;
+        let show_edge = !snap.is_ds4() && (snap.is_edge || has_edge_custom);
 
         // 1. Hero Interactive DualSense Remap Diagram card
-        let active_src = self.selected_remap_src.unwrap_or(RemappableButton::Cross);
+        let active_src = self.selected_remap_src
+            .filter(|src| !snap.is_ds4() || (*src != RemappableButton::MicMute && !src.is_edge_only()))
+            .unwrap_or(RemappableButton::Cross);
         let on_diagram_select: RemapSelectHandler = {
             let view = view_weak.clone();
             Rc::new(move |btn, _, cx| {
@@ -947,40 +949,44 @@ impl DsMasterView {
             .child(
                 SpSettingRow::new(t("motion-turbo-rate"), rate_seg)
                     .description(t("motion-turbo-rate-desc")),
-            )
-            .child(SpDivider::horizontal())
-            .child(
-                SpSettingRow::new(
-                    platform_text::sys_mic_toggle_title(),
-                    SpSwitch::new("mr-win-mic-sw", profile.mic_button_controls_windows_mic)
-                        .emphasized(true)
-                        .on_change({
-                            let view = view_weak.clone();
-                            move |checked, _, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    let s = this.config.settings_mut_for(this.edit_mac());
-                                    s.mic_button_controls_windows_mic = checked;
-                                    if checked
-                                        && matches!(
-                                            this.recording_hotkey,
-                                            Some(
-                                                HotkeyRecordTarget::SingleKey(
-                                                    RemappableButton::MicMute
-                                                ) | HotkeyRecordTarget::MacroStep(
-                                                    RemappableButton::MicMute
+            );
+
+        if !snap.is_ds4() {
+            turbo_card = turbo_card
+                .child(SpDivider::horizontal())
+                .child(
+                    SpSettingRow::new(
+                        platform_text::sys_mic_toggle_title(),
+                        SpSwitch::new("mr-win-mic-sw", profile.mic_button_controls_windows_mic)
+                            .emphasized(true)
+                            .on_change({
+                                let view = view_weak.clone();
+                                move |checked, _, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        let s = this.config.settings_mut_for(this.edit_mac());
+                                        s.mic_button_controls_windows_mic = checked;
+                                        if checked
+                                            && matches!(
+                                                this.recording_hotkey,
+                                                Some(
+                                                    HotkeyRecordTarget::SingleKey(
+                                                        RemappableButton::MicMute
+                                                    ) | HotkeyRecordTarget::MacroStep(
+                                                        RemappableButton::MicMute
+                                                    )
                                                 )
                                             )
-                                        )
-                                    {
-                                        this.recording_hotkey = None;
-                                    }
-                                    this.commit_config(cx);
-                                });
-                            }
-                        }),
-                )
-                .description(platform_text::sys_mic_toggle_desc()),
-            );
+                                        {
+                                            this.recording_hotkey = None;
+                                        }
+                                        this.commit_config(cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .description(platform_text::sys_mic_toggle_desc()),
+                );
+        }
 
         if profile.turbo.enabled && profile.emulation == EmulationMode::None {
             turbo_card = turbo_card.child(SpInlineAlert::new(
@@ -1053,9 +1059,16 @@ impl DsMasterView {
             );
         }
 
+        let source_label = if src == RemappableButton::Create
+            && self.selected_snapshot().is_some_and(|s| s.is_ds4())
+        {
+            "Share".to_owned()
+        } else {
+            src.display_label()
+        };
         let title = t_args(
             "motion-inspector-title",
-            &[("button", src.display_label().into())],
+            &[("button", source_label.into())],
         );
 
         if src == RemappableButton::MicMute && profile.mic_button_controls_windows_mic {

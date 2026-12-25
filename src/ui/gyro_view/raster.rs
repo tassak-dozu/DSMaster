@@ -4,9 +4,7 @@
 
 use std::sync::{Arc, Mutex, Weak};
 
-use super::mesh::{Albedo, Btn, Mesh, PartKind, build_dualsense, cross, normalize};
-#[cfg(test)]
-use super::mesh::dot;
+use super::mesh::{Albedo, Btn, Mesh, PartKind, build_dualsense, cross, dot, normalize};
 use super::texture::{Texture, paint_bottom, paint_top};
 use crate::engine::imu::Quat;
 use crate::protocol::{DPad, DualSenseButtons};
@@ -15,6 +13,8 @@ use crate::ui::controller_view::HighlightZone;
 /// Everything about the controller that changes between frames.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pose {
+    pub ds4: bool,
+    pub touch: [crate::protocol::input::TouchPoint; 2],
     pub orientation: Quat,
     pub left_stick: [u8; 2],
     pub right_stick: [u8; 2],
@@ -36,6 +36,8 @@ pub struct Pose {
 impl Default for Pose {
     fn default() -> Self {
         Self {
+            ds4: false,
+            touch: Default::default(),
             orientation: Quat::IDENTITY,
             left_stick: [128, 128],
             right_stick: [128, 128],
@@ -143,19 +145,21 @@ fn encode_srgb(luts: &ColorLuts, v: f32) -> u8 {
 
 #[derive(Clone, Copy)]
 struct LightingParams {
+    key: [f32; 3],
+    fill: [f32; 3],
     rim_rgb: [f32; 3],
 }
 
 impl LightingParams {
-    fn for_theme(is_dark: bool) -> Self {
-        if is_dark {
-            Self {
-                rim_rgb: RIM_RGB_DARK,
-            }
-        } else {
-            Self {
-                rim_rgb: RIM_RGB_LIGHT,
-            }
+    fn for_pose(pose: &Pose) -> Self {
+        if pose.ds4 {
+            // A softer neutral rim keeps the black shell from picking up a blue cast.
+            return Self { key: [1.; 3], fill: [1.; 3], rim_rgb: [0.32; 3] };
+        }
+        Self {
+            key: KEY_TINT,
+            fill: FILL_TINT,
+            rim_rgb: if pose.is_dark { RIM_RGB_DARK } else { RIM_RGB_LIGHT },
         }
     }
 }
@@ -209,7 +213,6 @@ impl Camera {
     }
 
     /// World point → `(screen x, screen y, 1/depth)`; `None` behind the near plane.
-    #[cfg(test)]
     #[inline]
     pub fn project(&self, p: [f32; 3]) -> Option<[f32; 3]> {
         let d = [p[0] - self.pos[0], p[1] - self.pos[1], p[2] - self.pos[2]];
@@ -301,6 +304,7 @@ fn btn_held(b: Btn, pose: &Pose) -> bool {
         Btn::Create => DualSenseButtons::CREATE,
         Btn::Options => DualSenseButtons::OPTIONS,
         Btn::Ps => DualSenseButtons::PS_HOME,
+        Btn::Touchpad => DualSenseButtons::TOUCHPAD,
         Btn::Mute => DualSenseButtons::MIC_MUTE,
     };
     pose.buttons.contains(flag)
@@ -484,6 +488,7 @@ fn tri_uv_has_emit(verts: &[super::mesh::Vertex], v: [u32; 3], tex: &Texture) ->
 
 /// The controller model with its textures (~16 MB decoded) and per-vertex part table.
 struct Model {
+    ds4: bool,
     mesh: Mesh,
     textures: Vec<Texture>,
     render_tris: Vec<RenderTri>,
@@ -491,16 +496,16 @@ struct Model {
     part_of_vert: Vec<u8>,
 }
 
-/// One model shared by every live renderer; it is freed with the last of them.
-static MODEL: Mutex<Weak<Model>> = Mutex::new(Weak::new());
+/// Flat and motion views share each decoded model until the last renderer releases it.
+static MODELS: [Mutex<Weak<Model>>; 2] = [const { Mutex::new(Weak::new()) }; 2];
 
-fn shared_model() -> Arc<Model> {
-    let mut slot = MODEL.lock().unwrap_or_else(|e| e.into_inner());
+fn shared_model(ds4: bool) -> Arc<Model> {
+    let mut slot = MODELS[ds4 as usize].lock().unwrap_or_else(|e| e.into_inner());
     if let Some(model) = slot.upgrade() {
         return model;
     }
     // The bundled scanned model; the procedural one only if the asset ever fails to parse.
-    let (mesh, textures) = super::model::load()
+    let (mesh, textures) = super::model::load(ds4)
         .unwrap_or_else(|| (build_dualsense(), vec![paint_top(), paint_bottom()]));
     let tex_has_emit: Vec<bool> = textures.iter().map(Texture::has_emission).collect();
     let mut render_tris: Vec<RenderTri> = mesh
@@ -535,6 +540,7 @@ fn shared_model() -> Arc<Model> {
         }
     }
     let model = Arc::new(Model {
+        ds4,
         mesh,
         textures,
         render_tris,
@@ -559,7 +565,7 @@ struct BinnedTri {
 }
 
 pub struct Renderer {
-    model: Arc<Model>,
+    model: Option<Arc<Model>>,
     screen: Vec<ScreenVert>,
     part_state: Vec<(Option<PartXfMat>, f32)>,
     bins: [Vec<BinnedTri>; MAX_RASTER_BANDS],
@@ -583,7 +589,7 @@ impl Renderer {
             .unwrap_or(1)
             .clamp(1, MAX_RASTER_BANDS);
         Self {
-            model: shared_model(),
+            model: None,
             screen: Vec::new(),
             part_state: Vec::new(),
             bins: std::array::from_fn(|_| Vec::new()),
@@ -598,19 +604,45 @@ impl Renderer {
     /// Renders a `width × height` straight-alpha RGBA frame, supersampled `ss × ss`.
     #[cfg(test)]
     pub fn render(&mut self, pose: &Pose, width: u32, height: u32, ss: u32) -> Vec<u8> {
-        let ss = ss.clamp(1, 4);
-        let (iw, ih) = (width.max(1) * ss, height.max(1) * ss);
-        let dirty = self.draw(pose, iw, ih);
-        downsample::<false>(&self.color, iw, ih, ss, dirty)
+        self.frame::<false>(pose, width, height, ss)
     }
 
-    /// Renders a `width × height` straight-alpha BGRA frame (GPUI sprite order), supersampled
-    /// `ss × ss`, avoiding a separate channel-swap pass over the output image.
+    /// Render directly in GPUI sprite order.
     pub fn render_bgra(&mut self, pose: &Pose, width: u32, height: u32, ss: u32) -> Vec<u8> {
+        self.frame::<true>(pose, width, height, ss)
+    }
+
+    fn frame<const BGRA: bool>(&mut self, pose: &Pose, width: u32, height: u32, ss: u32) -> Vec<u8> {
         let ss = ss.clamp(1, 4);
-        let (iw, ih) = (width.max(1) * ss, height.max(1) * ss);
-        let dirty = self.draw(pose, iw, ih);
-        downsample::<true>(&self.color, iw, ih, ss, dirty)
+        let (w, h) = (width.max(1) * ss, height.max(1) * ss);
+        let dirty = self.draw(pose, w, h);
+        if pose.ds4 && pose.touch.iter().any(|p| p.active) {
+            self.draw_contacts(pose, w, h);
+        }
+        downsample::<BGRA>(&self.color, w, h, ss, dirty)
+    }
+
+    fn draw_contacts(&mut self, pose: &Pose, w: u32, h: u32) {
+        let cam = Camera::new(w as f32, h as f32);
+        let q = pose.orientation.normalized();
+        let [r, g, b] = pose.glow_rgb.map(|v| v as u8);
+        for tp in pose.touch.iter().filter(|p| p.active) {
+            // DS4 usable touch surface in model millimetres, inset by the marker radius.
+            let x = (tp.x.min(1919) as f32 / 1919. - 0.5) * 49.;
+            let z = -34. + tp.y.min(1079) as f32 / 1079. * 20.;
+            let Some([cx, cy, iw]) = cam.project(q.rotate([x, 15., z])) else { continue };
+            let radius = 2.6 * cam.focal * iw;
+            for py in (cy - radius) as u32..=((cy + radius) as u32).min(h - 1) {
+                for px in (cx - radius) as u32..=((cx + radius) as u32).min(w - 1) {
+                    let i = (py * w + px) as usize;
+                    let d2 = (px as f32 + 0.5 - cx).powi(2) + (py as f32 + 0.5 - cy).powi(2);
+                    // Keep contacts behind occluding geometry when the pad rotates away.
+                    if d2 <= radius * radius && self.depth[i] > 0. && self.depth[i] <= iw * 1.006 {
+                        self.color[i] = if d2 < 0.56 * radius * radius { [r, g, b, 255] } else { [255; 4] };
+                    }
+                }
+            }
+        }
     }
 
     fn draw(&mut self, pose: &Pose, w: u32, h: u32) -> DirtyRect {
@@ -666,17 +698,22 @@ impl Renderer {
             cam_up_l[2] * cam.focal,
         ];
 
+        if self.model.as_ref().is_none_or(|m| m.ds4 != pose.ds4) {
+            self.model = Some(shared_model(pose.ds4));
+        }
+        let model = self.model.as_ref().unwrap();
+
         // Compute per-part local transforms & glow once for the ~18 animated parts.
         self.part_state.clear();
-        for p in &self.model.mesh.parts {
+        for p in &model.mesh.parts {
             let xf = part_xf(p.kind, p.pivot, pose).map(PartXfMat::from_local);
             let glow = part_glow(p.kind, pose) * GLOW_MIX;
             self.part_state.push((xf, glow));
         }
 
-        let nv = self.model.mesh.verts.len();
+        let nv = model.mesh.verts.len();
         self.screen.resize(nv, ScreenVert::default());
-        let part_of_vert = &self.model.part_of_vert;
+        let part_of_vert = &model.part_of_vert;
         let part_state = &self.part_state;
         let mut vert_min_y = f32::INFINITY;
         let mut vert_max_y = f32::NEG_INFINITY;
@@ -687,9 +724,9 @@ impl Renderer {
             (AMBIENT_LIGHT, KEY_LIGHT, RIM_STRENGTH_LIGHT)
         };
         let luts = color_luts();
-        let lighting = LightingParams::for_theme(pose.is_dark);
+        let lighting = LightingParams::for_pose(pose);
 
-        for (i, v) in self.model.mesh.verts.iter().enumerate() {
+        for (i, v) in model.mesh.verts.iter().enumerate() {
             let pi = part_of_vert[i];
             let (pos, nrm, glow) = if pi == u8::MAX {
                 (v.pos, v.normal, 0.0)
@@ -794,9 +831,9 @@ impl Renderer {
         let h_max = h as f32 - 1.0;
         let mut dirty = DirtyRect::EMPTY;
         let screen = &self.screen;
-        let materials = &self.model.mesh.materials;
-        let textures = &self.model.textures;
-        let render_tris = &self.model.render_tris;
+        let materials = &model.mesh.materials;
+        let textures = &model.textures;
+        let render_tris = &model.render_tris;
 
         if !vert_min_y.is_finite() || !vert_max_y.is_finite() {
             self.prev_dirty = DirtyRect::EMPTY;
@@ -1075,14 +1112,14 @@ fn shade_tex_pixel<const HAS_EMIT: bool, const HAS_GLOW: bool>(
     let ag = luts.to_lin[sg as usize];
     let ab = luts.to_lin[sb as usize];
 
-    let mut r = ar * (diff_k * KEY_TINT[0] + diff_f * FILL_TINT[0])
-        + spec * KEY_TINT[0]
+    let mut r = ar * (diff_k * lighting.key[0] + diff_f * lighting.fill[0])
+        + spec * lighting.key[0]
         + rim * lighting.rim_rgb[0];
-    let mut g = ag * (diff_k * KEY_TINT[1] + diff_f * FILL_TINT[1])
-        + spec * KEY_TINT[1]
+    let mut g = ag * (diff_k * lighting.key[1] + diff_f * lighting.fill[1])
+        + spec * lighting.key[1]
         + rim * lighting.rim_rgb[1];
-    let mut b = ab * (diff_k * KEY_TINT[2] + diff_f * FILL_TINT[2])
-        + spec * KEY_TINT[2]
+    let mut b = ab * (diff_k * lighting.key[2] + diff_f * lighting.fill[2])
+        + spec * lighting.key[2]
         + rim * lighting.rim_rgb[2];
 
     if HAS_EMIT && emit_u8 > 0 {
@@ -1320,14 +1357,14 @@ fn raster_tri_solid<const HAS_GLOW: bool>(
                             * mat_spec;
                         let rim =
                             v[2].rim + b0 * (v[0].rim - v[2].rim) + b1 * (v[1].rim - v[2].rim);
-                        let mut r = alb_lin[0] * (diff_k * KEY_TINT[0] + diff_f * FILL_TINT[0])
-                            + spec * KEY_TINT[0]
+                        let mut r = alb_lin[0] * (diff_k * lighting.key[0] + diff_f * lighting.fill[0])
+                            + spec * lighting.key[0]
                             + rim * lighting.rim_rgb[0];
-                        let mut g = alb_lin[1] * (diff_k * KEY_TINT[1] + diff_f * FILL_TINT[1])
-                            + spec * KEY_TINT[1]
+                        let mut g = alb_lin[1] * (diff_k * lighting.key[1] + diff_f * lighting.fill[1])
+                            + spec * lighting.key[1]
                             + rim * lighting.rim_rgb[1];
-                        let mut b = alb_lin[2] * (diff_k * KEY_TINT[2] + diff_f * FILL_TINT[2])
-                            + spec * KEY_TINT[2]
+                        let mut b = alb_lin[2] * (diff_k * lighting.key[2] + diff_f * lighting.fill[2])
+                            + spec * lighting.key[2]
                             + rim * lighting.rim_rgb[2];
                         if HAS_GLOW {
                             let gw = v[2].glow
@@ -1595,6 +1632,30 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_ds4_replaces_geometry_and_tracks_lightbar_and_controls() {
+        let mut r = Renderer::new();
+        let mut pose = Pose {
+            orientation: face_on_orientation(),
+            lightbar: Some([0., 1., 0.]),
+            ..Default::default()
+        };
+        let ds5 = r.render(&pose, 420, 320, 1);
+        pose.ds4 = true;
+        let ds4 = r.render(&pose, 420, 320, 1);
+        assert!(ds5 != ds4);
+        assert!(coverage(&ds4) > 0.15);
+        assert!(tinted(&ds4) > 20);
+        pose.touch[0].active = true;
+        assert!(r.render(&pose, 420, 320, 1) != ds4);
+        pose.touch = Default::default();
+        pose.buttons = DualSenseButtons::TOUCHPAD;
+        assert!(r.render(&pose, 420, 320, 1) != ds4);
+        pose.ds4 = false;
+        pose.buttons = DualSenseButtons::empty();
+        assert!(r.render(&pose, 420, 320, 1) == ds5);
+    }
+
+    #[test]
     fn renders_model_with_tinted_lightbar() {
         let mut r = Renderer::new();
         let mut pose = Pose {
@@ -1730,7 +1791,25 @@ mod tests {
         };
         let dir = std::path::PathBuf::from(dir);
         let mut r = Renderer::new();
-        let poses: [(&str, f32, f32, f32, [u8; 2], u8); 6] = [
+        let ds4 = std::env::var_os("DSM_GYRO_DS4").is_some();
+        if ds4 {
+            // Front view shared by the remapping diagram and the small notification icon.
+            let pose = Pose {
+                ds4,
+                orientation: face_on_orientation(),
+                lightbar: None,
+                ..Pose::default()
+            };
+            let frame = r.render(&pose, 960, 900, 2);
+            let (x, y, right, bottom) = opaque_bbox(&frame, 960);
+            let image = image::RgbaImage::from_raw(960, 900, frame).unwrap();
+            image::imageops::crop_imm(&image, x, y, right - x + 1, bottom - y + 1)
+                .to_image()
+                .save(dir.join("dualshock4.png"))
+                .unwrap();
+        }
+        let poses: [(&str, f32, f32, f32, [u8; 2], u8); 7] = [
+            ("face", 0.0, 48.0, 0.0, [128, 128], 0),
             ("level", 0.0, 0.0, 0.0, [128, 128], 0),
             ("nose_up_30", 0.0, 30.0, 0.0, [128, 128], 0),
             ("roll_right_up_35", 0.0, 0.0, 35.0, [128, 128], 0),
@@ -1740,10 +1819,11 @@ mod tests {
         ];
         for (name, y, p, ro, ls, l2) in poses {
             let pose = Pose {
+                ds4,
                 orientation: Quat::from_ypr(y * DEG, p * DEG, ro * DEG),
                 left_stick: ls,
                 l2,
-                buttons: DualSenseButtons::CIRCLE,
+                buttons: if name == "face" { DualSenseButtons::empty() } else { DualSenseButtons::CIRCLE },
                 lightbar: Some([0.23, 0.51, 0.96]),
                 ..Pose::default()
             };

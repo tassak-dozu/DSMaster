@@ -5,6 +5,7 @@ pub mod bt_power;
 #[cfg_attr(target_os = "macos", path = "device_macos.rs")]
 pub mod device;
 pub mod enumerate;
+mod features;
 #[cfg_attr(target_os = "linux", path = "hotplug_linux.rs")]
 #[cfg_attr(target_os = "macos", path = "hotplug_macos.rs")]
 pub mod hotplug;

@@ -305,6 +305,8 @@ fn pose_from(snap: &TelemetrySnapshot, raw_sticks: bool, glow_rgb: [f32; 3]) -> 
         [r, g, bl] => Some([r as f32 / 255.0, g as f32 / 255.0, bl as f32 / 255.0]),
     };
     Pose {
+        ds4: snap.is_ds4(),
+        touch: snap.touch,
         orientation: Quat::from_array(snap.orientation).normalized(),
         left_stick: if raw_sticks {
             snap.raw_left_stick

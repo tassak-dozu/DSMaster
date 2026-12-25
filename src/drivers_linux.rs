@@ -190,14 +190,17 @@ mod tests {
         for needle in [
             r#"KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess""#,
             r#"KERNEL=="uhid", SUBSYSTEM=="misc", OPTIONS+="static_node=uhid", TAG+="uaccess""#,
-            r#"ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ce6""#,
-            r#"ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0df2""#,
-            r#"KERNEL=="hidraw*", KERNELS=="*054C:0CE6*""#,
-            r#"KERNEL=="hidraw*", KERNELS=="*054C:0DF2*""#,
-            r#"SUBSYSTEM=="input", KERNEL=="event*", KERNELS=="*054C:0CE6*", TAG+="uaccess""#,
-            r#"SUBSYSTEM=="input", KERNEL=="event*", KERNELS=="*054C:0DF2*", TAG+="uaccess""#,
         ] {
             assert!(UDEV_RULES.contains(needle), "missing rule: {needle}");
+        }
+        for pid in crate::protocol::constants::SUPPORTED_PIDS {
+            let usb = format!(r#"ATTRS{{idVendor}}=="054c", ATTRS{{idProduct}}=="{pid:04x}""#);
+            let bt = format!(r#"KERNELS=="*054C:{pid:04X}*""#);
+            for id in [usb, bt] {
+                for node in [r#"KERNEL=="hidraw*""#, r#"KERNEL=="event*""#] {
+                    assert!(UDEV_RULES.contains(&format!("{node}, {id}")), "{node}, {id}");
+                }
+            }
         }
         let modules: Vec<&str> = MODULES_LOAD_CONF
             .lines()

@@ -29,9 +29,9 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSInputMonitoringUsageDescription</key>
-    <string>DSMaster reads input reports from connected DualSense controllers over USB and Bluetooth.</string>
+    <string>DSMaster reads input reports from connected DualShock 4 and DualSense controllers over USB and Bluetooth.</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>DSMaster communicates with and powers off paired DualSense controllers over Bluetooth.</string>
+    <string>DSMaster communicates with and powers off paired DualShock 4 and DualSense controllers over Bluetooth.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>DSMaster monitors and toggles the system microphone mute state when mapped to the DualSense mic button.</string>
 </dict>

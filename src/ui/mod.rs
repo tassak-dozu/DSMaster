@@ -404,7 +404,7 @@ const LOW_BATTERY_AFTER_CONNECT_DELAY: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Copy)]
 struct KnownSessionInfo {
-    is_edge: bool,
+    product_id: u16,
     transport: Transport,
     mac_address: [u8; 6],
     first_seen: Instant,
@@ -534,7 +534,7 @@ enum PageExtraDigest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StatusBarDigest {
     active: bool,
-    is_edge: bool,
+    product_id: u16,
     transport: Transport,
     battery_percent: u8,
     battery_status: BatteryStatus,
@@ -690,7 +690,7 @@ fn build_visible_digest(
         };
         StatusBarDigest {
             active: s.active,
-            is_edge: s.is_edge,
+            product_id: s.product_id,
             transport: s.transport,
             battery_percent: s.battery_percent,
             battery_status: s.battery_status,
@@ -854,7 +854,7 @@ fn check_notifications_for(
     // reading from the HID input loop before firing the connect notification.
     for (&sid, snap) in &current {
         let info = known_sessions.entry(sid).or_insert(KnownSessionInfo {
-            is_edge: snap.is_edge,
+            product_id: snap.product_id,
             transport: snap.transport,
             mac_address: snap.mac_address,
             first_seen: now,
@@ -879,7 +879,7 @@ fn check_notifications_for(
                         Some(snap.battery_percent)
                     };
                     pending_popups.push(ToastPayload {
-                        is_edge: snap.is_edge,
+                        product_id: snap.product_id,
                         appearance,
                         kind: ToastKind::Connected,
                         transport: snap.transport,
@@ -892,11 +892,7 @@ fn check_notifications_for(
                         palette,
                     });
                 } else if let Some(tray) = tray {
-                    let model = if snap.is_edge {
-                        "DualSense Edge"
-                    } else {
-                        "DualSense"
-                    };
+                    let model = crate::protocol::constants::model_name(snap.product_id);
                     let body = format_connected_notification_body(
                         snap.transport,
                         snap.battery_percent,
@@ -926,7 +922,7 @@ fn check_notifications_for(
         if notify_conn && info.connect_notified && !handed_off {
             if use_custom_popup {
                 pending_popups.push(ToastPayload {
-                    is_edge: info.is_edge,
+                    product_id: info.product_id,
                     appearance,
                     kind: ToastKind::Disconnected,
                     transport: info.transport,
@@ -939,11 +935,7 @@ fn check_notifications_for(
                     palette,
                 });
             } else if let Some(tray) = tray {
-                let model = if info.is_edge {
-                    "DualSense Edge"
-                } else {
-                    "DualSense"
-                };
+                let model = crate::protocol::constants::model_name(info.product_id);
                 let tr = match info.transport {
                     Transport::Usb => "USB",
                     Transport::Bluetooth => "Bluetooth",
@@ -982,7 +974,7 @@ fn check_notifications_for(
             if notify_low {
                 if use_custom_popup {
                     pending_popups.push(ToastPayload {
-                        is_edge: snap.is_edge,
+                        product_id: snap.product_id,
                         appearance,
                         kind: ToastKind::LowBattery,
                         transport: snap.transport,
@@ -995,11 +987,7 @@ fn check_notifications_for(
                         palette,
                     });
                 } else if let Some(tray) = tray {
-                    let model = if snap.is_edge {
-                        "DualSense Edge"
-                    } else {
-                        "DualSense"
-                    };
+                    let model = crate::protocol::constants::model_name(snap.product_id);
                     tray.show_notification(
                         crate::i18n::t_args_str(
                             "notif-low-battery-title",
@@ -1136,7 +1124,7 @@ impl BackgroundStash {
                 self.known_sessions.insert(
                     snap.session_id,
                     KnownSessionInfo {
-                        is_edge: snap.is_edge,
+                        product_id: snap.product_id,
                         transport: snap.transport,
                         mac_address: snap.mac_address,
                         first_seen: now,
@@ -2241,7 +2229,7 @@ impl DsMasterView {
                 self.known_sessions.insert(
                     snap.session_id,
                     KnownSessionInfo {
-                        is_edge: snap.is_edge,
+                        product_id: snap.product_id,
                         transport: snap.transport,
                         mac_address: snap.mac_address,
                         first_seen: now,
@@ -2260,7 +2248,7 @@ impl DsMasterView {
     fn sample_toast_payload(&self, play_sound: bool) -> ToastPayload {
         let snap = self.selected_snapshot().copied();
         ToastPayload {
-            is_edge: snap.map(|s| s.is_edge).unwrap_or(true),
+            product_id: snap.map(|s| s.product_id).unwrap_or(crate::protocol::DUALSENSE_EDGE_PID),
             appearance: self.config.controller_appearance,
             kind: ToastKind::Connected,
             transport: snap.map(|s| s.transport).unwrap_or(Transport::Bluetooth),
@@ -2908,7 +2896,7 @@ impl DsMasterView {
             use crate::engine::mic_meter::{MicMeter, MicSource};
 
             let visible = self.page == ActivePage::Audio && !self.is_window_minimized_or_hidden();
-            let selected = self.selected_snapshot().filter(|s| visible && s.active);
+            let selected = self.selected_snapshot().filter(|s| visible && s.active && !s.is_ds4());
             let bluetooth_page = selected.is_some_and(|s| s.transport == Transport::Bluetooth);
             let wanted = selected
                 .filter(|s| {

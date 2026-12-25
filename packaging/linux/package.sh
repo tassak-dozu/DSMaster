@@ -32,7 +32,7 @@ mkdir -p "$stage" dist
 install -m 0755 "$bin" "$stage/dsmaster"
 install -m 0755 packaging/linux/install.sh "$stage/"
 install -m 0644 packaging/linux/70-dsmaster.rules packaging/linux/dsmaster-modules.conf \
-    packaging/linux/dsmaster.desktop packaging/linux/dsmaster.svg docs/README.md LICENSE "$stage/"
+    packaging/linux/dsmaster.desktop packaging/linux/dsmaster.svg docs/README.md LICENSE ATTRIBUTIONS.md "$stage/"
 
 tar -C "$work" --owner=0 --group=0 --numeric-owner --sort=name -czf "dist/$name.tar.gz" "$name"
 (cd dist && sha256sum "$name.tar.gz") > "dist/SHA256SUMS-linux-$arch.txt"

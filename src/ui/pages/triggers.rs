@@ -14,113 +14,77 @@ use crate::ui::{
 };
 
 impl DsMasterView {
-    /// Page: Triggers & haptics
-    pub(crate) fn render_triggers_page(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn trigger_override(&self, id: &'static str, cx: &mut Context<Self>) -> Div {
+        let theme = Theme::of(cx);
+        let profile = self.config.settings_for(self.edit_mac());
+        let view_weak = cx.entity().downgrade();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(!profile.override_triggers, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(color(theme.text_muted))
+                        .child(t("emu-passthrough")),
+                )
+            })
+            .child(
+                SpSwitch::new(id, profile.override_triggers)
+                    .emphasized(true)
+                    .on_change({
+                        let view = view_weak.clone();
+                        move |checked, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                let s = this.config.settings_mut_for(this.edit_mac());
+                                s.override_triggers = checked;
+                                this.commit_config(cx);
+                            });
+                        }
+                    }),
+            )
+    }
+
+    pub(super) fn trigger_preset_row(&self, left: bool, cx: &mut Context<Self>) -> SpSettingRow {
+        let profile = self.config.settings_for(self.edit_mac());
+        let preset = if left { profile.left_trigger_preset } else { profile.right_trigger_preset };
+        let overview = self.page == crate::ui::ActivePage::QuickSettings;
+        let (id, label, hint) = match (overview, left) {
+            (true, true) => ("qs-l2-picker", "overview-l2-trigger", "overview-native-resistance-hint"),
+            (true, false) => ("qs-r2-picker", "overview-r2-trigger", "overview-native-resistance-hint"),
+            (false, true) => ("tp-l2-preset-picker", "triggers-left-l2", "triggers-native-l2-desc"),
+            (false, false) => ("tp-r2-preset-picker", "triggers-right-r2", "triggers-native-r2-desc"),
+        };
+        let view = cx.entity().downgrade();
+        let picker = SpPicker::new(id, TriggerPreset::ALL.iter().map(|p| p.label()).collect())
+            .selected(TriggerPreset::ALL.iter().position(|&p| p == preset).unwrap_or(0))
+            .min_w(px(if overview { 164.0 } else { 184.0 }))
+            .on_select(move |idx, _, cx| {
+                if let Some(&next) = TriggerPreset::ALL.get(idx) {
+                    let _ = view.update(cx, |this, cx| {
+                        let s = this.config.settings_mut_for(this.edit_mac());
+                        s.override_triggers = true;
+                        if left {
+                            s.left_trigger_preset = next;
+                        } else {
+                            s.right_trigger_preset = next;
+                        }
+                        this.commit_config(cx);
+                    });
+                }
+            });
+        SpSettingRow::new(t(label), picker).description(if profile.override_triggers {
+            trigger_preset_desc(preset)
+        } else {
+            t(hint)
+        })
+    }
+
+    fn render_adaptive_triggers(&self, cx: &mut Context<Self>) -> SpSection {
         let theme = Theme::of(cx);
         let view_weak = cx.entity().downgrade();
         let profile = self.config.settings_for(self.edit_mac());
-        let snap = self.selected_snapshot().copied().unwrap_or_default();
-
-        let l2_preset_lbl = if profile.override_triggers {
-            profile.left_trigger_preset.label()
-        } else {
-            t("triggers-native-label")
-        };
-        let r2_preset_lbl = if profile.override_triggers {
-            profile.right_trigger_preset.label()
-        } else {
-            t("triggers-native-label")
-        };
-
-        let left_trig_tuning = profile.left_trigger_tuning();
-        let right_trig_tuning = profile.right_trigger_tuning();
-
-        let travel_card = SpSection::new(t("triggers-travel-card")).child(
-            div()
-                .flex()
-                .items_center()
-                .gap_6()
-                .child(trigger_travel_gauge(
-                    t("overview-l2-trigger"),
-                    snap.l2_analog,
-                    left_trig_tuning.deadzone,
-                    left_trig_tuning.hair_trigger,
-                    l2_preset_lbl,
-                    profile.override_triggers,
-                    &theme,
-                ))
-                .child(div().w(px(1.0)).h(px(56.0)).bg(color(theme.border_divider)))
-                .child(trigger_travel_gauge(
-                    t("overview-r2-trigger"),
-                    snap.r2_analog,
-                    right_trig_tuning.deadzone,
-                    right_trig_tuning.hair_trigger,
-                    r2_preset_lbl,
-                    profile.override_triggers,
-                    &theme,
-                )),
-        );
-
-        let l2_preset_idx = TriggerPreset::ALL
-            .iter()
-            .position(|&p| p == profile.left_trigger_preset)
-            .unwrap_or(0);
-        let r2_preset_idx = TriggerPreset::ALL
-            .iter()
-            .position(|&p| p == profile.right_trigger_preset)
-            .unwrap_or(0);
-
-        let l2_desc = if profile.override_triggers {
-            trigger_preset_desc(profile.left_trigger_preset)
-        } else {
-            t("triggers-native-l2-desc")
-        };
-        let r2_desc = if profile.override_triggers {
-            trigger_preset_desc(profile.right_trigger_preset)
-        } else {
-            t("triggers-native-r2-desc")
-        };
-
-        let l2_picker = SpPicker::new(
-            "tp-l2-preset-picker",
-            TriggerPreset::ALL.iter().map(|p| p.label()).collect(),
-        )
-        .selected(l2_preset_idx)
-        .min_w(px(184.0))
-        .on_select({
-            let view = view_weak.clone();
-            move |idx, _, cx| {
-                if let Some(&preset) = TriggerPreset::ALL.get(idx) {
-                    let _ = view.update(cx, |this, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.override_triggers = true;
-                        s.left_trigger_preset = preset;
-                        this.commit_config(cx);
-                    });
-                }
-            }
-        });
-
-        let r2_picker = SpPicker::new(
-            "tp-r2-preset-picker",
-            TriggerPreset::ALL.iter().map(|p| p.label()).collect(),
-        )
-        .selected(r2_preset_idx)
-        .min_w(px(184.0))
-        .on_select({
-            let view = view_weak.clone();
-            move |idx, _, cx| {
-                if let Some(&preset) = TriggerPreset::ALL.get(idx) {
-                    let _ = view.update(cx, |this, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.override_triggers = true;
-                        s.right_trigger_preset = preset;
-                        this.commit_config(cx);
-                    });
-                }
-            }
-        });
-
         let build_custom_block = |is_left: bool,
                                   cfg: CustomTriggerConfig,
                                   cx: &mut Context<Self>|
@@ -228,38 +192,11 @@ impl DsMasterView {
                 ))
         };
 
-        let override_action = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(!profile.override_triggers, |d| {
-                d.child(
-                    div()
-                        .text_xs()
-                        .text_color(color(theme.text_muted))
-                        .child(t("emu-passthrough")),
-                )
-            })
-            .child(
-                SpSwitch::new("tp-trig-override", profile.override_triggers)
-                    .emphasized(true)
-                    .on_change({
-                        let view = view_weak.clone();
-                        move |checked, _, cx| {
-                            let _ = view.update(cx, |this, cx| {
-                                let s = this.config.settings_mut_for(this.edit_mac());
-                                s.override_triggers = checked;
-                                this.commit_config(cx);
-                            });
-                        }
-                    }),
-            );
-
         let mut adaptive_card = SpSection::new(t("triggers-adaptive-card"))
-            .action(override_action)
-            .child(SpSettingRow::new(t("triggers-left-l2"), l2_picker).description(l2_desc))
+            .action(self.trigger_override("tp-trig-override", cx))
+            .child(self.trigger_preset_row(true, cx))
             .child(SpDivider::horizontal())
-            .child(SpSettingRow::new(t("triggers-right-r2"), r2_picker).description(r2_desc));
+            .child(self.trigger_preset_row(false, cx));
 
         let reduced = MotionPrefs::reduced(cx);
         if profile.override_triggers && profile.left_trigger_preset == TriggerPreset::Custom {
@@ -280,6 +217,57 @@ impl DsMasterView {
                 reduced,
             ));
         }
+
+        adaptive_card
+    }
+
+    /// Page: Triggers & haptics
+    pub(crate) fn render_triggers_page(&self, cx: &mut Context<Self>) -> Div {
+        let theme = Theme::of(cx);
+        let view_weak = cx.entity().downgrade();
+        let profile = self.config.settings_for(self.edit_mac());
+        let snap = self.selected_snapshot().copied().unwrap_or_default();
+
+        let adaptive = !snap.is_ds4() && profile.override_triggers;
+        let l2_preset_lbl = if adaptive {
+            profile.left_trigger_preset.label()
+        } else {
+            t("triggers-native-label")
+        };
+        let r2_preset_lbl = if adaptive {
+            profile.right_trigger_preset.label()
+        } else {
+            t("triggers-native-label")
+        };
+
+        let left_trig_tuning = profile.left_trigger_tuning();
+        let right_trig_tuning = profile.right_trigger_tuning();
+
+        let travel_card = SpSection::new(t("triggers-travel-card")).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_6()
+                .child(trigger_travel_gauge(
+                    t("overview-l2-trigger"),
+                    snap.l2_analog,
+                    left_trig_tuning.deadzone,
+                    left_trig_tuning.hair_trigger,
+                    l2_preset_lbl,
+                    adaptive,
+                    &theme,
+                ))
+                .child(div().w(px(1.0)).h(px(56.0)).bg(color(theme.border_divider)))
+                .child(trigger_travel_gauge(
+                    t("overview-r2-trigger"),
+                    snap.r2_analog,
+                    right_trig_tuning.deadzone,
+                    right_trig_tuning.hair_trigger,
+                    r2_preset_lbl,
+                    adaptive,
+                    &theme,
+                )),
+        );
 
         let trig_dz_pct = (profile.triggers.deadzone as f32 * 100.0 / 255.0).round() as u32;
         let trig_dz_row = self.render_sp_slider(
@@ -514,7 +502,10 @@ impl DsMasterView {
                     .flex()
                     .flex_wrap()
                     .gap_4()
-                    .child(div().flex_1().min_w(px(360.0)).child(self.card_enter(adaptive_card, 1, cx)))
+                    .when(!snap.is_ds4(), |d| {
+                        let card = self.render_adaptive_triggers(cx);
+                        d.child(div().flex_1().min_w(px(360.0)).child(self.card_enter(card, 1, cx)))
+                    })
                     .child(div().flex_1().min_w(px(360.0)).child(self.card_enter(tuning_card, 2, cx))),
             )
     }

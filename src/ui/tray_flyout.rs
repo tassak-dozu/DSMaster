@@ -455,11 +455,7 @@ fn controller_row(
     } else {
         StatusTone::Negative
     };
-    let title = if snap.is_edge {
-        "DualSense Edge"
-    } else {
-        "DualSense"
-    };
+    let title = crate::protocol::constants::model_name(snap.product_id);
     let mut row = div().flex().items_start().justify_between().child(
         div()
             .flex()

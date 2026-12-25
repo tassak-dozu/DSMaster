@@ -106,58 +106,12 @@ pub fn map_to_ds4_ex(input: &ProcessedInput, touch_counter: u8) -> [u8; 63] {
     out[2] = input.right_x;
     out[3] = input.right_y;
 
-    let mut w_buttons: u16 = (input.dpad as u16) & 0x0F;
-    let b = input.buttons;
-    if b.contains(DualSenseButtons::SQUARE) {
-        w_buttons |= 1 << 4;
-    }
-    if b.contains(DualSenseButtons::CROSS) {
-        w_buttons |= 1 << 5;
-    }
-    if b.contains(DualSenseButtons::CIRCLE) {
-        w_buttons |= 1 << 6;
-    }
-    if b.contains(DualSenseButtons::TRIANGLE) {
-        w_buttons |= 1 << 7;
-    }
-    if b.contains(DualSenseButtons::L1) {
-        w_buttons |= 1 << 8;
-    }
-    if b.contains(DualSenseButtons::R1) {
-        w_buttons |= 1 << 9;
-    }
-    if b.contains(DualSenseButtons::L2_DIGITAL) {
-        w_buttons |= 1 << 10;
-    }
-    if b.contains(DualSenseButtons::R2_DIGITAL) {
-        w_buttons |= 1 << 11;
-    }
-    if b.contains(DualSenseButtons::CREATE) {
-        w_buttons |= 1 << 12;
-    }
-    if b.contains(DualSenseButtons::OPTIONS) {
-        w_buttons |= 1 << 13;
-    }
-    if b.contains(DualSenseButtons::L3) {
-        w_buttons |= 1 << 14;
-    }
-    if b.contains(DualSenseButtons::R3) {
-        w_buttons |= 1 << 15;
-    }
-    out[4..6].copy_from_slice(&w_buttons.to_le_bytes());
-
-    let mut b_special: u8 = 0;
-    if b.contains(DualSenseButtons::PS_HOME) {
-        b_special |= 1 << 0;
-    }
-    if b.contains(DualSenseButtons::TOUCHPAD) {
-        b_special |= 1 << 1;
-    }
-    out[6] = b_special;
+    out[4..7].copy_from_slice(&input.buttons.common_bytes(input.dpad));
     out[7] = input.l2_analog;
     out[8] = input.r2_analog;
 
-    let ts = (input.sensor_timestamp & 0xFFFF) as u16;
+    // The shared 3 MHz clock advances 16 ticks per DS4 sensor tick.
+    let ts = (input.sensor_timestamp >> 4) as u16;
     out[9..11].copy_from_slice(&ts.to_le_bytes());
     out[11] = (input.battery_percent / 10).min(10);
 
@@ -323,6 +277,16 @@ mod tests {
         assert_eq!(ds4[6], 0x03); // PS + Touchpad click
         assert_eq!(ds4[7], 180);
         assert_eq!(ds4[8], 255);
+        assert_eq!(u16::from_le_bytes([ds4[9], ds4[10]]), 1234 / 16);
+        let mut usb = [0; 64];
+        usb[0] = 1;
+        usb[1..].copy_from_slice(&ds4);
+        let raw = crate::protocol::ds4::InputParser::default()
+            .parse(&usb, crate::protocol::Transport::Usb).unwrap();
+        assert_eq!(raw.buttons, p.buttons);
+        assert_eq!(raw.touch[0], p.touch[0]);
+        assert_eq!(raw.gyro, p.gyro);
+        assert_eq!(raw.accel, p.accel);
         assert_eq!(ds4[32], 1);
         assert_eq!(ds4[33], 7);
         assert_eq!(ds4[34], 3); // touch 0 active, id=3

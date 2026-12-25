@@ -2,7 +2,7 @@ use bitflags::bitflags;
 
 use super::constants::{
     DS_INPUT_REPORT_BT, DS_INPUT_REPORT_BT_SIZE, DS_INPUT_REPORT_USB, DS_INPUT_REPORT_USB_SIZE,
-    PS_INPUT_CRC32_SEED, ProtocolError, Transport, crc32_with_seed,
+    PS_INPUT_CRC32_SEED, ProtocolError, Transport, check_crc,
 };
 
 bitflags! {
@@ -103,7 +103,7 @@ pub struct RawInputState {
 }
 
 #[inline]
-fn parse_touch_point(tp: &[u8]) -> TouchPoint {
+pub(super) fn parse_touch_point(tp: &[u8]) -> TouchPoint {
     let contact = tp[0];
     let active = (contact & 0x80) == 0;
     let id = contact & 0x7F;
@@ -140,53 +140,8 @@ pub fn encode_usb_input_report(state: &RawInputState, out: &mut [u8; DS_INPUT_RE
     payload[5] = state.r2_analog;
     payload[6] = state.seq_number;
 
-    let mut b0: u8 = (state.dpad as u8) & 0x0F;
-    let mut b1: u8 = 0;
-    let mut b2: u8 = 0;
-
     let b = state.buttons;
-    if b.contains(DualSenseButtons::SQUARE) {
-        b0 |= 1 << 4;
-    }
-    if b.contains(DualSenseButtons::CROSS) {
-        b0 |= 1 << 5;
-    }
-    if b.contains(DualSenseButtons::CIRCLE) {
-        b0 |= 1 << 6;
-    }
-    if b.contains(DualSenseButtons::TRIANGLE) {
-        b0 |= 1 << 7;
-    }
-    if b.contains(DualSenseButtons::L1) {
-        b1 |= 1 << 0;
-    }
-    if b.contains(DualSenseButtons::R1) {
-        b1 |= 1 << 1;
-    }
-    if b.contains(DualSenseButtons::L2_DIGITAL) {
-        b1 |= 1 << 2;
-    }
-    if b.contains(DualSenseButtons::R2_DIGITAL) {
-        b1 |= 1 << 3;
-    }
-    if b.contains(DualSenseButtons::CREATE) {
-        b1 |= 1 << 4;
-    }
-    if b.contains(DualSenseButtons::OPTIONS) {
-        b1 |= 1 << 5;
-    }
-    if b.contains(DualSenseButtons::L3) {
-        b1 |= 1 << 6;
-    }
-    if b.contains(DualSenseButtons::R3) {
-        b1 |= 1 << 7;
-    }
-    if b.contains(DualSenseButtons::PS_HOME) {
-        b2 |= 1 << 0;
-    }
-    if b.contains(DualSenseButtons::TOUCHPAD) {
-        b2 |= 1 << 1;
-    }
+    let [b0, b1, mut b2] = b.common_bytes(state.dpad);
     if b.contains(DualSenseButtons::MIC_MUTE) {
         b2 |= 1 << 2;
     }
@@ -241,6 +196,21 @@ pub fn encode_usb_input_report(state: &RawInputState, out: &mut [u8; DS_INPUT_RE
     payload[53] = status1;
 }
 
+impl DualSenseButtons {
+    // DS4 and DualSense both pack the first 14 flags immediately after the hat.
+    // The remaining bits carry a sequence counter on DS4 or mic/Edge buttons on DualSense.
+    #[inline]
+    pub fn common_bytes(self, dpad: DPad) -> [u8; 3] {
+        let bits = self.bits();
+        [(bits << 4) as u8 | dpad as u8, (bits >> 4) as u8, (bits >> 12) as u8 & 3]
+    }
+
+    #[inline]
+    pub(super) fn from_common_bytes(b0: u8, b1: u8, b2: u8) -> Self {
+        Self::from_bits_retain(u32::from_le_bytes([b0, b1, b2 & 3, 0]) >> 4)
+    }
+}
+
 /// Parses a raw DualSense USB (`0x01`) or Bluetooth (`0x31`) HID input report with zero allocations.
 #[inline]
 pub fn parse_input_report(
@@ -285,11 +255,7 @@ pub fn parse_input_report(
             if (data[1] & 0x02) != 0 {
                 return Err(ProtocolError::BluetoothMicAudioPacket);
             }
-            let expected = crc32_with_seed(PS_INPUT_CRC32_SEED, &data[0..74]);
-            let actual = u32::from_le_bytes([data[74], data[75], data[76], data[77]]);
-            if expected != actual {
-                return Err(ProtocolError::InvalidCrc { expected, actual });
-            }
+            check_crc(&data[..DS_INPUT_REPORT_BT_SIZE], PS_INPUT_CRC32_SEED)?;
             &data[2..65]
         }
     };
@@ -298,49 +264,7 @@ pub fn parse_input_report(
     let b1 = payload[8];
     let b2 = payload[9];
 
-    let mut buttons = DualSenseButtons::empty();
-    if b0 & (1 << 4) != 0 {
-        buttons |= DualSenseButtons::SQUARE;
-    }
-    if b0 & (1 << 5) != 0 {
-        buttons |= DualSenseButtons::CROSS;
-    }
-    if b0 & (1 << 6) != 0 {
-        buttons |= DualSenseButtons::CIRCLE;
-    }
-    if b0 & (1 << 7) != 0 {
-        buttons |= DualSenseButtons::TRIANGLE;
-    }
-    if b1 & (1 << 0) != 0 {
-        buttons |= DualSenseButtons::L1;
-    }
-    if b1 & (1 << 1) != 0 {
-        buttons |= DualSenseButtons::R1;
-    }
-    if b1 & (1 << 2) != 0 {
-        buttons |= DualSenseButtons::L2_DIGITAL;
-    }
-    if b1 & (1 << 3) != 0 {
-        buttons |= DualSenseButtons::R2_DIGITAL;
-    }
-    if b1 & (1 << 4) != 0 {
-        buttons |= DualSenseButtons::CREATE;
-    }
-    if b1 & (1 << 5) != 0 {
-        buttons |= DualSenseButtons::OPTIONS;
-    }
-    if b1 & (1 << 6) != 0 {
-        buttons |= DualSenseButtons::L3;
-    }
-    if b1 & (1 << 7) != 0 {
-        buttons |= DualSenseButtons::R3;
-    }
-    if b2 & (1 << 0) != 0 {
-        buttons |= DualSenseButtons::PS_HOME;
-    }
-    if b2 & (1 << 1) != 0 {
-        buttons |= DualSenseButtons::TOUCHPAD;
-    }
+    let mut buttons = DualSenseButtons::from_common_bytes(b0, b1, b2);
     if b2 & (1 << 2) != 0 {
         buttons |= DualSenseButtons::MIC_MUTE;
     }
@@ -413,6 +337,19 @@ pub fn parse_input_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::constants::crc32_with_seed;
+
+    #[test]
+    fn common_button_layout_round_trips_without_model_specific_bits() {
+        for bits in 0..=0x3fff {
+            let b = DualSenseButtons::from_bits_retain(bits);
+            let [x, y, z] = (b | DualSenseButtons::MIC_MUTE | DualSenseButtons::EDGE_FN1)
+                .common_bytes(DPad::West);
+            assert_eq!(DPad::from_hat(x), DPad::West);
+            assert!(z <= 3);
+            assert_eq!(DualSenseButtons::from_common_bytes(x, y, z | 0xfc), b);
+        }
+    }
 
     #[test]
     fn parse_usb_input_report_basic() {
