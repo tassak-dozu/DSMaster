@@ -1540,35 +1540,63 @@ mod tests {
     }
 
     #[test]
-    fn ds4_click_targets_cover_the_projected_controls() {
+    fn click_targets_follow_both_projected_models() {
         use crate::ui::stage_transition::{FLAT_BODY_CY, ORBIT_BODY_CY, ORBIT_MATCH_RATIO};
-        use crate::ui::{ActivePage::*, stage_zones};
+        use crate::ui::{RemappableButton as B, StageZone::*, stage_zones};
 
-        let model = shared_model(true);
         let vh = 228.0 / ORBIT_MATCH_RATIO;
         let cam = Camera::new(vh * 1.1, vh);
-        let hit = |point| {
-            let [x, y, _] = cam.project(face_on_orientation().rotate(point)).unwrap();
-            let x = 0.5 + (x - cam.cx) / 430.0;
-            let y = FLAT_BODY_CY + (y - vh * ORBIT_BODY_CY) / 228.0;
-            stage_zones(true).iter().rev().find_map(|&(_, page, [l, t, w, h])| {
-                ((l..l + w).contains(&x) && (t..t + h).contains(&y)).then_some(page)
-            })
-        };
-        for part in &model.mesh.parts {
-            let page = match part.kind {
-                PartKind::FaceButton(_) | PartKind::Button(
-                    Btn::DpadUp | Btn::DpadRight | Btn::DpadDown | Btn::DpadLeft
-                ) => MotionRemap,
-                PartKind::Stick { .. } => Sticks,
-                PartKind::Button(Btn::L1 | Btn::R1) => Triggers,
-                _ => continue,
+        for ds4 in [false, true] {
+            let model = shared_model(ds4);
+            let hit = |point, picker| {
+                let [x, y, _] = cam.project(face_on_orientation().rotate(point)).unwrap();
+                let x = 0.5 + (x - cam.cx) / 430.0;
+                let y = FLAT_BODY_CY + (y - vh * ORBIT_BODY_CY) / 228.0;
+                stage_zones(ds4, picker)
+                    .rev()
+                    .find_map(|(zone, [l, t, w, h])| {
+                        ((l..l + w).contains(&x) && (t..t + h).contains(&y)).then_some(zone)
+                    })
             };
-            assert_eq!(hit(part.pivot), Some(page), "{:?}", part.kind);
+            for part in &model.mesh.parts {
+                let zone = match part.kind {
+                    PartKind::FaceButton(i) => {
+                        Remap([B::Triangle, B::Circle, B::Cross, B::Square][i as usize])
+                    }
+                    PartKind::Button(Btn::Create) => Remap(B::Create),
+                    PartKind::Button(Btn::Options) => Remap(B::Options),
+                    PartKind::Button(Btn::Mute) => Remap(B::MicMute),
+                    PartKind::Button(Btn::DpadUp) => Remap(B::DpadUp),
+                    PartKind::Button(Btn::DpadRight) => Remap(B::DpadRight),
+                    PartKind::Button(Btn::DpadDown) => Remap(B::DpadDown),
+                    PartKind::Button(Btn::DpadLeft) => Remap(B::DpadLeft),
+                    PartKind::Stick { .. } => Sticks,
+                    PartKind::Button(Btn::L1 | Btn::R1) | PartKind::Trigger { .. } => Triggers,
+                    PartKind::Button(Btn::Ps) => {
+                        assert_eq!(hit(part.pivot, false), None);
+                        continue;
+                    }
+                    _ => continue,
+                };
+                assert_eq!(hit(part.pivot, false), Some(zone), "ds4={ds4}, {:?}", part.kind);
+                let input = match part.kind {
+                    PartKind::Stick { right } => Remap(if right { B::R3 } else { B::L3 }),
+                    PartKind::Button(Btn::L1) => Remap(B::L1),
+                    PartKind::Button(Btn::R1) => Remap(B::R1),
+                    PartKind::Trigger { .. } => continue, // L2/R2 use the side gauges in the picker.
+                    _ => zone,
+                };
+                assert_eq!(hit(part.pivot, true), Some(input), "ds4={ds4}, {:?}", part.kind);
+            }
+            let light = if ds4 {
+                [0., 14., -34.]
+            } else {
+                [31., 14., -22.]
+            };
+            assert_eq!(hit([0., 14., -22.], true), Some(Remap(B::Touchpad)));
+            assert_eq!(hit(light, false), Some(Lighting));
+            assert_eq!(hit([0., 14., -22.], false), Some(Touchpad));
         }
-        assert_eq!(hit([0., 14., -34.]), Some(Lighting));
-        assert_eq!(hit([0., 14., -22.]), Some(MotionRemap));
-        assert_eq!(hit([0., 10., 6.]), None); // PS sits between the sticks.
     }
 
     /// The stage transition morphs the 2D drawing into the face-on model, so their sizes and

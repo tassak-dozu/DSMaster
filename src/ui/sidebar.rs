@@ -384,7 +384,41 @@ impl DsMasterView {
             device_box = device_box.child(switcher);
         }
 
-        let sub_icon_col = |p: ActivePage| if self.page == p { TEXT } else { TEXT_MUTED };
+        let mut pages = div()
+            .id("controller-pages")
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .min_h(px(0.0))
+            .overflow_y_scroll();
+        for (page, id, label, icon) in [
+            (ActivePage::QuickSettings, "sidebar-sub-overview", "Overview", layers_icon as fn(f32, u32) -> Div),
+            (ActivePage::Motion, "sidebar-sub-motion", "Motion & gyro", gyro_icon),
+            (ActivePage::Sticks, "sidebar-sub-sticks", "Sticks & curves", stick_icon),
+            (ActivePage::Triggers, "sidebar-sub-triggers", "Triggers & haptics", trigger_icon),
+            (ActivePage::Audio, "sidebar-sub-audio", "Audio & mic", speaker_icon),
+            (ActivePage::Lighting, "sidebar-sub-lighting", "Lighting & LEDs", sun_icon),
+            (ActivePage::Buttons, "sidebar-sub-buttons", "Button remapping", gamepad_icon),
+            (ActivePage::DeviceInfo, "sidebar-sub-devinfo", "Device info", info_icon),
+        ] {
+            let active = self.page == page;
+            pages = pages.child(
+                sidebar_nav_item(
+                    id,
+                    icon(15.0, if active { TEXT } else { TEXT_MUTED }),
+                    label,
+                    None,
+                    34.0,
+                    active,
+                    active,
+                )
+                .flex_shrink_0()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.page = page;
+                    cx.notify();
+                })),
+            );
+        }
 
         let hub_card = div()
             .flex_1()
@@ -408,117 +442,7 @@ impl DsMasterView {
                     .text_color(color(TEXT_MUTED))
                     .child("Controller"),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        sidebar_nav_item(
-                            "sidebar-sub-overview",
-                            layers_icon(15.0, sub_icon_col(ActivePage::QuickSettings)),
-                            "Overview",
-                            None,
-                            34.0,
-                            self.page == ActivePage::QuickSettings,
-                            self.page == ActivePage::QuickSettings,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.page = ActivePage::QuickSettings;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        sidebar_nav_item(
-                            "sidebar-sub-sticks",
-                            stick_icon(15.0, sub_icon_col(ActivePage::Sticks)),
-                            "Sticks & curves",
-                            None,
-                            34.0,
-                            self.page == ActivePage::Sticks,
-                            self.page == ActivePage::Sticks,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.page = ActivePage::Sticks;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        sidebar_nav_item(
-                            "sidebar-sub-triggers",
-                            trigger_icon(15.0, sub_icon_col(ActivePage::Triggers)),
-                            "Triggers & haptics",
-                            None,
-                            34.0,
-                            self.page == ActivePage::Triggers,
-                            self.page == ActivePage::Triggers,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.page = ActivePage::Triggers;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        sidebar_nav_item(
-                            "sidebar-sub-audio",
-                            speaker_icon(15.0, sub_icon_col(ActivePage::Audio)),
-                            "Audio & mic",
-                            None,
-                            34.0,
-                            self.page == ActivePage::Audio,
-                            self.page == ActivePage::Audio,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.page = ActivePage::Audio;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        sidebar_nav_item(
-                            "sidebar-sub-lighting",
-                            sun_icon(15.0, sub_icon_col(ActivePage::Lighting)),
-                            "Lighting & LEDs",
-                            None,
-                            34.0,
-                            self.page == ActivePage::Lighting,
-                            self.page == ActivePage::Lighting,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.page = ActivePage::Lighting;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        sidebar_nav_item(
-                            "sidebar-sub-motion",
-                            gyro_icon(15.0, sub_icon_col(ActivePage::MotionRemap)),
-                            "Motion & remap",
-                            None,
-                            34.0,
-                            self.page == ActivePage::MotionRemap,
-                            self.page == ActivePage::MotionRemap,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.page = ActivePage::MotionRemap;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        sidebar_nav_item(
-                            "sidebar-sub-devinfo",
-                            info_icon(15.0, sub_icon_col(ActivePage::DeviceInfo)),
-                            "Device info",
-                            None,
-                            34.0,
-                            self.page == ActivePage::DeviceInfo,
-                            self.page == ActivePage::DeviceInfo,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.page = ActivePage::DeviceInfo;
-                            cx.notify();
-                        })),
-                    ),
-            );
+            .child(pages);
 
         // Card 3: Bottom active profile & version footer card
         let footer_card = div()

@@ -36,7 +36,8 @@ use gpui::{
 
 use self::controller_view::{ControllerPreviewState, HighlightZone, virtual_dualsense};
 use self::icons::{
-    check_icon, chevron_down_icon, gamepad_icon, win_close_icon, win_max_icon, win_min_icon,
+    check_icon, chevron_down_icon, close_x_icon, gamepad_icon, win_close_icon, win_max_icon,
+    win_min_icon,
 };
 use self::stage_transition::{
     FLAT_CAPTION_GAP, FLAT_CAPTION_H, FLAT_STAGE_COMPACT_H, FLAT_STAGE_H, StageFrame, StageKind,
@@ -63,7 +64,7 @@ use crate::drivers::{DriverInstallJob, DriverInstallPhase, DriverKind};
 use crate::emu::EmulationMode;
 use crate::emu::dualsense::is_usbip_win2_installed;
 use crate::emu::vigem::is_vigem_installed;
-use crate::engine::keyboard::{poll_recorded_hotkey, send_combo_tap};
+use crate::engine::keyboard::{play_macro_test, poll_recorded_hotkey, send_combo_tap};
 use crate::engine::profile::{
     ButtonAction, CustomTriggerMode, DeadzoneShape, GyroAimMode, GyroOutputMode, LightbarMode,
     MAX_MACRO_STEPS, MOD_ALT, MOD_CTRL, MOD_SHIFT, MacroStep, MediaKey, MicMuteLedOverride,
@@ -126,6 +127,71 @@ fn detect_newly_pressed_turbo_target(prev_mask: u16, cur_mask: u16) -> Option<Re
         .get(newly_pressed.trailing_zeros() as usize)
         .copied()
 }
+
+/// Bitmask over `RemappableButton::SOURCES` (`bit i` corresponds to `SOURCES[i]`).
+fn all_buttons_pressed_mask(snap: &TelemetrySnapshot) -> u32 {
+    let mut mask = 0u32;
+    for (i, &btn) in RemappableButton::SOURCES.iter().enumerate() {
+        let pressed = match btn {
+            RemappableButton::Cross => snap.buttons.contains(DualSenseButtons::CROSS),
+            RemappableButton::Circle => snap.buttons.contains(DualSenseButtons::CIRCLE),
+            RemappableButton::Square => snap.buttons.contains(DualSenseButtons::SQUARE),
+            RemappableButton::Triangle => snap.buttons.contains(DualSenseButtons::TRIANGLE),
+            RemappableButton::L1 => snap.buttons.contains(DualSenseButtons::L1),
+            RemappableButton::R1 => snap.buttons.contains(DualSenseButtons::R1),
+            RemappableButton::L2 => snap.l2_analog >= 64,
+            RemappableButton::R2 => snap.r2_analog >= 64,
+            RemappableButton::L3 => snap.buttons.contains(DualSenseButtons::L3),
+            RemappableButton::R3 => snap.buttons.contains(DualSenseButtons::R3),
+            RemappableButton::Options => snap.buttons.contains(DualSenseButtons::OPTIONS),
+            RemappableButton::Create => snap.buttons.contains(DualSenseButtons::CREATE),
+            RemappableButton::Touchpad => snap.buttons.contains(DualSenseButtons::TOUCHPAD),
+            RemappableButton::MicMute => {
+                !snap.is_ds4() && snap.buttons.contains(DualSenseButtons::MIC_MUTE)
+            }
+            RemappableButton::DpadUp => {
+                matches!(snap.dpad, DPad::North | DPad::NorthEast | DPad::NorthWest)
+            }
+            RemappableButton::DpadDown => {
+                matches!(snap.dpad, DPad::South | DPad::SouthEast | DPad::SouthWest)
+            }
+            RemappableButton::DpadLeft => {
+                matches!(snap.dpad, DPad::West | DPad::NorthWest | DPad::SouthWest)
+            }
+            RemappableButton::DpadRight => {
+                matches!(snap.dpad, DPad::East | DPad::NorthEast | DPad::SouthEast)
+            }
+            RemappableButton::EdgeFn1 => {
+                !snap.is_ds4() && snap.buttons.contains(DualSenseButtons::EDGE_FN1)
+            }
+            RemappableButton::EdgeFn2 => {
+                !snap.is_ds4() && snap.buttons.contains(DualSenseButtons::EDGE_FN2)
+            }
+            RemappableButton::EdgePaddleL => {
+                !snap.is_ds4() && snap.buttons.contains(DualSenseButtons::EDGE_PADDLE_L)
+            }
+            RemappableButton::EdgePaddleR => {
+                !snap.is_ds4() && snap.buttons.contains(DualSenseButtons::EDGE_PADDLE_R)
+            }
+            RemappableButton::None => false,
+        };
+        if pressed {
+            mask |= 1u32 << i;
+        }
+    }
+    mask
+}
+
+/// Returns the first `RemappableButton::SOURCES` button that transitioned from released to pressed.
+fn detect_newly_pressed_button(prev_mask: u32, cur_mask: u32) -> Option<RemappableButton> {
+    let newly_pressed = cur_mask & !prev_mask;
+    if newly_pressed == 0 {
+        return None;
+    }
+    RemappableButton::SOURCES
+        .get(newly_pressed.trailing_zeros() as usize)
+        .copied()
+}
 use crate::startup::{is_run_at_startup_enabled, set_run_at_startup};
 use crate::tray::{SystemTray, TrayAction, TrayState};
 use crate::updater::{
@@ -176,37 +242,82 @@ enum ActivePage {
     Triggers,
     Audio,
     Lighting,
-    MotionRemap,
+    Buttons,
+    Motion,
     DeviceInfo,
     Settings,
 }
 
-/// Hit rectangles as fractions of the flat stage (left, top, width, height).
-fn stage_zones(ds4: bool) -> &'static [(&'static str, ActivePage, [f32; 4])] {
-    use ActivePage::{Lighting, MotionRemap, Sticks, Triggers};
-    if ds4 {
-        // Measured in the face-on DS4 projection. The light strip and touch surface
-        // have separate destinations, and the PS button sits between the stick wells.
-        &[
-            ("zone-l2", Triggers, [0.241, 0.135, 0.100, 0.084]),
-            ("zone-r2", Triggers, [0.659, 0.135, 0.100, 0.084]),
-            ("zone-lightbar", Lighting, [0.379, 0.188, 0.242, 0.090]),
-            ("zone-touchpad", MotionRemap, [0.379, 0.278, 0.242, 0.161]),
-            ("zone-stick-l", Sticks, [0.327, 0.452, 0.126, 0.238]),
-            ("zone-stick-r", Sticks, [0.547, 0.452, 0.126, 0.238]),
-            ("zone-dpad", MotionRemap, [0.194, 0.227, 0.168, 0.317]),
-            ("zone-face", MotionRemap, [0.638, 0.227, 0.168, 0.317]),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageZone {
+    Triggers,
+    Lighting,
+    Sticks,
+    Touchpad,
+    Remap(RemappableButton),
+}
+
+/// Fractions of the 430 × 228 flat stage. Button rects match the projected 3D model meshes.
+fn stage_zones(ds4: bool, picker: bool) -> impl DoubleEndedIterator<Item = (StageZone, [f32; 4])> {
+    use RemappableButton as B;
+    use StageZone::*;
+    let circle = |zone, x, y, r: f32| {
+        let ry = r * 430.0 / 228.0;
+        (zone, [x - r, y - ry, 2.0 * r, 2.0 * ry])
+    };
+    let target = |zone, button| if picker { Remap(button) } else { zone };
+    let zones: [(StageZone, [f32; 4]); 16] = if ds4 {
+        [
+            (target(Triggers, B::L1), [0.245, 0.144, 0.092, 0.054]),
+            (target(Triggers, B::R1), [0.663, 0.144, 0.092, 0.054]),
+            (Lighting, [0.379, 0.188, 0.242, 0.090]),
+            (target(Touchpad, B::Touchpad), [0.379, 0.278, 0.242, 0.161]),
+            circle(target(Sticks, B::L3), 0.3897, 0.5713, 0.056),
+            circle(target(Sticks, B::R3), 0.6103, 0.5713, 0.056),
+            circle(Remap(B::Triangle), 0.7232, 0.2885, 0.0242),
+            circle(Remap(B::Circle), 0.7742, 0.3846, 0.0242),
+            circle(Remap(B::Cross), 0.7232, 0.4808, 0.0242),
+            circle(Remap(B::Square), 0.6722, 0.3846, 0.0242),
+            (Remap(B::DpadUp), [0.258, 0.276, 0.041, 0.080]),
+            (Remap(B::DpadRight), [0.294, 0.347, 0.042, 0.077]),
+            (Remap(B::DpadDown), [0.258, 0.416, 0.041, 0.080]),
+            (Remap(B::DpadLeft), [0.220, 0.347, 0.042, 0.077]),
+            (Remap(B::Create), [0.3435, 0.2170, 0.0250, 0.0720]),
+            (Remap(B::Options), [0.6315, 0.2170, 0.0250, 0.0720]),
         ]
     } else {
-        &[
-            ("zone-l2", Triggers, [0.225, 0.035, 0.110, 0.145]),
-            ("zone-r2", Triggers, [0.665, 0.035, 0.110, 0.145]),
-            ("zone-lightbar", Lighting, [0.340, 0.115, 0.320, 0.290]),
-            ("zone-sticks", Sticks, [0.328, 0.418, 0.344, 0.195]),
-            ("zone-dpad", MotionRemap, [0.218, 0.230, 0.112, 0.210]),
-            ("zone-face", MotionRemap, [0.650, 0.200, 0.148, 0.265]),
+        [
+            (target(Triggers, B::L1), [0.239, 0.135, 0.103, 0.056]),
+            (target(Triggers, B::R1), [0.658, 0.135, 0.103, 0.056]),
+            // The DualSense light strips flank the touch surface.
+            (Lighting, [0.351, 0.143, 0.298, 0.278]),
+            (target(Touchpad, B::Touchpad), [0.380, 0.143, 0.240, 0.278]),
+            circle(target(Sticks, B::L3), 0.3875, 0.5554, 0.0475),
+            circle(target(Sticks, B::R3), 0.6125, 0.5554, 0.0475),
+            circle(Remap(B::Triangle), 0.7195, 0.2735, 0.0235),
+            circle(Remap(B::Circle), 0.7700, 0.3719, 0.0235),
+            circle(Remap(B::Cross), 0.7192, 0.4694, 0.0235),
+            circle(Remap(B::Square), 0.6680, 0.3712, 0.0235),
+            (Remap(B::DpadUp), [0.260, 0.255, 0.044, 0.085]),
+            (Remap(B::DpadRight), [0.298, 0.333, 0.045, 0.081]),
+            (Remap(B::DpadDown), [0.258, 0.402, 0.044, 0.086]),
+            (Remap(B::DpadLeft), [0.219, 0.330, 0.045, 0.080]),
+            (Remap(B::Create), [0.3245, 0.1945, 0.0222, 0.0645]),
+            (Remap(B::Options), [0.6533, 0.1945, 0.0222, 0.0645]),
         ]
-    }
+    };
+    zones
+        .into_iter()
+        .filter(move |(zone, _)| !picker || *zone != Lighting)
+        .chain((!ds4).then_some((Remap(B::MicMute), [0.4795, 0.6065, 0.0410, 0.0310])))
+        .chain(
+            [
+                (Remap(B::L2), [0.030, 0.040, 0.062, 0.775]),
+                (Remap(B::R2), [0.908, 0.040, 0.062, 0.775]),
+            ]
+            .into_iter()
+            .filter(move |_| picker),
+        )
 }
 
 impl ActivePage {
@@ -215,7 +326,6 @@ impl ActivePage {
             Self::Sticks => HighlightZone::Sticks,
             Self::Triggers => HighlightZone::Triggers,
             Self::Lighting => HighlightZone::Lighting,
-            Self::MotionRemap => HighlightZone::Buttons,
             _ => HighlightZone::None,
         }
     }
@@ -224,7 +334,8 @@ impl ActivePage {
     /// the Motion page, the flat 2D drawing on the other controller pages.
     fn stage_kind(self) -> StageKind {
         match self {
-            Self::MotionRemap => StageKind::Orbit,
+            Self::Buttons => StageKind::None, // The input picker owns the preview.
+            Self::Motion => StageKind::Orbit,
             Self::QuickSettings => StageKind::Flat(FLAT_STAGE_H),
             p if p.shows_controller_stage() => StageKind::Flat(FLAT_STAGE_COMPACT_H),
             _ => StageKind::None,
@@ -239,7 +350,8 @@ impl ActivePage {
                 | Self::Triggers
                 | Self::Audio
                 | Self::Lighting
-                | Self::MotionRemap
+                | Self::Buttons
+                | Self::Motion
         )
     }
 
@@ -380,6 +492,57 @@ fn fmt_hms(secs: u32) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemapPanel {
+    Input,
+    Output,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemapCaptureTarget {
+    Input,
+    Output,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionTab {
+    Off,
+    Hotkey,
+    Media,
+    Macro,
+}
+
+fn remove_macro_step(
+    mut steps: [MacroStep; MAX_MACRO_STEPS],
+    len: u8,
+    idx: usize,
+) -> ButtonAction {
+    let n = (len as usize).min(MAX_MACRO_STEPS);
+    if idx >= n {
+        return if n == 0 {
+            ButtonAction::None
+        } else {
+            ButtonAction::Macro {
+                steps,
+                len: n as u8,
+            }
+        };
+    }
+    for i in idx..n - 1 {
+        steps[i] = steps[i + 1];
+    }
+    steps[n - 1] = MacroStep::default();
+    let next_len = n - 1;
+    if next_len == 0 {
+        ButtonAction::None
+    } else {
+        ButtonAction::Macro {
+            steps,
+            len: next_len as u8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HotkeyRecordTarget {
     SingleKey(RemappableButton),
     MacroStep(RemappableButton),
@@ -502,7 +665,7 @@ enum PageExtraDigest {
         bt_mic_level: u8,
         mic_meter_level: Option<u8>,
     },
-    MotionRemap {
+    Motion {
         /// Canonicalized unit quaternion quantized to 1/2048 (~0.03° resolution).
         orientation_q: [i16; 4],
         gyro_x10: [i32; 3],
@@ -634,7 +797,7 @@ fn build_visible_digest(
             bt_mic_level: s.bt_mic_level,
             mic_meter_level,
         },
-        (ActivePage::MotionRemap, Some(s)) => PageExtraDigest::MotionRemap {
+        (ActivePage::Motion, Some(s)) => PageExtraDigest::Motion {
             orientation_q: quantize_orientation(s.orientation),
             gyro_x10: s.gyro_dps.map(|v| (v * 10.0).round() as i32),
             accel_x100: s.accel_g.map(|v| (v * 100.0).round() as i32),
@@ -1515,7 +1678,10 @@ pub struct DsMasterView {
     /// Page switched away from and when, while its transition animates.
     page_transition: Option<(ActivePage, Instant)>,
     show_raw_sticks: bool,
-    selected_remap_src: Option<RemappableButton>,
+    selected_remap_src: RemappableButton,
+    remap_panel: Option<RemapPanel>,
+    remap_action_tab: Option<ActionTab>,
+    show_common_keys: bool,
     /// Profile shown on the Profiles page (`None`: the active one).
     profile_view: Option<String>,
     /// Open game picker on the Profiles page.
@@ -1556,7 +1722,9 @@ pub struct DsMasterView {
     trigger_dropdown_bounds: Rc<RefCell<[Bounds<Pixels>; 2]>>,
     open_turbo_dropdown: bool,
     turbo_dropdown_bounds: Rc<RefCell<Bounds<Pixels>>>,
+    remap_dropdown_bounds: Rc<RefCell<[Bounds<Pixels>; 2]>>,
     capturing_turbo_button: Option<u16>,
+    capturing_remap_button: Option<(RemapCaptureTarget, u32)>,
     picker_hsv: (f32, f32, f32),
     main_scroll: ScrollHandle,
     /// Root focus target; key-down events reach the hotkey recorder through it on platforms
@@ -1659,7 +1827,10 @@ impl DsMasterView {
             shown_page: page,
             page_transition: None,
             show_raw_sticks: false,
-            selected_remap_src: None,
+            selected_remap_src: RemappableButton::Cross,
+            remap_panel: None,
+            remap_action_tab: None,
+            show_common_keys: false,
             profile_view: None,
             game_picker: None,
             confirm_delete: None,
@@ -1694,7 +1865,9 @@ impl DsMasterView {
             trigger_dropdown_bounds: Rc::new(RefCell::new([Bounds::default(); 2])),
             open_turbo_dropdown: false,
             turbo_dropdown_bounds: Rc::new(RefCell::new(Bounds::default())),
+            remap_dropdown_bounds: Rc::new(RefCell::new([Bounds::default(); 2])),
             capturing_turbo_button: None,
+            capturing_remap_button: None,
             picker_hsv: initial_hsv,
             main_scroll: ScrollHandle::new(),
             focus_handle,
@@ -1740,6 +1913,7 @@ impl DsMasterView {
                         }
                     }
                     let turbo_capture_changed = view.poll_turbo_button_capture(cx);
+                    let remap_capture_changed = view.poll_remap_button_capture(cx);
                     let _ = view.sync_mic_meter();
                     view.check_notifications(cx);
                     let cur_tray_digest = tray_battery_digest(&view.snapshots);
@@ -1782,6 +1956,7 @@ impl DsMasterView {
                     if !hidden
                         && (hotkey_changed
                             || turbo_capture_changed
+                            || remap_capture_changed
                             || eng_changed
                             || install_changed
                             || update_check_changed
@@ -1846,7 +2021,7 @@ impl DsMasterView {
     }
 
     fn watch_poll_interval_ms(&self) -> u64 {
-        if self.capturing_turbo_button.is_some() {
+        if self.capturing_turbo_button.is_some() || self.capturing_remap_button.is_some() {
             16
         } else if self.recording_hotkey.is_some() {
             30
@@ -1886,6 +2061,8 @@ impl DsMasterView {
     /// Starts or cancels listening for a controller button press to pick the Turbo target.
     fn toggle_turbo_button_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_turbo_dropdown = false;
+        self.remap_panel = None;
+        self.capturing_remap_button = None;
         self.recording_hotkey = None;
         if self.capturing_turbo_button.is_some() {
             self.capturing_turbo_button = None;
@@ -1902,11 +2079,94 @@ impl DsMasterView {
         cx.notify();
     }
 
+    /// Starts or cancels listening for a physical controller button press for Input or Send as.
+    fn toggle_remap_button_capture(
+        &mut self,
+        target: RemapCaptureTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_turbo_dropdown = false;
+        self.remap_panel = None;
+        self.capturing_turbo_button = None;
+        self.recording_hotkey = None;
+        if self
+            .capturing_remap_button
+            .is_some_and(|(cur, _)| cur == target)
+        {
+            self.capturing_remap_button = None;
+            cx.notify();
+            return;
+        }
+        let Some(snap) = self.selected_snapshot().copied().filter(|s| s.active) else {
+            self.set_status_notice("Connect a controller first", Some(NOTICE_ERROR_TTL));
+            cx.notify();
+            return;
+        };
+        self.capturing_remap_button = Some((target, all_buttons_pressed_mask(&snap)));
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn poll_remap_button_capture(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((target, prev_mask)) = self.capturing_remap_button else {
+            return false;
+        };
+        if self.page != ActivePage::Buttons {
+            self.capturing_remap_button = None;
+            return true;
+        }
+        let Some(snap) = self.selected_snapshot().copied().filter(|s| s.active) else {
+            self.capturing_remap_button = None;
+            self.set_status_notice("Controller disconnected", Some(NOTICE_ERROR_TTL));
+            return true;
+        };
+        let cur_mask = all_buttons_pressed_mask(&snap);
+        self.capturing_remap_button = Some((target, cur_mask));
+        let Some(btn) = detect_newly_pressed_button(prev_mask, cur_mask) else {
+            return false;
+        };
+        self.capturing_remap_button = None;
+        let btn_name = if snap.is_ds4() && btn == RemappableButton::Create {
+            "Share"
+        } else {
+            btn.label()
+        };
+        match target {
+            RemapCaptureTarget::Input => {
+                self.select_remap_button(btn);
+                self.set_status_notice(format!("Selected {btn_name}"), Some(NOTICE_TTL));
+            }
+            RemapCaptureTarget::Output => {
+                let src = self.selected_remap_src;
+                let profile = self.config.settings_for(self.edit_mac());
+                if src == RemappableButton::MicMute && profile.mic_button_controls_windows_mic {
+                    return true;
+                }
+                let src_name = if snap.is_ds4() && src == RemappableButton::Create {
+                    "Share"
+                } else {
+                    src.label()
+                };
+                self.config
+                    .settings_mut_for(self.edit_mac())
+                    .button_map
+                    .set(src, btn);
+                self.commit_config(cx);
+                self.set_status_notice(
+                    format!("Mapped {src_name} → {btn_name}"),
+                    Some(NOTICE_TTL),
+                );
+            }
+        }
+        true
+    }
+
     fn poll_turbo_button_capture(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(prev_mask) = self.capturing_turbo_button else {
             return false;
         };
-        if self.page != ActivePage::MotionRemap {
+        if self.page != ActivePage::Buttons {
             self.capturing_turbo_button = None;
             return true;
         }
@@ -1938,6 +2198,7 @@ impl DsMasterView {
         cx: &mut Context<Self>,
     ) {
         self.capturing_turbo_button = None;
+        self.capturing_remap_button = None;
         self.open_turbo_dropdown = false;
         self.recording_hotkey = if self.recording_hotkey == Some(target) {
             None
@@ -1964,14 +2225,19 @@ impl DsMasterView {
         }
         if ev.keystroke.key.eq_ignore_ascii_case("escape")
             && (self.capturing_turbo_button.is_some()
+                || self.capturing_remap_button.is_some()
                 || self.open_turbo_dropdown
-                || self.open_trigger_dropdown.is_some())
+                || self.open_trigger_dropdown.is_some()
+                || (self.remap_panel.is_some() && self.recording_hotkey.is_none()))
         {
-            if self.capturing_turbo_button.take().is_some() {
+            if self.capturing_turbo_button.take().is_some()
+                || self.capturing_remap_button.take().is_some()
+            {
                 self.set_status_notice("Button selection cancelled", Some(NOTICE_TTL));
             }
             self.open_turbo_dropdown = false;
             self.open_trigger_dropdown = None;
+            self.remap_panel = None;
             cx.stop_propagation();
             cx.notify();
             return;
@@ -2036,6 +2302,8 @@ impl DsMasterView {
                                 hold,
                             },
                         );
+                        self.remap_action_tab = None;
+                        self.show_common_keys = false;
                         self.commit_config(cx);
                         self.set_status_notice(
                             format!("Bound {} → {label}", src.label()),
@@ -2056,9 +2324,10 @@ impl DsMasterView {
                             };
                             len += 1;
                             self.config
-                                .active_settings_mut()
+                                .settings_mut_for(self.edit_mac())
                                 .action_map
                                 .set(src, ButtonAction::Macro { steps, len: len as u8 });
+                            self.remap_action_tab = None;
                             self.commit_config(cx);
                             self.set_status_notice(
                                 format!("Added macro step {len}: {label} to {}", src.label()),
@@ -3899,6 +4168,7 @@ impl DsMasterView {
         &self,
         page: ActivePage,
         stage_h: f32,
+        selected: Option<(RemappableButton, Option<RemappableButton>)>,
         cx: &mut Context<Self>,
     ) -> Div {
         let profile = self.config.settings_for(self.edit_mac());
@@ -3943,30 +4213,118 @@ impl DsMasterView {
                     .text_color(color(gauge_lbl_col))
                     .child("R2"),
             )
-            .children(stage_zones(snap.is_ds4()).iter().map(|&(id, target, [x, y, w, h])| {
-                let (label, round) = match target {
-                    ActivePage::Triggers => ("Triggers & haptics", false),
-                    ActivePage::Sticks => ("Sticks & curves", true),
-                    ActivePage::Lighting => ("Lighting & LEDs", false),
-                    _ => ("Motion & remap", id != "zone-touchpad"),
-                };
-                div()
-                    .id(id)
-                    .absolute()
-                    .left(relative(x))
-                    .top(relative(y))
-                    .w(relative(w))
-                    .h(relative(h))
-                    .rounded(px(8.0))
-                    .when(snap.is_ds4() && round, |d| d.rounded_full())
-                    .cursor_pointer()
-                    .hover(|s| s.bg(color_alpha(TEXT, 0x12)))
-                    .tooltip(text_tooltip(label))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.page = target;
-                        cx.notify();
-                    }))
-            }));
+            .children(
+                stage_zones(snap.is_ds4(), selected.is_some())
+                    .enumerate()
+                    .map(|(i, (zone, [x, y, w, h]))| {
+                        use RemappableButton as B;
+                        use StageZone::*;
+                        let btn_name = |b: B| {
+                            if snap.is_ds4() && b == B::Create {
+                                "Share"
+                            } else {
+                                b.label()
+                            }
+                        };
+                        let is_custom = |b: B| {
+                            profile.button_map.get(b) != b
+                                || !profile.action_map.get(b).is_none()
+                                || (b == B::MicMute && profile.mic_button_controls_windows_mic)
+                        };
+                        let (target, label): (_, SharedString) = match zone {
+                            Triggers => (ActivePage::Triggers, "Triggers & haptics".into()),
+                            Sticks => (ActivePage::Sticks, "Sticks & curves".into()),
+                            Lighting => (ActivePage::Lighting, "Lighting & LEDs".into()),
+                            Touchpad => (ActivePage::Motion, "Touchpad & motion".into()),
+                            Remap(src) => {
+                                let name = btn_name(src);
+                                let tip = if selected.is_some() && is_custom(src) {
+                                    let dst = profile.button_map.get(src);
+                                    let act = profile.action_map.get(src);
+                                    let summary = if src == B::MicMute
+                                        && profile.mic_button_controls_windows_mic
+                                    {
+                                        platform_text::SYS_MIC_BADGE.to_owned()
+                                    } else if act.is_none() {
+                                        btn_name(dst).to_owned()
+                                    } else if dst == B::None {
+                                        act.format_label()
+                                    } else {
+                                        format!("{} + {}", btn_name(dst), act.format_label())
+                                    };
+                                    format!("{name} → {summary}")
+                                } else {
+                                    format!("Remap {name}")
+                                };
+                                (ActivePage::Buttons, tip.into())
+                            }
+                        };
+                        let pill_shape = matches!(
+                            zone,
+                            Sticks
+                                | Remap(
+                                    B::Triangle
+                                        | B::Circle
+                                        | B::Cross
+                                        | B::Square
+                                        | B::L3
+                                        | B::R3
+                                        | B::Create
+                                        | B::Options
+                                        | B::MicMute
+                                )
+                        );
+                        let is_selected =
+                            matches!(zone, Remap(s) if selected.is_some_and(|(sel, _)| sel == s));
+                        let is_mapped_dst = matches!(
+                            zone,
+                            Remap(d) if selected.is_some_and(|(sel, dst)| dst == Some(d) && sel != d)
+                        );
+                        let is_other_custom = selected.is_some()
+                            && !is_selected
+                            && !is_mapped_dst
+                            && matches!(zone, Remap(b) if is_custom(b));
+                        div()
+                            .id(("stage-zone", i))
+                            .block_mouse_except_scroll()
+                            .absolute()
+                            .left(relative(x))
+                            .top(relative(y))
+                            .w(relative(w))
+                            .h(relative(h))
+                            .rounded(px(5.0))
+                            .when(pill_shape, |d| d.rounded_full())
+                            .when(is_selected, |d| {
+                                d.border_2()
+                                    .border_color(color(ACCENT_SOLID))
+                                    .bg(color_alpha(ACCENT, 0x60))
+                            })
+                            .when(is_mapped_dst, |d| {
+                                d.border_2()
+                                    .border_color(color(SUCCESS))
+                                    .bg(color_alpha(SUCCESS, 0x55))
+                            })
+                            .when(is_other_custom, |d| {
+                                d.border_2()
+                                    .border_color(color(WARN))
+                                    .bg(color_alpha(WARN, 0x38))
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color_alpha(ACCENT, 0x55)))
+                            .tooltip(text_tooltip(label))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Remap(src) = zone {
+                                    this.select_remap_button(src);
+                                }
+                                this.page = target;
+                                cx.notify();
+                            }))
+                    }),
+            );
+
+        if selected.is_some() {
+            return div().flex().justify_center().child(stage_interactive);
+        }
 
         let ls = if self.show_raw_sticks {
             snap.raw_left_stick
@@ -4047,7 +4405,7 @@ impl DsMasterView {
                 .w_full()
                 .top(px(l.top))
                 .opacity(l.opacity)
-                .child(self.render_controller_stage(flat_page, l.stage_h, cx))
+                .child(self.render_controller_stage(flat_page, l.stage_h, None, cx))
         });
         let orbit = frame.orbit.filter(|l| l.opacity > 0.001).map(|l| {
             let snap = self.selected_snapshot().copied().unwrap_or_default();
@@ -6800,105 +7158,1088 @@ impl DsMasterView {
             .child(div().flex().gap_4().child(rgb_card).child(leds_card))
     }
 
-    /// Page 5: Motion & button remap
-    fn render_motion_remap_page(&self, cx: &mut Context<Self>) -> Div {
+    fn select_remap_button(&mut self, src: RemappableButton) {
+        self.selected_remap_src = src;
+        self.remap_panel = None;
+        self.remap_action_tab = None;
+        self.show_common_keys = false;
+        self.recording_hotkey = None;
+        self.capturing_turbo_button = None;
+        self.capturing_remap_button = None;
+    }
+
+    fn remap_capture_button(
+        &self,
+        id: &'static str,
+        target: RemapCaptureTarget,
+        connected: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let capturing = self
+            .capturing_remap_button
+            .is_some_and(|(cur, _)| cur == target);
+        let mut btn = div()
+            .id(id)
+            .h(px(40.0))
+            .px_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(color(if capturing { ACCENT } else { BORDER_STRONG }))
+            .bg(color(if capturing { SURFACE_HOVER } else { SURFACE_ALT }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.0))
+            .font_weight(if capturing {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(color(if capturing { ACCENT } else { TEXT_SECONDARY }))
+            .whitespace_nowrap()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .hover(move |st| {
+                if capturing {
+                    st
+                } else {
+                    st.bg(color(SURFACE_HOVER))
+                        .border_color(color(0x4A505C))
+                        .text_color(color(TEXT))
+                }
+            })
+            .tooltip(text_tooltip(if capturing {
+                "Press any button on your controller, or click / press Esc to cancel"
+            } else if connected {
+                "Press the button on your controller to select it"
+            } else {
+                "Connect a controller to select a button by pressing it"
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_remap_button_capture(target, window, cx);
+            }))
+            .child(if capturing {
+                "Press a button…"
+            } else {
+                "Press to select"
+            });
+        if !connected && !capturing {
+            btn = btn.opacity(0.45);
+        }
+        btn
+    }
+
+    fn render_buttons_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        use RemappableButton as B;
         let profile = self.config.settings_for(self.edit_mac());
         let snap = self.selected_snapshot().copied().unwrap_or_default();
-
-        let label = |button: RemappableButton| {
-            if snap.is_ds4() && button == RemappableButton::Create {
+        let label = |button: B| {
+            if snap.is_ds4() && button == B::Create {
                 "Share"
             } else {
                 button.label()
             }
         };
-        let supported = |src: RemappableButton| {
-            !snap.is_ds4() || (src != RemappableButton::MicMute && !src.is_edge_only())
-        };
-        let mut source_grid = div().flex().flex_wrap().gap_2();
-        for src in RemappableButton::SOURCES.into_iter().filter(|&b| supported(b)) {
-            let win_mic_locked =
-                src == RemappableButton::MicMute && profile.mic_button_controls_windows_mic;
-            let dst = profile.button_map.get(src);
-            let act = profile.action_map.get(src);
-            let has_act = !act.is_none();
-            let is_custom = win_mic_locked || dst != src || has_act;
-            if src.is_edge_only() && !snap.is_edge && !is_custom {
-                continue;
+        let visible = |button: B| {
+            if snap.is_ds4() && (button == B::MicMute || button.is_edge_only()) {
+                return false;
             }
-            let is_sel = self.selected_remap_src == Some(src);
-            let badge_text = if win_mic_locked {
-                platform_text::SYS_MIC_BADGE.to_owned()
-            } else if has_act {
-                act.format_label()
-            } else if dst != src {
-                format!("→ {}", label(dst))
+            !button.is_edge_only()
+                || snap.is_edge
+                || profile.button_map.get(button) != button
+                || !profile.action_map.get(button).is_none()
+        };
+        let src = if visible(self.selected_remap_src) {
+            self.selected_remap_src
+        } else {
+            B::Cross
+        };
+        let cur_dst = profile.button_map.get(src);
+        let cur_act = profile.action_map.get(src);
+        let locked = src == B::MicMute && profile.mic_button_controls_windows_mic;
+        let h = ((f32::from(window.viewport_size().width) - 440.0) * 0.25).clamp(158.0, 254.0);
+        let mapped_dst = (!locked && cur_dst != src && cur_dst != B::None).then_some(cur_dst);
+        let other_custom_count = B::SOURCES
+            .iter()
+            .filter(|&&b| {
+                visible(b)
+                    && b != src
+                    && Some(b) != mapped_dst
+                    && (profile.button_map.get(b) != b
+                        || !profile.action_map.get(b).is_none()
+                        || (b == B::MicMute && profile.mic_button_controls_windows_mic))
+            })
+            .count();
+        let stage_caption = if mapped_dst.is_some() || other_custom_count > 0 {
+            let mut row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .text_size(px(13.0))
+                .text_color(color(TEXT_SECONDARY));
+            if let Some(dst) = mapped_dst {
+                row = row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().size(px(8.0)).rounded_full().bg(color(ACCENT)))
+                                .child(label(src)),
+                        )
+                        .child(div().text_color(color(TEXT_MUTED)).child("→"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().size(px(8.0)).rounded_full().bg(color(SUCCESS)))
+                                .child(label(dst)),
+                        ),
+                );
             } else {
-                label(dst).to_owned()
-            };
-            source_grid = source_grid.child(
+                row = row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().size(px(8.0)).rounded_full().bg(color(ACCENT)))
+                        .child(label(src)),
+                );
+            }
+            if other_custom_count > 0 {
+                row = row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().size(px(8.0)).rounded_full().bg(color(WARN)))
+                        .child(format!(
+                            "{other_custom_count} other mapped"
+                        )),
+                );
+            }
+            row
+        } else {
+            div()
+                .text_center()
+                .text_size(px(13.0))
+                .text_color(color(TEXT_MUTED))
+                .child("Click a control, press a button, or pick from the menu")
+        };
+        let picker = section_card("Input button")
+            .flex_1()
+            .child(
                 div()
-                    .id(SharedString::from(format!("mr-src-{}", src.label())))
-                    .w(px(148.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.remap_field("mr-input", label(src), RemapPanel::Input, cx))
+                    .child(self.remap_capture_button(
+                        "mr-input-capture",
+                        RemapCaptureTarget::Input,
+                        snap.active,
+                        cx,
+                    )),
+            )
+            .child(self.render_controller_stage(
+                ActivePage::Buttons,
+                h,
+                Some((src, mapped_dst)),
+                cx,
+            ))
+            .child(stage_caption);
+
+        let mut editor = section_card_with_action(
+            "Assignment",
+            div().flex().items_center().gap_2().when(
+                !locked && (cur_dst != src || !cur_act.is_none()),
+                |d| {
+                    d.child(subtle_button("mr-dst-reset-one", "Reset button").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let s = this.config.settings_mut_for(this.edit_mac());
+                            s.button_map.set(src, src);
+                            s.action_map.set(src, ButtonAction::None);
+                            this.select_remap_button(src);
+                            this.commit_config(cx);
+                        }),
+                    ))
+                },
+            ),
+        )
+        .flex_1();
+        if src == B::MicMute {
+            editor = editor.child(setting_row(
+                platform_text::SYS_MIC_TOGGLE_TITLE,
+                platform_text::SYS_MIC_TOGGLE_DESC,
+                toggle_switch("mr-win-mic-sw", profile.mic_button_controls_windows_mic).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        let s = this.config.settings_mut_for(this.edit_mac());
+                        s.mic_button_controls_windows_mic = !s.mic_button_controls_windows_mic;
+                        this.select_remap_button(B::MicMute);
+                        this.commit_config(cx);
+                    }),
+                ),
+            ));
+        }
+        if locked {
+            editor = editor.child(status_info_pill(platform_text::SYS_MIC_LOCKED_INFO));
+        } else {
+            let output = if cur_dst == src {
+                format!("{} (default)", label(src))
+            } else {
+                label(cur_dst).to_owned()
+            };
+            editor = editor.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(color(TEXT_SECONDARY))
+                            .child("Send as"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.remap_field(
+                                "mr-output",
+                                output,
+                                RemapPanel::Output,
+                                cx,
+                            ))
+                            .child(self.remap_capture_button(
+                                "mr-output-capture",
+                                RemapCaptureTarget::Output,
+                                snap.active,
+                                cx,
+                            )),
+                    ),
+            );
+            if cur_dst != src && cur_dst != B::None {
+                editor = editor.child(
+                    div().flex().child(
+                        subtle_button(
+                            "mr-dst-swap",
+                            format!("Swap {} and {}", label(src), label(cur_dst)),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let map = &mut this.config.settings_mut_for(this.edit_mac()).button_map;
+                            map.set(src, src);
+                            map.swap(src, cur_dst);
+                            this.commit_config(cx);
+                        })),
+                    ),
+                );
+            }
+            editor = editor.child(self.render_button_action(src, cur_act, cx));
+        }
+
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color(TEXT))
+                    .child("Button remapping"),
+            )
+            .child(div().flex().gap_4().child(picker).child(editor));
+        if profile.button_map.custom_count() + profile.action_map.custom_count() > 0 {
+            let mut changes = section_card_with_action(
+                "Custom assignments",
+                subtle_button("mr-map-reset-all", "Reset all").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let s = this.config.settings_mut_for(this.edit_mac());
+                        s.button_map = Default::default();
+                        s.action_map = Default::default();
+                        this.select_remap_button(this.selected_remap_src);
+                        this.commit_config(cx);
+                    },
+                )),
+            )
+            .gap_2();
+            for button in B::SOURCES {
+                let dst = profile.button_map.get(button);
+                let action = profile.action_map.get(button);
+                if dst == button && action.is_none() {
+                    continue;
+                }
+                let summary = if button == B::MicMute && profile.mic_button_controls_windows_mic {
+                    platform_text::SYS_MIC_BADGE.to_owned()
+                } else if action.is_none() {
+                    label(dst).to_owned()
+                } else if dst == B::None {
+                    action.format_label()
+                } else {
+                    format!("{} + {}", label(dst), action.format_label())
+                };
+                let is_selected_row = button == src;
+                let can_reset =
+                    !(button == B::MicMute && profile.mic_button_controls_windows_mic);
+                changes = changes.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id(("mr-change", button as usize))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .rounded(px(6.))
+                                .px_2()
+                                .py_1()
+                                .text_sm()
+                                .text_color(color(TEXT))
+                                .when(is_selected_row, |d| d.bg(color(SURFACE_ALT)))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .size(px(7.0))
+                                                .rounded_full()
+                                                .bg(color(if is_selected_row { ACCENT } else { WARN })),
+                                        )
+                                        .child(label(button)),
+                                )
+                                .child(div().text_color(color(TEXT_SECONDARY)).child(summary))
+                                .when(visible(button), |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(color(SURFACE_HOVER)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_remap_button(button);
+                                            this.main_scroll.set_offset(point(px(0.), px(0.)));
+                                            cx.notify();
+                                        }))
+                                }),
+                        )
+                        .when(can_reset, |d| {
+                            d.child(
+                                div()
+                                    .id(("mr-change-reset", button as usize))
+                                    .size(px(26.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color(DANGER_SURFACE)))
+                                    .tooltip(text_tooltip("Reset this button"))
+                                    .child(close_x_icon(11.0, TEXT_MUTED))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let s = this.config.settings_mut_for(this.edit_mac());
+                                        s.button_map.set(button, button);
+                                        s.action_map.set(button, ButtonAction::None);
+                                        if this.selected_remap_src == button {
+                                            this.select_remap_button(button);
+                                        }
+                                        this.commit_config(cx);
+                                    })),
+                            )
+                        }),
+                );
+            }
+            page = page.child(changes);
+        }
+        page.child(self.render_turbo(cx))
+    }
+
+    fn remap_field(
+        &self,
+        id: &'static str,
+        value: impl Into<SharedString>,
+        panel: RemapPanel,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let open = self.remap_panel == Some(panel);
+        let slot = match panel {
+            RemapPanel::Input => 0,
+            RemapPanel::Output => 1,
+        };
+        let bounds_ref = Rc::clone(&self.remap_dropdown_bounds);
+        div()
+            .id(id)
+            .relative()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .h(px(40.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color(if open { ACCENT } else { BORDER_STRONG }))
+            .bg(color(WELL_BG))
+            .text_sm()
+            .text_color(color(TEXT))
+            .cursor_pointer()
+            .hover(|s| s.bg(color(SURFACE_ALT)))
+            .child(
+                div().absolute().inset_0().child(
+                    canvas(
+                        move |bounds, _, _| {
+                            bounds_ref.borrow_mut()[slot] = bounds;
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_full(),
+                ),
+            )
+            .child(div().truncate().child(value.into()))
+            .child(chevron_down_icon(14., TEXT_SECONDARY))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.remap_panel = (!open).then_some(panel);
+                this.open_turbo_dropdown = false;
+                this.recording_hotkey = None;
+                this.capturing_turbo_button = None;
+                this.capturing_remap_button = None;
+                if this.remap_panel.is_some() {
+                    window.focus(&this.focus_handle);
+                }
+                cx.notify();
+            }))
+    }
+
+    fn render_button_action(
+        &self,
+        src: RemappableButton,
+        cur_act: ButtonAction,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let cur_tab = match cur_act {
+            ButtonAction::None => ActionTab::Off,
+            ButtonAction::Key { .. } => ActionTab::Hotkey,
+            ButtonAction::Media(_) => ActionTab::Media,
+            ButtonAction::Macro { .. } => ActionTab::Macro,
+        };
+        let active_tab = self.remap_action_tab.unwrap_or(cur_tab);
+
+        let mut header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(color(TEXT_SECONDARY))
+                    .child("Extra action"),
+            );
+        if !cur_act.is_none() && active_tab != cur_tab {
+            header = header.child(
+                div()
+                    .text_xs()
+                    .text_color(color(TEXT_MUTED))
+                    .child(format!("Active: {}", cur_act.format_label())),
+            );
+        }
+
+        let mut mode_bar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .rounded(px(8.0))
+            .bg(color(WELL_BG))
+            .border_1()
+            .border_color(color(BORDER));
+        for (kind, id, label) in [
+            (ActionTab::Off, "mr-act-tab-off", "Off"),
+            (ActionTab::Hotkey, "mr-act-tab-key", "Hotkey"),
+            (ActionTab::Media, "mr-act-tab-media", "Media"),
+            (ActionTab::Macro, "mr-act-tab-macro", "Macro"),
+        ] {
+            mode_bar = mode_bar.child(
+                segmented_button(id, label, active_tab == kind)
                     .flex_1()
-                    .min_w(px(136.0))
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .bg(color(if is_sel {
-                        SURFACE_HOVER
-                    } else if is_custom {
-                        SURFACE_ALT
-                    } else {
-                        WELL_BG
-                    }))
-                    .border_1()
-                    .border_color(color(if is_sel {
-                        ACCENT
-                    } else if is_custom {
-                        BORDER_STRONG
-                    } else {
-                        BORDER
-                    }))
+                    .min_w(px(0.0))
+                    .px_2()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.recording_hotkey = None;
+                        this.remap_panel = None;
+                        if kind == ActionTab::Off {
+                            this.remap_action_tab = None;
+                            this.show_common_keys = false;
+                            if !cur_act.is_none() {
+                                this.config
+                                    .settings_mut_for(this.edit_mac())
+                                    .action_map
+                                    .set(src, ButtonAction::None);
+                                this.commit_config(cx);
+                                return;
+                            }
+                        } else {
+                            this.remap_action_tab = (kind != cur_tab).then_some(kind);
+                            if kind != ActionTab::Hotkey {
+                                this.show_common_keys = false;
+                            }
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pt_3()
+            .border_t_1()
+            .border_color(color(BORDER))
+            .child(div().flex().flex_col().gap_2().child(header).child(mode_bar));
+
+        match active_tab {
+            ActionTab::Off => panel,
+            ActionTab::Hotkey => {
+                let recording =
+                    self.recording_hotkey == Some(HotkeyRecordTarget::SingleKey(src));
+                let bound_key = match cur_act {
+                    ButtonAction::Key {
+                        vk,
+                        modifiers,
+                        hold,
+                    } => Some((vk, modifiers, hold)),
+                    _ => None,
+                };
+
+                let left_el = if recording {
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color(ACCENT))
+                        .child(platform_text::HOTKEY_RECORD_PROMPT)
+                } else if let Some((vk, modifiers, _)) = bound_key {
+                    div()
+                        .px_2()
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(color(SURFACE_ALT))
+                        .border_1()
+                        .border_color(color(BORDER_STRONG))
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color(TEXT))
+                        .child(format_key_combo(vk, modifiers))
+                } else {
+                    div()
+                        .text_sm()
+                        .text_color(color(TEXT_MUTED))
+                        .child("Click to record a hotkey")
+                };
+
+                let hint = if recording {
+                    "Cancel"
+                } else if bound_key.is_some() {
+                    "Rebind"
+                } else {
+                    "Record"
+                };
+
+                let capture_box = div()
+                    .id("mr-act-rec")
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .px_3()
+                    .h(px(40.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(color(if recording { ACCENT } else { BORDER_STRONG }))
+                    .bg(color(WELL_BG))
                     .cursor_pointer()
-                    .hover(|s| s.border_color(color(BORDER_STRONG)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.recording_hotkey = None;
-                        this.selected_remap_src = if this.selected_remap_src == Some(src) {
-                            None
-                        } else {
-                            Some(src)
-                        };
-                        cx.notify();
-                    }))
+                    .hover(move |s| {
+                        s.bg(color(SURFACE_ALT))
+                            .border_color(color(if recording { ACCENT } else { 0x4A505C }))
+                    })
+                    .child(left_el)
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(TEXT))
-                            .child(label(src)),
+                            .text_color(color(if recording {
+                                TEXT_SECONDARY
+                            } else {
+                                TEXT_MUTED
+                            }))
+                            .child(hint),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_hotkey_recording(
+                            HotkeyRecordTarget::SingleKey(src),
+                            window,
+                            cx,
+                        );
+                    }));
+
+                panel = panel.child(capture_box);
+
+                if let Some((vk, modifiers, hold)) = bound_key {
+                    let trigger_toggle = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .p(px(2.0))
+                        .rounded(px(7.0))
+                        .bg(color(WELL_BG))
+                        .border_1()
+                        .border_color(color(BORDER))
+                        .child(
+                            segmented_button("mr-act-tap", "Tap", !hold)
+                                .h(px(26.0))
+                                .px_3()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if hold {
+                                        this.config
+                                            .settings_mut_for(this.edit_mac())
+                                            .action_map
+                                            .set(
+                                                src,
+                                                ButtonAction::Key {
+                                                    vk,
+                                                    modifiers,
+                                                    hold: false,
+                                                },
+                                            );
+                                        this.commit_config(cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            segmented_button("mr-act-hold", "Hold", hold)
+                                .h(px(26.0))
+                                .px_3()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !hold {
+                                        this.config
+                                            .settings_mut_for(this.edit_mac())
+                                            .action_map
+                                            .set(
+                                                src,
+                                                ButtonAction::Key {
+                                                    vk,
+                                                    modifiers,
+                                                    hold: true,
+                                                },
+                                            );
+                                        this.commit_config(cx);
+                                    }
+                                })),
+                        );
+
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(color(TEXT_MUTED))
+                                            .child("Behavior"),
+                                    )
+                                    .child(trigger_toggle),
+                            )
+                            .child(subtle_button("mr-act-test", "Test").on_click(cx.listener(
+                                move |_, _, _, _| {
+                                    send_combo_tap(vk, modifiers);
+                                },
+                            ))),
+                    );
+                }
+
+                let presets_toggle = div()
+                    .id("mr-presets")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(color(SURFACE_ALT)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(color(TEXT_MUTED))
+                            .child("Common keys"),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(color(if win_mic_locked {
-                                SUCCESS
-                            } else if !has_act && dst == RemappableButton::None {
-                                DANGER
-                            } else if is_custom {
-                                ACCENT
-                            } else {
-                                TEXT_MUTED
-                            }))
-                            .child(badge_text),
-                    ),
-            );
-        }
+                            .text_color(color(TEXT_MUTED))
+                            .child(if self.show_common_keys { "▴" } else { "▾" }),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_common_keys = !this.show_common_keys;
+                        this.recording_hotkey = None;
+                        cx.notify();
+                    }));
 
+                panel = panel.child(presets_toggle);
+
+                if self.show_common_keys {
+                    let quick_hotkeys: [(&str, u16, u8); 16] = [
+                        ("Ctrl+Shift+M", 0x4D, MOD_CTRL | MOD_SHIFT),
+                        ("Ctrl+Shift+D", 0x44, MOD_CTRL | MOD_SHIFT),
+                        ("PrintScr", 0x2C, 0),
+                        ("Alt+F10", 0x79, MOD_ALT),
+                        ("F13", 0x7C, 0),
+                        ("F14", 0x7D, 0),
+                        ("F15", 0x7E, 0),
+                        ("F16", 0x7F, 0),
+                        ("LCtrl", 0xA2, 0),
+                        ("RCtrl", 0xA3, 0),
+                        ("LShift", 0xA0, 0),
+                        ("RShift", 0xA1, 0),
+                        ("LAlt", 0xA4, 0),
+                        ("RAlt", 0xA5, 0),
+                        (platform_text::QUICK_KEY_LEFT_META, 0x5B, 0),
+                        (platform_text::QUICK_KEY_RIGHT_META, 0x5C, 0),
+                    ];
+                    let mut grid = div().grid().grid_cols(4).gap_1();
+                    for (label, vk, mods) in quick_hotkeys {
+                        let active = matches!(
+                            cur_act,
+                            ButtonAction::Key {
+                                vk: cvk,
+                                modifiers: cm,
+                                ..
+                            } if cvk == vk && cm == mods
+                        );
+                        grid = grid.child(
+                            pill_button(
+                                SharedString::from(format!("mr-qhk-{label}")),
+                                label,
+                                active,
+                            )
+                            .h(px(30.0))
+                            .px_1()
+                            .text_xs()
+                            .when(active, |d| d.border_color(color(ACCENT)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.recording_hotkey = None;
+                                this.remap_action_tab = None;
+                                this.show_common_keys = false;
+                                this.config
+                                    .settings_mut_for(this.edit_mac())
+                                    .action_map
+                                    .set(
+                                        src,
+                                        ButtonAction::Key {
+                                            vk,
+                                            modifiers: mods,
+                                            hold: false,
+                                        },
+                                    );
+                                this.commit_config(cx);
+                            })),
+                        );
+                    }
+                    panel = panel.child(grid);
+                }
+
+                panel
+            }
+            ActionTab::Media => {
+                let mut grid = div().grid().grid_cols(3).gap_2();
+                for mk in MediaKey::ALL {
+                    let active = cur_act == ButtonAction::Media(mk);
+                    grid = grid.child(
+                        pill_button(
+                            SharedString::from(format!("mr-mk-{}", mk.label())),
+                            mk.label(),
+                            active,
+                        )
+                        .h(px(36.0))
+                        .px_2()
+                        .when(active, |d| d.border_color(color(ACCENT)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.recording_hotkey = None;
+                            this.remap_action_tab = None;
+                            this.config
+                                .settings_mut_for(this.edit_mac())
+                                .action_map
+                                .set(src, ButtonAction::Media(mk));
+                            this.commit_config(cx);
+                        })),
+                    );
+                }
+                panel.child(grid)
+            }
+            ActionTab::Macro => {
+                let recording =
+                    self.recording_hotkey == Some(HotkeyRecordTarget::MacroStep(src));
+                let (steps, len) = match cur_act {
+                    ButtonAction::Macro { steps, len } => (steps, (len as usize).min(MAX_MACRO_STEPS)),
+                    _ => ([MacroStep::default(); MAX_MACRO_STEPS], 0),
+                };
+
+                let mut seq_well = div()
+                    .w_full()
+                    .min_h(px(48.0))
+                    .p_2()
+                    .rounded(px(8.0))
+                    .bg(color(WELL_BG))
+                    .border_1()
+                    .border_color(color(BORDER))
+                    .flex()
+                    .items_center();
+
+                if len == 0 {
+                    seq_well = seq_well.justify_center().child(
+                        div()
+                            .text_xs()
+                            .text_color(color(TEXT_MUTED))
+                            .child("No steps yet — record keys in sequence"),
+                    );
+                } else {
+                    let mut chips = div().flex().flex_wrap().items_center().gap_1();
+                    for (idx, st) in steps.iter().take(len).enumerate() {
+                        if idx > 0 {
+                            chips = chips.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(color(TEXT_MUTED))
+                                    .child("→"),
+                            );
+                        }
+                        let combo = format_key_combo(st.vk, st.modifiers);
+                        let delay_label = format!("{}ms", st.delay_ms);
+                        chips = chips.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .h(px(28.0))
+                                .pl_2()
+                                .pr_1()
+                                .rounded(px(6.0))
+                                .bg(color(SURFACE_ALT))
+                                .border_1()
+                                .border_color(color(BORDER_STRONG))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(color(TEXT))
+                                        .child(combo),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(color(TEXT_MUTED))
+                                        .child(delay_label),
+                                )
+                                .child(
+                                    div()
+                                        .id(("mr-macro-del", idx))
+                                        .size(px(18.0))
+                                        .rounded(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(color(SURFACE_HOVER)))
+                                        .child(close_x_icon(10.0, TEXT_MUTED))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let next = remove_macro_step(steps, len as u8, idx);
+                                            this.recording_hotkey = None;
+                                            this.remap_action_tab = Some(ActionTab::Macro);
+                                            this.config
+                                                .settings_mut_for(this.edit_mac())
+                                                .action_map
+                                                .set(src, next);
+                                            this.commit_config(cx);
+                                        })),
+                                ),
+                        );
+                    }
+                    seq_well = seq_well.child(chips);
+                }
+
+                let full = len >= MAX_MACRO_STEPS;
+                let record_row = if full && !recording {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .h(px(36.0))
+                        .rounded(px(8.0))
+                        .bg(color(WELL_BG))
+                        .border_1()
+                        .border_color(color(BORDER))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(color(TEXT_MUTED))
+                                .child("Maximum steps reached"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(color(TEXT_MUTED))
+                                .child(format!("{len}/{MAX_MACRO_STEPS}")),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("mr-macro-add")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .h(px(36.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(color(if recording { ACCENT } else { BORDER_STRONG }))
+                        .bg(color(WELL_BG))
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(color(SURFACE_ALT))
+                                .border_color(color(if recording { ACCENT } else { 0x4A505C }))
+                        })
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(if recording {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(color(if recording { ACCENT } else { TEXT }))
+                                .child(if recording {
+                                    platform_text::MACRO_STEP_RECORD_PROMPT
+                                } else {
+                                    "+ Record step"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(color(TEXT_MUTED))
+                                .child(if recording {
+                                    "Cancel".to_owned()
+                                } else {
+                                    format!("{len}/{MAX_MACRO_STEPS}")
+                                }),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_hotkey_recording(
+                                HotkeyRecordTarget::MacroStep(src),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .into_any_element()
+                };
+
+                let mut delay_tray = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .p(px(2.0))
+                    .rounded(px(7.0))
+                    .bg(color(WELL_BG))
+                    .border_1()
+                    .border_color(color(BORDER));
+                for ms in [25u16, 50, 100, 250] {
+                    delay_tray = delay_tray.child(
+                        segmented_button(
+                            SharedString::from(format!("mr-mdel-{ms}")),
+                            format!("{ms}ms"),
+                            self.macro_step_delay_ms == ms,
+                        )
+                        .h(px(26.0))
+                        .px_2()
+                        .text_xs()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.macro_step_delay_ms = ms;
+                            cx.notify();
+                        })),
+                    );
+                }
+
+                let delay_row = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(color(TEXT_MUTED))
+                                    .child("Step delay"),
+                            )
+                            .child(delay_tray),
+                    )
+                    .when(len > 0, |d| {
+                        d.child(subtle_button("mr-macro-test", "Test").on_click(cx.listener(
+                            move |_, _, _, _| {
+                                play_macro_test(steps, len as u8);
+                            },
+                        )))
+                    });
+
+                panel.child(seq_well).child(record_row).child(delay_row)
+            }
+        }
+    }
+
+    fn render_turbo(&self, cx: &mut Context<Self>) -> Div {
+        let profile = self.config.settings_for(self.edit_mac());
+        let snap = self.selected_snapshot().copied().unwrap_or_default();
+        let mut turbo_box = section_card_with_action(
+            "Turbo rapid-fire",
+            toggle_switch("mr-turbo-sw", profile.turbo.enabled).on_click(cx.listener(
+                |this, _, _, cx| {
+                    let s = this.config.settings_mut_for(this.edit_mac());
+                    s.turbo.enabled = !s.turbo.enabled;
+                    this.capturing_turbo_button = None;
+                    this.open_turbo_dropdown = false;
+                    this.commit_config(cx);
+                },
+            )),
+        );
+        if !profile.turbo.enabled {
+            return turbo_box;
+        }
         let turbo_dd_open = self.open_turbo_dropdown;
         let turbo_capturing = self.capturing_turbo_button.is_some();
         let turbo_dd_bounds = Rc::clone(&self.turbo_dropdown_bounds);
@@ -6918,11 +8259,8 @@ impl DsMasterView {
             .gap_3()
             .cursor_pointer()
             .hover(move |st| {
-                st.bg(color(SURFACE_ALT)).border_color(color(if turbo_dd_open {
-                    ACCENT
-                } else {
-                    BORDER_STRONG
-                }))
+                st.bg(color(SURFACE_ALT))
+                    .border_color(color(if turbo_dd_open { ACCENT } else { BORDER_STRONG }))
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.capturing_turbo_button = None;
@@ -7053,476 +8391,42 @@ impl DsMasterView {
             );
         }
 
-        let custom_count = profile.button_map.custom_count() + profile.action_map.custom_count();
-        let mut remap_card = section_card_with_action(
-            "Button remapping & hotkeys",
+        turbo_box = turbo_box.child(
             div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(color(TEXT_MUTED))
-                        .child(if custom_count == 0 {
-                            "1:1 default".to_owned()
-                        } else {
-                            format!("{custom_count} customized")
-                        }),
-                )
-                .child(
-                    subtle_button("mr-map-reset-all", "Reset all").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            let s = this.config.settings_mut_for(this.edit_mac());
-                            s.button_map = Default::default();
-                            s.action_map = Default::default();
-                            this.selected_remap_src = None;
-                            this.recording_hotkey = None;
-                            this.commit_config(cx);
-                        },
-                    )),
-                ),
-        )
-        .flex_1()
-        .when(!snap.is_ds4(), |d| d.child(
-            div()
-                .pb_2()
-                .border_b_1()
-                .border_color(color(BORDER))
-                .child(setting_row(
-                    platform_text::SYS_MIC_TOGGLE_TITLE,
-                    platform_text::SYS_MIC_TOGGLE_DESC,
-                    toggle_switch(
-                        "mr-win-mic-sw",
-                        profile.mic_button_controls_windows_mic,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.mic_button_controls_windows_mic = !s.mic_button_controls_windows_mic;
-                        if s.mic_button_controls_windows_mic
-                            && matches!(
-                                this.recording_hotkey,
-                                Some(
-                                    HotkeyRecordTarget::SingleKey(RemappableButton::MicMute)
-                                        | HotkeyRecordTarget::MacroStep(RemappableButton::MicMute)
-                                )
-                            )
-                        {
-                            this.recording_hotkey = None;
-                        }
-                        this.commit_config(cx);
-                    })),
-                )),
-        ))
-        .child(
-            div()
-                .text_size(px(13.0))
-                .text_color(color(TEXT_MUTED))
-                .child("Click any button to remap or bind a keyboard hotkey, media key, or macro"),
-        )
-        .child(source_grid);
-
-        if let Some(src) = self.selected_remap_src.filter(|&src| supported(src)) {
-            if src == RemappableButton::MicMute && profile.mic_button_controls_windows_mic {
-                remap_card = remap_card.child(status_info_pill(platform_text::SYS_MIC_LOCKED_INFO));
-            } else {
-            let cur_dst = profile.button_map.get(src);
-            let mut dst_pills = div().flex().flex_wrap().gap_1().child(
-                pill_button("mr-dst-off", "Off", cur_dst == RemappableButton::None).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.config
-                            .active_settings_mut()
-                            .button_map
-                            .set(src, RemappableButton::None);
-                        this.commit_config(cx);
-                    }),
-                ),
-            );
-            for dst in RemappableButton::SOURCES {
-                if dst.is_edge_only() && !snap.is_edge && cur_dst != dst {
-                    continue;
-                }
-                let active = cur_dst == dst;
-                dst_pills = dst_pills.child(
-                    pill_button(
-                        SharedString::from(format!("mr-dst-{}", dst.label())),
-                        label(dst),
-                        active,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.config.settings_mut_for(this.edit_mac()).button_map.set(src, dst);
-                        this.commit_config(cx);
-                    })),
-                );
-            }
-
-            let mut tray_actions = div().flex().items_center().gap_2().child(
-                subtle_button("mr-dst-reset-one", "Reset").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.config.settings_mut_for(this.edit_mac()).button_map.set(src, src);
-                        this.commit_config(cx);
-                    },
-                )),
-            );
-            if cur_dst != src && cur_dst != RemappableButton::None {
-                tray_actions = tray_actions.child(
-                    subtle_button("mr-dst-swap", format!("Swap with {}", label(cur_dst)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let map = &mut this.config.settings_mut_for(this.edit_mac()).button_map;
-                            map.set(src, src);
-                            map.swap(src, cur_dst);
-                            this.commit_config(cx);
-                        })),
-                );
-            }
-
-            let cur_act = profile.action_map.get(src);
-            let recording_single = self.recording_hotkey == Some(HotkeyRecordTarget::SingleKey(src));
-            let recording_macro = self.recording_hotkey == Some(HotkeyRecordTarget::MacroStep(src));
-
-            let mut hotkey_actions = div().flex().flex_wrap().items_center().gap_2().child(
-                pill_button(
-                    "mr-act-rec",
-                    if recording_single {
-                        platform_text::HOTKEY_RECORD_PROMPT
-                    } else {
-                        "Record hotkey"
-                    },
-                    recording_single,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.toggle_hotkey_recording(HotkeyRecordTarget::SingleKey(src), window, cx);
-                })),
-            );
-
-            if let ButtonAction::Key {
-                vk,
-                modifiers,
-                hold,
-            } = cur_act
-            {
-                hotkey_actions = hotkey_actions
-                    .child(
-                        pill_button(
-                            "mr-act-hold",
-                            if hold { "Mode: Hold" } else { "Mode: Tap" },
-                            hold,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.config.settings_mut_for(this.edit_mac()).action_map.set(
-                                src,
-                                ButtonAction::Key {
-                                    vk,
-                                    modifiers,
-                                    hold: !hold,
-                                },
-                            );
-                            this.commit_config(cx);
-                        })),
-                    )
-                    .child(subtle_button("mr-act-test", "Test").on_click(cx.listener(
-                        move |_, _, _, _| {
-                            send_combo_tap(vk, modifiers);
-                        },
-                    )));
-            }
-
-            if !cur_act.is_none() {
-                hotkey_actions = hotkey_actions.child(
-                    subtle_button("mr-act-clear", "Clear").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.config
-                                .active_settings_mut()
-                                .action_map
-                                .set(src, ButtonAction::None);
-                            this.recording_hotkey = None;
-                            this.commit_config(cx);
-                        },
-                    )),
-                );
-            }
-
-            let quick_hotkeys: [(&str, u16, u8); 16] = [
-                ("Ctrl+Shift+M", 0x4D, MOD_CTRL | MOD_SHIFT),
-                ("Ctrl+Shift+D", 0x44, MOD_CTRL | MOD_SHIFT),
-                ("F13", 0x7C, 0),
-                ("F14", 0x7D, 0),
-                ("F15", 0x7E, 0),
-                ("F16", 0x7F, 0),
-                ("PrintScr", 0x2C, 0),
-                ("Alt+F10", 0x79, MOD_ALT),
-                ("LAlt", 0xA4, 0),
-                ("RAlt", 0xA5, 0),
-                ("LCtrl", 0xA2, 0),
-                ("RCtrl", 0xA3, 0),
-                ("LShift", 0xA0, 0),
-                ("RShift", 0xA1, 0),
-                (platform_text::QUICK_KEY_LEFT_META, 0x5B, 0),
-                (platform_text::QUICK_KEY_RIGHT_META, 0x5C, 0),
-            ];
-            let mut quick_hk_row = div().flex().flex_wrap().gap_1();
-            for (label, vk, mods) in quick_hotkeys {
-                let active = matches!(
-                    cur_act,
-                    ButtonAction::Key {
-                        vk: cvk,
-                        modifiers: cm,
-                        ..
-                    } if cvk == vk && cm == mods
-                );
-                quick_hk_row = quick_hk_row.child(
-                    pill_button(SharedString::from(format!("mr-qhk-{label}")), label, active)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.recording_hotkey = None;
-                            this.config.settings_mut_for(this.edit_mac()).action_map.set(
-                                src,
-                                ButtonAction::Key {
-                                    vk,
-                                    modifiers: mods,
-                                    hold: false,
-                                },
-                            );
-                            this.commit_config(cx);
-                        })),
-                );
-            }
-
-            let mut media_row = div().flex().flex_wrap().gap_1();
-            for mk in MediaKey::ALL {
-                let active = cur_act == ButtonAction::Media(mk);
-                media_row = media_row.child(
-                    pill_button(
-                        SharedString::from(format!("mr-mk-{}", mk.label())),
-                        mk.label(),
-                        active,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.recording_hotkey = None;
-                        this.config
-                            .active_settings_mut()
-                            .action_map
-                            .set(src, ButtonAction::Media(mk));
-                        this.commit_config(cx);
-                    })),
-                );
-            }
-
-            let macro_summary = match cur_act {
-                ButtonAction::Macro { steps, len } if len > 0 => {
-                    let parts: Vec<String> = steps
-                        .iter()
-                        .take((len as usize).min(MAX_MACRO_STEPS))
-                        .map(|st| {
-                            format!(
-                                "{} ({}ms)",
-                                format_key_combo(st.vk, st.modifiers),
-                                st.delay_ms
-                            )
-                        })
-                        .collect();
-                    parts.join(" → ")
-                }
-                _ => "No macro steps — click + Record step to chain keys".to_owned(),
-            };
-
-            let mut delay_pills = div().flex().items_center().gap_1();
-            for ms in [25u16, 50, 100, 250] {
-                delay_pills = delay_pills.child(
-                    pill_button(
-                        SharedString::from(format!("mr-mdel-{ms}")),
-                        format!("{ms}ms"),
-                        self.macro_step_delay_ms == ms,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.macro_step_delay_ms = ms;
-                        cx.notify();
-                    })),
-                );
-            }
-
-            let mut macro_controls = div()
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap_2()
+                .justify_between()
+                .gap_3()
+                .child(turbo_target_row)
                 .child(
-                    pill_button(
-                        "mr-macro-add",
-                        if recording_macro {
-                            platform_text::MACRO_STEP_RECORD_PROMPT
-                        } else {
-                            "+ Record step"
-                        },
-                        recording_macro,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_hotkey_recording(
-                            HotkeyRecordTarget::MacroStep(src),
-                            window,
-                            cx,
-                        );
-                    })),
-                )
-                .child(delay_pills);
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(color(TEXT_SECONDARY))
+                                .child("Turbo rate"),
+                        )
+                        .child(turbo_rates),
+                ),
+        );
 
-            if let ButtonAction::Macro { steps, len } = cur_act {
-                if len > 0 {
-                    macro_controls = macro_controls.child(
-                        subtle_button("mr-macro-pop", "Undo step").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                let new_len = len.saturating_sub(1);
-                                let next = if new_len == 0 {
-                                    ButtonAction::None
-                                } else {
-                                    ButtonAction::Macro {
-                                        steps,
-                                        len: new_len,
-                                    }
-                                };
-                                this.config.settings_mut_for(this.edit_mac()).action_map.set(src, next);
-                                this.commit_config(cx);
-                            },
-                        )),
-                    );
-                }
-            }
-
-            remap_card = remap_card.child(
-                div()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .bg(color(WELL_BG))
-                    .border_1()
-                    .border_color(color(BORDER_STRONG))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color(ACCENT))
-                                    .child(format!("Remap {} → {}", label(src), label(cur_dst))),
-                            )
-                            .child(tray_actions),
-                    )
-                    .child(dst_pills)
-                    .child(
-                        div()
-                            .pt_2()
-                            .mt_1()
-                            .border_t_1()
-                            .border_color(color(BORDER))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(color(TEXT))
-                                            .child(format!(
-                                                "Keyboard / Media / Macro: {}",
-                                                cur_act.format_label()
-                                            )),
-                                    ),
-                            )
-                            .child(hotkey_actions)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(color(TEXT_MUTED))
-                                    .child("Quick hotkeys (Discord mute/deafen, F13–F16, capture)"),
-                            )
-                            .child(quick_hk_row)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(color(TEXT_MUTED))
-                                    .child("Media keys"),
-                            )
-                            .child(media_row)
-                            .child(
-                                div()
-                                    .pt_2()
-                                    .border_t_1()
-                                    .border_color(color(BORDER))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(color(TEXT_MUTED))
-                                            .child("Macro sequence"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(color(TEXT_SECONDARY))
-                                            .child(macro_summary),
-                                    )
-                                    .child(macro_controls),
-                            ),
-                    ),
-            );
-            }
-        }
-
-        let mut turbo_box = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pt_3()
-            .border_t_1()
-            .border_color(color(BORDER))
-            .child(setting_row(
-                "Turbo rapid-fire",
-                "Pulse the selected button at a fixed rate while held",
-                toggle_switch("mr-turbo-sw", profile.turbo.enabled).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.turbo.enabled = !s.turbo.enabled;
-                        this.commit_config(cx);
-                    },
-                )),
-            ))
-            .child(turbo_target_row)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(color(TEXT_SECONDARY))
-                            .child("Turbo rate"),
-                    )
-                    .child(turbo_rates),
-            );
-
-        if profile.turbo.enabled && profile.emulation == EmulationMode::None {
+        if profile.emulation == EmulationMode::None {
             turbo_box = turbo_box.child(status_info_pill(
                 "Enable Xbox 360, DualShock 4, or DualSense emulation for games to receive Turbo pulses",
             ));
         }
 
-        let remap_card = remap_card.child(turbo_box);
+        turbo_box
+    }
 
+    fn render_motion_page(&self, cx: &mut Context<Self>) -> Div {
+        let profile = self.config.settings_for(self.edit_mac());
+        let snap = self.selected_snapshot().copied().unwrap_or_default();
         let tp_enabled = profile.touchpad_mouse;
         let mut tp_sens = div().flex().flex_wrap().gap_2();
         if !tp_enabled {
@@ -7625,15 +8529,10 @@ impl DsMasterView {
                         snap.gyro_dps[0], snap.gyro_dps[1], snap.gyro_dps[2]
                     )),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(color(TEXT_MUTED))
-                    .child(format!(
-                        "Accel X {:+.2} · Y {:+.2} · Z {:+.2} g",
-                        snap.accel_g[0], snap.accel_g[1], snap.accel_g[2]
-                    )),
-            );
+            .child(div().text_xs().text_color(color(TEXT_MUTED)).child(format!(
+                "Accel X {:+.2} · Y {:+.2} · Z {:+.2} g",
+                snap.accel_g[0], snap.accel_g[1], snap.accel_g[2]
+            )));
 
         let fs_on = profile.flick_stick_enabled;
         let mut fs_turn_pills = div().flex().flex_wrap().items_center().gap_1();
@@ -7663,17 +8562,22 @@ impl DsMasterView {
             );
         }
         fs_turn_pills = fs_turn_pills
-            .child(subtle_button("mr-fs-dec", "-500").on_click(cx.listener(|this, _, _, cx| {
-                let s = this.config.settings_mut_for(this.edit_mac());
-                s.flick_stick_pixels_per_turn = (s.flick_stick_pixels_per_turn - 500.0).max(200.0);
-                this.commit_config(cx);
-            })))
-            .child(subtle_button("mr-fs-inc", "+500").on_click(cx.listener(|this, _, _, cx| {
-                let s = this.config.settings_mut_for(this.edit_mac());
-                s.flick_stick_pixels_per_turn =
-                    (s.flick_stick_pixels_per_turn + 500.0).min(40_000.0);
-                this.commit_config(cx);
-            })));
+            .child(
+                subtle_button("mr-fs-dec", "-500").on_click(cx.listener(|this, _, _, cx| {
+                    let s = this.config.settings_mut_for(this.edit_mac());
+                    s.flick_stick_pixels_per_turn =
+                        (s.flick_stick_pixels_per_turn - 500.0).max(200.0);
+                    this.commit_config(cx);
+                })),
+            )
+            .child(
+                subtle_button("mr-fs-inc", "+500").on_click(cx.listener(|this, _, _, cx| {
+                    let s = this.config.settings_mut_for(this.edit_mac());
+                    s.flick_stick_pixels_per_turn =
+                        (s.flick_stick_pixels_per_turn + 500.0).min(40_000.0);
+                    this.commit_config(cx);
+                })),
+            );
 
         let mut fs_speed_pills = div().flex().flex_wrap().gap_1();
         if !fs_on {
@@ -7704,13 +8608,17 @@ impl DsMasterView {
         for (label, th) in [("65%", 0.65f32), ("80%", 0.80), ("90%", 0.90)] {
             let active = fs_on && (profile.flick_stick_threshold - th).abs() < 0.02;
             fs_thresh_pills = fs_thresh_pills.child(
-                pill_button(SharedString::from(format!("mr-fs-th-{label}")), label, active)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let s = this.config.settings_mut_for(this.edit_mac());
-                        s.flick_stick_enabled = true;
-                        s.flick_stick_threshold = th;
-                        this.commit_config(cx);
-                    })),
+                pill_button(
+                    SharedString::from(format!("mr-fs-th-{label}")),
+                    label,
+                    active,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let s = this.config.settings_mut_for(this.edit_mac());
+                    s.flick_stick_enabled = true;
+                    s.flick_stick_threshold = th;
+                    this.commit_config(cx);
+                })),
             );
         }
 
@@ -7799,7 +8707,7 @@ impl DsMasterView {
             );
         }
 
-        let motion_card = section_card("Touchpad, gyro & Flick Stick")
+        let touchpad = section_card("Touchpad & Flick Stick")
             .flex_1()
             .child(setting_row(
                 "Touchpad mouse",
@@ -7852,116 +8760,110 @@ impl DsMasterView {
                             })),
                     )
                     .child(
-                        pill_button("mr-tp-split", "Split L/R click", profile.touchpad_split_click)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let s = this.config.settings_mut_for(this.edit_mac());
-                                s.touchpad_split_click = !s.touchpad_split_click;
-                                this.commit_config(cx);
-                            })),
+                        pill_button(
+                            "mr-tp-split",
+                            "Split L/R click",
+                            profile.touchpad_split_click,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let s = this.config.settings_mut_for(this.edit_mac());
+                            s.touchpad_split_click = !s.touchpad_split_click;
+                            this.commit_config(cx);
+                        })),
                     ),
+            )
+            .child(flick_stick_box);
+        let gyro = section_card("Gyro aim")
+            .flex_1()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(color(TEXT_SECONDARY))
+                    .child("Activation"),
+            )
+            .child(gyro_modes)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .when(!gyro_enabled, |d| d.opacity(0.45))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(color(if gyro_enabled {
+                                TEXT_SECONDARY
+                            } else {
+                                TEXT_MUTED
+                            }))
+                            .child("Map gyro to"),
+                    )
+                    .child(gyro_outputs),
             )
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_3()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(color(BORDER))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color(TEXT))
-                                    .child("Gyro aim activation"),
-                            )
-                            .child(gyro_modes),
+                            .text_sm()
+                            .text_color(color(if gyro_enabled {
+                                TEXT_SECONDARY
+                            } else {
+                                TEXT_MUTED
+                            }))
+                            .child("Gyro sensitivity"),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .when(!gyro_enabled, |d| d.opacity(0.45))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(color(if gyro_enabled {
-                                        TEXT_SECONDARY
-                                    } else {
-                                        TEXT_MUTED
-                                    }))
-                                    .child("Map gyro to"),
-                            )
-                            .child(gyro_outputs),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(color(if gyro_enabled {
-                                        TEXT_SECONDARY
-                                    } else {
-                                        TEXT_MUTED
-                                    }))
-                                    .child("Gyro sensitivity"),
-                            )
-                            .child(gyro_sens),
-                    )
-                    .child(gyro_dz_row)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(pill_button("mr-gy-yaw", "Yaw", profile.gyro_use_yaw).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    let s = this.config.settings_mut_for(this.edit_mac());
-                                    s.gyro_use_yaw = !s.gyro_use_yaw;
-                                    this.commit_config(cx);
-                                }),
-                            ))
-                            .child(
-                                pill_button("mr-gy-roll", "Roll", profile.gyro_use_roll).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        let s = this.config.settings_mut_for(this.edit_mac());
-                                        s.gyro_use_roll = !s.gyro_use_roll;
-                                        this.commit_config(cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                pill_button("mr-gy-invx", "Invert X", profile.gyro_invert_x)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let s = this.config.settings_mut_for(this.edit_mac());
-                                        s.gyro_invert_x = !s.gyro_invert_x;
-                                        this.commit_config(cx);
-                                    })),
-                            )
-                            .child(
-                                pill_button("mr-gy-invy", "Invert Y", profile.gyro_invert_y)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let s = this.config.settings_mut_for(this.edit_mac());
-                                        s.gyro_invert_y = !s.gyro_invert_y;
-                                        this.commit_config(cx);
-                                    })),
-                            ),
-                    )
-                    .child(imu_readout),
+                    .child(gyro_sens),
             )
-            .child(flick_stick_box);
-
+            .child(gyro_dz_row)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        pill_button("mr-gy-yaw", "Yaw", profile.gyro_use_yaw).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let s = this.config.settings_mut_for(this.edit_mac());
+                                s.gyro_use_yaw = !s.gyro_use_yaw;
+                                this.commit_config(cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        pill_button("mr-gy-roll", "Roll", profile.gyro_use_roll).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let s = this.config.settings_mut_for(this.edit_mac());
+                                s.gyro_use_roll = !s.gyro_use_roll;
+                                this.commit_config(cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        pill_button("mr-gy-invx", "Invert X", profile.gyro_invert_x).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let s = this.config.settings_mut_for(this.edit_mac());
+                                s.gyro_invert_x = !s.gyro_invert_x;
+                                this.commit_config(cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        pill_button("mr-gy-invy", "Invert Y", profile.gyro_invert_y).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let s = this.config.settings_mut_for(this.edit_mac());
+                                s.gyro_invert_y = !s.gyro_invert_y;
+                                this.commit_config(cx);
+                            }),
+                        ),
+                    ),
+            )
+            .child(imu_readout);
         div()
             .flex()
             .flex_col()
@@ -7976,11 +8878,11 @@ impl DsMasterView {
                             .text_size(px(20.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(TEXT))
-                            .child("Motion & button remap"),
+                            .child("Motion & gyro"),
                     )
                     .child(self.render_raw_output_toggle(cx)),
             )
-            .child(div().flex().gap_4().child(remap_card).child(motion_card))
+            .child(div().flex().gap_4().child(touchpad).child(gyro))
     }
 
     /// Page: Device info & hardware diagnostics
@@ -9238,8 +10140,16 @@ impl Render for DsMasterView {
         if self.page != self.shown_page {
             self.page_transition = Some((self.shown_page, Instant::now()));
             self.shown_page = self.page;
+            if self.page == ActivePage::Motion {
+                self.main_scroll.set_offset(point(px(0.), px(0.)));
+            }
+            self.remap_panel = None;
+            self.remap_action_tab = None;
+            self.show_common_keys = false;
+            self.recording_hotkey = None;
             self.open_turbo_dropdown = false;
             self.capturing_turbo_button = None;
+            self.capturing_remap_button = None;
         }
         let transition = self.page_transition.and_then(|(from, at)| {
             let elapsed_ms = at.elapsed().as_secs_f32() * 1000.0;
@@ -9271,7 +10181,8 @@ impl Render for DsMasterView {
             ActivePage::Triggers => self.render_triggers_page(cx),
             ActivePage::Audio => self.render_audio_page(cx),
             ActivePage::Lighting => self.render_lighting_page(cx),
-            ActivePage::MotionRemap => self.render_motion_remap_page(cx),
+            ActivePage::Buttons => self.render_buttons_page(window, cx),
+            ActivePage::Motion => self.render_motion_page(cx),
             ActivePage::DeviceInfo => self.render_device_info_page(cx),
             ActivePage::Settings => self.render_settings_page(cx),
         };
@@ -9587,7 +10498,234 @@ impl Render for DsMasterView {
                 .child(menu);
         }
 
-        if self.page == ActivePage::MotionRemap && self.open_turbo_dropdown {
+        if self.page == ActivePage::Buttons
+            && let Some(panel) = self.remap_panel
+        {
+            use RemappableButton as B;
+            let slot = match panel {
+                RemapPanel::Input => 0,
+                RemapPanel::Output => 1,
+            };
+            let is_input = panel == RemapPanel::Input;
+            let anchor = self.remap_dropdown_bounds.borrow()[slot];
+            let vp = window.viewport_size();
+            let (inset_t, inset_r, inset_b, inset_l) = frame.content_insets();
+            let menu_w = f32::from(anchor.size.width).max(240.0);
+            const MENU_MAX_H: f32 = 340.0;
+            let anchor_x = f32::from(anchor.origin.x) - f32::from(inset_l);
+            let anchor_y = f32::from(anchor.origin.y) - f32::from(inset_t);
+            let anchor_h = f32::from(anchor.size.height);
+            let vp_w = f32::from(vp.width) - f32::from(inset_l) - f32::from(inset_r);
+            let vp_h = f32::from(vp.height) - f32::from(inset_t) - f32::from(inset_b);
+            let left = anchor_x.min((vp_w - menu_w - 12.0).max(8.0)).max(8.0);
+            let space_below = vp_h - (anchor_y + anchor_h + 14.0);
+            let space_above = anchor_y - 14.0;
+            let (top, max_h) = if space_below >= 220.0 || space_below >= space_above {
+                (anchor_y + anchor_h + 6.0, space_below.clamp(140.0, MENU_MAX_H))
+            } else {
+                let h = space_above.clamp(140.0, MENU_MAX_H);
+                ((anchor_y - h - 6.0).max(8.0), h)
+            };
+
+            let profile = self.config.settings_for(self.edit_mac());
+            let snap = self.selected_snapshot().copied().unwrap_or_default();
+            let label = |button: B| {
+                if snap.is_ds4() && button == B::Create {
+                    "Share"
+                } else {
+                    button.label()
+                }
+            };
+            let visible_input = |button: B| {
+                if snap.is_ds4() && (button == B::MicMute || button.is_edge_only()) {
+                    return false;
+                }
+                !button.is_edge_only()
+                    || snap.is_edge
+                    || profile.button_map.get(button) != button
+                    || !profile.action_map.get(button).is_none()
+            };
+            let src = if visible_input(self.selected_remap_src) {
+                self.selected_remap_src
+            } else {
+                B::Cross
+            };
+            let cur_dst = profile.button_map.get(src);
+
+            let mut list = div()
+                .id("mr-dd-list")
+                .flex()
+                .flex_col()
+                .max_h(px(max_h))
+                .overflow_y_scroll();
+
+            let make_option = |b: B,
+                               id: SharedString,
+                               title: &'static str,
+                               hint: Option<&'static str>,
+                               selected: bool,
+                               cx: &mut Context<Self>| {
+                let mut right = div().flex().items_center().gap_2();
+                if let Some(h) = hint {
+                    right = right.child(
+                        div()
+                            .text_xs()
+                            .text_color(color(TEXT_MUTED))
+                            .child(h),
+                    );
+                }
+                if selected {
+                    right = right.child(check_icon(14.0, ACCENT));
+                }
+                div()
+                    .id(id)
+                    .h(px(30.0))
+                    .px_2()
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_size(px(13.0))
+                    .font_weight(if selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(color(if selected { TEXT } else { TEXT_SECONDARY }))
+                    .when(selected, |d| d.bg(color(SURFACE_ALT)))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(color(SURFACE_HOVER)).text_color(color(TEXT)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_input {
+                            this.select_remap_button(b);
+                            cx.notify();
+                        } else {
+                            this.config
+                                .settings_mut_for(this.edit_mac())
+                                .button_map
+                                .set(src, b);
+                            this.remap_panel = None;
+                            this.commit_config(cx);
+                        }
+                    }))
+                    .child(div().whitespace_nowrap().child(title))
+                    .child(right)
+            };
+
+            if !is_input {
+                list = list
+                    .child(make_option(
+                        B::None,
+                        SharedString::from("mr-dd-opt-off"),
+                        "Off",
+                        Some("Block gamepad input"),
+                        cur_dst == B::None,
+                        cx,
+                    ))
+                    .child(div().h(px(1.0)).my_1().bg(color(BORDER)));
+            }
+
+            const GROUPS: [(&str, &[B]); 6] = [
+                ("Face", &[B::Cross, B::Circle, B::Square, B::Triangle]),
+                ("Shoulders & triggers", &[B::L1, B::R1, B::L2, B::R2]),
+                ("Sticks", &[B::L3, B::R3]),
+                ("D-Pad", &[B::DpadUp, B::DpadDown, B::DpadLeft, B::DpadRight]),
+                ("System", &[B::Options, B::Create, B::Touchpad, B::MicMute]),
+                (
+                    "DualSense Edge",
+                    &[B::EdgeFn1, B::EdgeFn2, B::EdgePaddleL, B::EdgePaddleR],
+                ),
+            ];
+
+            let mut first_group = true;
+            for (group_name, buttons) in GROUPS {
+                let mut items: Vec<B> = Vec::new();
+                for &b in buttons {
+                    if is_input {
+                        if visible_input(b) {
+                            items.push(b);
+                        }
+                    } else if (!snap.is_ds4() || b != B::MicMute || b == cur_dst)
+                        && (!b.is_edge_only() || snap.is_edge || b == cur_dst)
+                    {
+                        items.push(b);
+                    }
+                }
+                if items.is_empty() {
+                    continue;
+                }
+                let mut header = div()
+                    .px_2()
+                    .pb_1()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color(TEXT_MUTED))
+                    .child(group_name);
+                header = if first_group && is_input {
+                    header.pt_1()
+                } else {
+                    header.pt_2()
+                };
+                first_group = false;
+                list = list.child(header);
+                for b in items {
+                    let selected = b == if is_input { src } else { cur_dst };
+                    let hint = if is_input {
+                        let customized = profile.button_map.get(b) != b
+                            || !profile.action_map.get(b).is_none();
+                        customized.then_some("Custom")
+                    } else {
+                        (b == src).then_some("Default")
+                    };
+                    list = list.child(make_option(
+                        b,
+                        SharedString::from(format!("mr-dd-opt-{slot}-{}", b.label())),
+                        label(b),
+                        hint,
+                        selected,
+                        cx,
+                    ));
+                }
+            }
+
+            let menu = div()
+                .id("mr-dd-menu")
+                .occlude()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(menu_w))
+                .p_1()
+                .rounded(px(8.0))
+                .bg(color(RAIL_BG))
+                .border_1()
+                .border_color(color(BORDER_STRONG))
+                .shadow(overlay_shadow())
+                .child(list);
+
+            root = root
+                .child(
+                    div()
+                        .id("mr-dd-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.remap_panel = None;
+                                cx.notify();
+                            }),
+                        )
+                        .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                            this.remap_panel = None;
+                            cx.notify();
+                        })),
+                )
+                .child(menu);
+        }
+
+        if self.page == ActivePage::Buttons && self.open_turbo_dropdown {
             let anchor = *self.turbo_dropdown_bounds.borrow();
             let vp = window.viewport_size();
             let (inset_t, inset_r, inset_b, inset_l) = frame.content_insets();
@@ -9853,7 +10991,8 @@ mod tests {
             ActivePage::Triggers,
             ActivePage::Audio,
             ActivePage::Lighting,
-            ActivePage::MotionRemap,
+            ActivePage::Buttons,
+            ActivePage::Motion,
         ] {
             assert_eq!(
                 build_visible_digest(quiet_page, 0, false, &[base], None),
@@ -9882,20 +11021,20 @@ mod tests {
             build_visible_digest(ActivePage::DeviceInfo, 0, false, &[moved], None),
         );
 
-        // Quaternion sign flip (-q == q) and sub-threshold noise do not dirty MotionRemap,
+        // Quaternion sign flip (-q == q) and sub-threshold noise do not dirty Motion,
         // while a real rotation does (and does not dirty QuickSettings).
         let mut flipped = base;
         flipped.orientation = [-1.0, 0.0, 0.0, 0.0];
         assert_eq!(
-            build_visible_digest(ActivePage::MotionRemap, 0, false, &[base], None),
-            build_visible_digest(ActivePage::MotionRemap, 0, false, &[flipped], None),
+            build_visible_digest(ActivePage::Motion, 0, false, &[base], None),
+            build_visible_digest(ActivePage::Motion, 0, false, &[flipped], None),
         );
         let mut tilted = base;
         let half = (2.0_f32).to_radians() * 0.5;
         tilted.orientation = [half.cos(), half.sin(), 0.0, 0.0];
         assert_ne!(
-            build_visible_digest(ActivePage::MotionRemap, 0, false, &[base], None),
-            build_visible_digest(ActivePage::MotionRemap, 0, false, &[tilted], None),
+            build_visible_digest(ActivePage::Motion, 0, false, &[base], None),
+            build_visible_digest(ActivePage::Motion, 0, false, &[tilted], None),
         );
         assert_eq!(
             build_visible_digest(ActivePage::QuickSettings, 0, false, &[base], None),
@@ -9906,6 +11045,62 @@ mod tests {
         assert_ne!(
             build_visible_digest(ActivePage::Audio, 0, false, &[base], Some(0)),
             build_visible_digest(ActivePage::Audio, 0, false, &[base], Some(12)),
+        );
+    }
+
+    #[test]
+    fn remove_macro_step_shifts_and_clears_when_empty() {
+        let mut steps = [MacroStep::default(); MAX_MACRO_STEPS];
+        steps[0] = MacroStep { vk: 0x41, modifiers: 0, delay_ms: 25 };
+        steps[1] = MacroStep { vk: 0x42, modifiers: MOD_CTRL, delay_ms: 50 };
+        steps[2] = MacroStep { vk: 0x43, modifiers: 0, delay_ms: 100 };
+
+        let ButtonAction::Macro { steps: after_mid, len } = remove_macro_step(steps, 3, 1) else {
+            panic!("expected Macro after removing middle step");
+        };
+        assert_eq!(len, 2);
+        assert_eq!(after_mid[0].vk, 0x41);
+        assert_eq!(after_mid[1].vk, 0x43);
+        assert_eq!(after_mid[2], MacroStep::default());
+
+        let ButtonAction::Macro { steps: after_first, len } = remove_macro_step(after_mid, len, 0) else {
+            panic!("expected Macro with one step remaining");
+        };
+        assert_eq!(len, 1);
+        assert_eq!(after_first[0].vk, 0x43);
+
+        assert_eq!(remove_macro_step(after_first, len, 0), ButtonAction::None);
+    }
+
+    #[test]
+    fn all_buttons_mask_detects_system_and_edge_buttons() {
+        let mut snap = TelemetrySnapshot::default();
+        assert_eq!(all_buttons_pressed_mask(&snap), 0);
+
+        snap.buttons = DualSenseButtons::TOUCHPAD;
+        let m1 = all_buttons_pressed_mask(&snap);
+        assert_eq!(
+            detect_newly_pressed_button(0, m1),
+            Some(RemappableButton::Touchpad)
+        );
+        assert_eq!(detect_newly_pressed_button(m1, m1), None);
+
+        snap.buttons |= DualSenseButtons::EDGE_PADDLE_L;
+        let m2 = all_buttons_pressed_mask(&snap);
+        assert_eq!(
+            detect_newly_pressed_button(m1, m2),
+            Some(RemappableButton::EdgePaddleL)
+        );
+
+        // DS4 ignores DualSense-only buttons.
+        let ds4 = TelemetrySnapshot {
+            product_id: crate::protocol::constants::DS4_V2_PID,
+            buttons: DualSenseButtons::MIC_MUTE | DualSenseButtons::CREATE,
+            ..TelemetrySnapshot::default()
+        };
+        assert_eq!(
+            detect_newly_pressed_button(0, all_buttons_pressed_mask(&ds4)),
+            Some(RemappableButton::Create)
         );
     }
 }

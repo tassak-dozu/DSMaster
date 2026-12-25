@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use super::profile::{ButtonAction, ControllerProfile, MAX_MACRO_STEPS, RemappableButton};
+use super::profile::{
+    ButtonAction, ControllerProfile, MAX_MACRO_STEPS, MacroStep, RemappableButton,
+};
 use crate::protocol::{DPad, DualSenseButtons, RawInputState};
 
 // OS key injection backend (`SendInput` on Windows, uinput on Linux, CoreGraphics on macOS).
@@ -12,6 +14,24 @@ use crate::protocol::{DPad, DualSenseButtons, RawInputState};
 mod sys;
 use self::sys::{send_combo_down, send_combo_up};
 pub use self::sys::{poll_recorded_hotkey, send_combo_tap};
+
+/// Plays a macro sequence asynchronously on a background thread so UI test clicks never block.
+pub fn play_macro_test(steps: [MacroStep; MAX_MACRO_STEPS], len: u8) {
+    let count = (len as usize).min(MAX_MACRO_STEPS);
+    if count == 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        for (i, step) in steps.iter().take(count).enumerate() {
+            if step.vk != 0 {
+                send_combo_tap(step.vk, step.modifiers);
+            }
+            if i + 1 < count {
+                std::thread::sleep(Duration::from_millis(step.delay_ms.max(15) as u64));
+            }
+        }
+    });
+}
 
 /// Minimum continuous release duration before a new rising edge can trigger a hotkey.
 /// Filters tactile switch contact bounce on both press and release (e.g. DualSense Edge Fn buttons)
