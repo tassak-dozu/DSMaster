@@ -1,12 +1,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use crate::protocol::{
-    DS_FEATURE_REPORT_CALIBRATION, DS_FEATURE_REPORT_CALIBRATION_SIZE, FEATURE_REPORT_FIRMWARE_ID,
-    FEATURE_REPORT_FIRMWARE_SIZE, FEATURE_REPORT_PAIRING_ID, FEATURE_REPORT_PAIRING_SIZE,
-    FirmwareInfo, ImuCalibration, parse_calibration_report, parse_firmware_feature_20,
-    parse_pairing_feature_09,
-};
+use crate::protocol::DS_FEATURE_REPORT_CALIBRATION_SIZE;
 use windows::Win32::Devices::HumanInterfaceDevice::HidD_GetFeature;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_DEVICE_NOT_CONNECTED, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE,
@@ -83,7 +78,7 @@ pub struct DualSenseDevice {
     write_ov: Box<OVERLAPPED>,
     read_buf: Box<[u8]>,
     write_buf: Box<[u8]>,
-    raw_calibration_05: Cell<Option<[u8; DS_FEATURE_REPORT_CALIBRATION_SIZE]>>,
+    pub(super) raw_calibration_05: Cell<Option<[u8; DS_FEATURE_REPORT_CALIBRATION_SIZE]>>,
 }
 
 unsafe impl Send for DualSenseDevice {}
@@ -140,13 +135,6 @@ impl DualSenseDevice {
         &self.info
     }
 
-    /// Returns the raw 41-byte Feature Report `0x05` captured during `read_feature_calibration`.
-    #[allow(dead_code)]
-    #[inline]
-    pub fn raw_calibration_05(&self) -> Option<[u8; DS_FEATURE_REPORT_CALIBRATION_SIZE]> {
-        self.raw_calibration_05.get()
-    }
-
     #[inline]
     pub fn cancel_handle(&self) -> CancelHandle {
         CancelHandle {
@@ -160,70 +148,17 @@ impl DualSenseDevice {
         &mut self.write_buf
     }
 
-    /// Queries Feature Report `0x05` (calibration), which also activates full `0x31` Bluetooth reporting.
-    pub fn read_feature_calibration(&self) -> Result<Option<ImuCalibration>, HidError> {
-        let len = self
-            .info
-            .feature_report_len
-            .max(DS_FEATURE_REPORT_CALIBRATION_SIZE);
+    pub(super) fn get_feature(&self, id: u8, min_len: usize) -> Result<Vec<u8>, HidError> {
+        let len = self.info.feature_report_len.max(min_len);
         let mut buf = vec![0u8; len];
-        buf[0] = DS_FEATURE_REPORT_CALIBRATION;
+        buf[0] = id;
         let ok = unsafe {
-            HidD_GetFeature(
-                self.handle,
-                buf.as_mut_ptr() as *mut std::ffi::c_void,
-                len as u32,
-            )
+            HidD_GetFeature(self.handle, buf.as_mut_ptr().cast(), len as u32)
         };
         if !ok {
-            let err = unsafe { GetLastError().0 };
-            return Err(HidError::Os("HidD_GetFeature(0x05)", err));
+            return Err(HidError::Os("HidD_GetFeature", unsafe { GetLastError().0 }));
         }
-        match parse_calibration_report(&buf) {
-            Ok(cal) => {
-                let mut raw = [0u8; DS_FEATURE_REPORT_CALIBRATION_SIZE];
-                raw.copy_from_slice(&buf[..DS_FEATURE_REPORT_CALIBRATION_SIZE]);
-                self.raw_calibration_05.set(Some(raw));
-                Ok(Some(cal))
-            }
-            Err(_) => Ok(None),
-        }
-    }
-
-    /// Queries Feature Report `0x09` (Bluetooth MAC / pairing address), returning `None` if unsupported.
-    pub fn read_feature_pairing_mac(&self) -> Option<[u8; 6]> {
-        let len = self.info.feature_report_len.max(FEATURE_REPORT_PAIRING_SIZE);
-        let mut buf = vec![0u8; len];
-        buf[0] = FEATURE_REPORT_PAIRING_ID;
-        let ok = unsafe {
-            HidD_GetFeature(
-                self.handle,
-                buf.as_mut_ptr() as *mut std::ffi::c_void,
-                len as u32,
-            )
-        };
-        if !ok {
-            return None;
-        }
-        parse_pairing_feature_09(&buf)
-    }
-
-    /// Queries Feature Report `0x20` (firmware & hardware info), returning `None` if unsupported.
-    pub fn read_feature_firmware_info(&self) -> Option<FirmwareInfo> {
-        let len = self.info.feature_report_len.max(FEATURE_REPORT_FIRMWARE_SIZE);
-        let mut buf = vec![0u8; len];
-        buf[0] = FEATURE_REPORT_FIRMWARE_ID;
-        let ok = unsafe {
-            HidD_GetFeature(
-                self.handle,
-                buf.as_mut_ptr() as *mut std::ffi::c_void,
-                len as u32,
-            )
-        };
-        if !ok {
-            return None;
-        }
-        parse_firmware_feature_20(&buf)
+        Ok(buf)
     }
 
     /// Reads one HID input report using overlapped I/O with zero heap allocations.

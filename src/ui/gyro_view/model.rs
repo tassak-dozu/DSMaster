@@ -1,6 +1,6 @@
-//! The scanned DualSense from `assets/dualsense.glb`.
+//! Bundled DualSense and DualShock 4 models. See ATTRIBUTIONS.md.
 //!
-//! The file is authored for this renderer: one glTF node per part (`Body`, `Stick_L`,
+//! Each file is authored for this renderer: one glTF node per part (`Body`, `Stick_L`,
 //! `Triangle`, `L2`, …) whose translation is the part's pivot, already in the IMU body frame
 //! (`+X` right, `+Y` out of the face, `+Z` toward the player) in metres. Each glTF material
 //! becomes one texture: base colour in RGB, the emissive map (the lightbar strips) in alpha.
@@ -10,14 +10,15 @@ use serde_json::Value;
 use super::mesh::{Albedo, Btn, Material, Mesh, Part, PartKind, Tri, Vertex};
 use super::texture::Texture;
 
+const DS4_GLB: &[u8] = include_bytes!("../../../assets/dualshock4.glb");
 const GLB: &[u8] = include_bytes!("../../../assets/dualsense.glb");
 const SPEC: f32 = 0.35;
 /// Moves the model's bounding-box centre onto the procedural mesh's (mm), so the face-on pose
 /// lines up with the flat 2D stage during the page transition.
 const OFFSET_MM: [f32; 3] = [0.0, -8.65, 2.75];
 
-pub fn load() -> Option<(Mesh, Vec<Texture>)> {
-    parse(GLB)
+pub fn load(ds4: bool) -> Option<(Mesh, Vec<Texture>)> {
+    parse(if ds4 { DS4_GLB } else { GLB })
 }
 
 fn parse(glb: &[u8]) -> Option<(Mesh, Vec<Texture>)> {
@@ -89,6 +90,7 @@ fn parse(glb: &[u8]) -> Option<(Mesh, Vec<Texture>)> {
             "Create" => PartKind::Button(Btn::Create),
             "Options" => PartKind::Button(Btn::Options),
             "PS" => PartKind::Button(Btn::Ps),
+            "Touchpad" => PartKind::Button(Btn::Touchpad),
             "Mute" => PartKind::Button(Btn::Mute),
             _ => PartKind::Static,
         };
@@ -181,8 +183,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ds4_has_independent_controls_and_emissive_lightbar() {
+        let (m, tex) = load(true).unwrap();
+        assert_eq!(tex.len(), m.materials.len());
+        assert!(tex.iter().any(Texture::has_emission));
+        assert!(m.tris.len() < 120_000);
+        assert!(m.tris.iter().all(|t| t.v.iter().all(|&v| (v as usize) < m.verts.len())));
+        let has = |kind| m.parts.iter().any(|part| part.kind == kind);
+        for right in [false, true] {
+            assert!(has(PartKind::Stick { right }));
+            assert!(has(PartKind::Trigger { right }));
+        }
+        for i in 0..4 {
+            assert!(has(PartKind::FaceButton(i)));
+        }
+        for b in [Btn::Create, Btn::Options, Btn::Ps, Btn::Touchpad, Btn::L1, Btn::R1,
+                  Btn::DpadUp, Btn::DpadRight, Btn::DpadDown, Btn::DpadLeft] {
+            assert!(has(PartKind::Button(b)));
+        }
+        assert!(!has(PartKind::Button(Btn::Mute)));
+    }
+
+    #[test]
     fn bundled_model_loads_with_every_animated_part() {
-        let (m, tex) = load().expect("assets/dualsense.glb parses");
+        let (m, tex) = load(false).expect("assets/dualsense.glb parses");
         assert_eq!(tex.len(), m.materials.len());
         assert!(m.tris.len() < 120_000, "keep the CPU raster cheap: {}", m.tris.len());
         assert!(m.tris.iter().all(|t| t.v.iter().all(|&v| (v as usize) < m.verts.len())));

@@ -45,12 +45,7 @@ use super::linux_sys::{
     errno, hidiocgfeature, is_disconnect_errno, open_raw, poll_fds, pollfd,
 };
 use super::report_descriptor::{ReportDescriptorSummary, ReportKind};
-use crate::protocol::{
-    DS_FEATURE_REPORT_CALIBRATION, DS_FEATURE_REPORT_CALIBRATION_SIZE, FEATURE_REPORT_FIRMWARE_ID,
-    FEATURE_REPORT_FIRMWARE_SIZE, FEATURE_REPORT_PAIRING_ID, FEATURE_REPORT_PAIRING_SIZE,
-    FirmwareInfo, ImuCalibration, parse_calibration_report, parse_firmware_feature_20,
-    parse_pairing_feature_09,
-};
+use crate::protocol::DS_FEATURE_REPORT_CALIBRATION_SIZE;
 
 const MAX_REPORT_LEN: usize = 4096;
 /// Depth of the per-device output FIFO (≈ 4 ms of USB backlog at most).
@@ -331,7 +326,7 @@ pub struct DualSenseDevice {
     read_buf: Box<[u8]>,
     write_buf: Box<[u8]>,
     writer: AsyncWriter,
-    raw_calibration_05: Cell<Option<[u8; DS_FEATURE_REPORT_CALIBRATION_SIZE]>>,
+    pub(super) raw_calibration_05: Cell<Option<[u8; DS_FEATURE_REPORT_CALIBRATION_SIZE]>>,
     /// Keeps the desktop from using the controller touchpad as a pointer while DSMaster owns
     /// the controller (matches Windows, where the touchpad is inert without Touchpad Mouse).
     _touchpad: crate::cloak::TouchpadGrab,
@@ -385,12 +380,6 @@ impl DualSenseDevice {
         &self.info
     }
 
-    /// Returns the raw 41-byte Feature Report `0x05` captured during `read_feature_calibration`.
-    #[inline]
-    pub fn raw_calibration_05(&self) -> Option<[u8; DS_FEATURE_REPORT_CALIBRATION_SIZE]> {
-        self.raw_calibration_05.get()
-    }
-
     #[inline]
     pub fn cancel_handle(&self) -> CancelHandle {
         CancelHandle {
@@ -405,7 +394,7 @@ impl DualSenseDevice {
     }
 
     /// `HIDIOCGFEATURE` for report `id` into a buffer of at least `min_len` bytes.
-    fn get_feature(&self, id: u8, min_len: usize) -> Result<Vec<u8>, i32> {
+    pub(super) fn get_feature(&self, id: u8, min_len: usize) -> Result<Vec<u8>, HidError> {
         let len = self.info.feature_report_len.max(min_len).min(IOC_SIZE_MAX);
         let mut buf = vec![0u8; len];
         buf[0] = id;
@@ -417,44 +406,10 @@ impl DualSenseDevice {
             )
         };
         if rc < 0 {
-            return Err(errno());
+            return Err(HidError::Os("HIDIOCGFEATURE", errno() as u32));
         }
+        buf.truncate(rc as usize);
         Ok(buf)
-    }
-
-    /// Queries Feature Report `0x05` (calibration), which also activates full `0x31` Bluetooth reporting.
-    pub fn read_feature_calibration(&self) -> Result<Option<ImuCalibration>, HidError> {
-        let buf = self
-            .get_feature(
-                DS_FEATURE_REPORT_CALIBRATION,
-                DS_FEATURE_REPORT_CALIBRATION_SIZE,
-            )
-            .map_err(|e| HidError::Os("HIDIOCGFEATURE(0x05)", e as u32))?;
-        match parse_calibration_report(&buf) {
-            Ok(cal) => {
-                let mut raw = [0u8; DS_FEATURE_REPORT_CALIBRATION_SIZE];
-                raw.copy_from_slice(&buf[..DS_FEATURE_REPORT_CALIBRATION_SIZE]);
-                self.raw_calibration_05.set(Some(raw));
-                Ok(Some(cal))
-            }
-            Err(_) => Ok(None),
-        }
-    }
-
-    /// Queries Feature Report `0x09` (Bluetooth MAC / pairing address), returning `None` if unsupported.
-    pub fn read_feature_pairing_mac(&self) -> Option<[u8; 6]> {
-        let buf = self
-            .get_feature(FEATURE_REPORT_PAIRING_ID, FEATURE_REPORT_PAIRING_SIZE)
-            .ok()?;
-        parse_pairing_feature_09(&buf)
-    }
-
-    /// Queries Feature Report `0x20` (firmware & hardware info), returning `None` if unsupported.
-    pub fn read_feature_firmware_info(&self) -> Option<FirmwareInfo> {
-        let buf = self
-            .get_feature(FEATURE_REPORT_FIRMWARE_ID, FEATURE_REPORT_FIRMWARE_SIZE)
-            .ok()?;
-        parse_firmware_feature_20(&buf)
     }
 
     /// Reads one HID input report with zero heap allocations, waiting up to `timeout_ms`

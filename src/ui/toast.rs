@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use crate::engine::profiles_store::ControllerAppearance;
 use crate::protocol::{BatteryStatus, Transport};
@@ -103,7 +103,7 @@ pub enum ToastKind {
 
 #[derive(Debug, Clone)]
 pub struct ToastPayload {
-    pub is_edge: bool,
+    pub product_id: u16,
     pub appearance: ControllerAppearance,
     pub kind: ToastKind,
     #[allow(dead_code)]
@@ -190,12 +190,7 @@ fn build_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
 }
 
 fn build_banner_svg(payload: &ToastPayload) -> String {
-    let (use_edge, _) = payload.appearance.resolve(payload.is_edge);
-    let model_name = if use_edge {
-        "DualSense Edge"
-    } else {
-        "DualSense"
-    };
+    let model_name = crate::protocol::constants::model_name(payload.product_id);
 
     let (pill_stroke, pill_stroke_opacity, text_block, battery_block) = match payload.kind {
         ToastKind::Connected => {
@@ -328,27 +323,54 @@ pub fn render_toast_pixmap(payload: &ToastPayload, scale: f32) -> Option<tiny_sk
     let banner_tf = tiny_skia::Transform::from_scale(scale, scale);
     resvg::render(&banner_tree, banner_tf, &mut pixmap.as_mut());
 
-    // 2. Render the controller SVG cleanly inside the left side of the pill.
-    let led_for_svg = match payload.kind {
+    paint_controller(&mut pixmap, payload, 20. * scale, 19. * scale, 88. * scale, 58. * scale)?;
+    Some(pixmap)
+}
+
+fn paint_controller(
+    pixmap: &mut tiny_skia::Pixmap,
+    payload: &ToastPayload,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> Option<()> {
+    let led = match payload.kind {
         ToastKind::Connected => Some(payload.led_rgb),
         ToastKind::Disconnected => None,
         ToastKind::LowBattery => Some([239, 68, 68]),
     };
-    let template = select_svg_template(payload.appearance, payload.is_edge);
-    let tinted = tint_controller_svg(template, led_for_svg);
-    let ctrl_tree = resvg::usvg::Tree::from_str(&tinted, &resvg::usvg::Options::default()).ok()?;
-    let ctrl_box_w = 88.0 * scale;
-    let ctrl_box_h = 58.0 * scale;
-    let ctrl_x = 20.0 * scale;
-    let ctrl_y = 19.0 * scale;
-    let ts = ctrl_tree.size();
-    let cs = (ctrl_box_w / ts.width().max(1.0)).min(ctrl_box_h / ts.height().max(1.0));
-    let tx = ctrl_x + (ctrl_box_w - ts.width() * cs) * 0.5;
-    let ty = ctrl_y + (ctrl_box_h - ts.height() * cs) * 0.5;
-    let ctrl_tf = tiny_skia::Transform::from_scale(cs, cs).post_translate(tx, ty);
-    resvg::render(&ctrl_tree, ctrl_tf, &mut pixmap.as_mut());
-
-    Some(pixmap)
+    let fit = |width: f32, height: f32| {
+        let scale = (w / width).min(h / height);
+        let tx = x + (w - width * scale) * 0.5;
+        let ty = y + (h - height * scale) * 0.5;
+        tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty)
+    };
+    if crate::protocol::constants::is_ds4(payload.product_id) {
+        static FRONT: LazyLock<Option<tiny_skia::Pixmap>> = LazyLock::new(|| {
+            tiny_skia::Pixmap::decode_png(super::controller_view::DS4_FRONT).ok()
+        });
+        let front = FRONT.as_ref()?;
+        let tf = fit(front.width() as f32, front.height() as f32);
+        let paint = tiny_skia::PixmapPaint {
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..Default::default()
+        };
+        pixmap.draw_pixmap(0, 0, front.as_ref(), &paint, tf, None);
+        if let Some([r, g, b]) = led {
+            let mut paint = tiny_skia::Paint::default();
+            paint.set_color_rgba8(r, g, b, 255);
+            let strip = tiny_skia::Rect::from_xywh(260., 58., 220., 10.)?;
+            pixmap.fill_rect(strip, &paint, tf, None);
+        }
+    } else {
+        let edge = payload.product_id == crate::protocol::DUALSENSE_EDGE_PID;
+        let template = select_svg_template(payload.appearance, edge);
+        let svg = tint_controller_svg(template, led);
+        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).ok()?;
+        resvg::render(&tree, fit(tree.size().width(), tree.size().height()), &mut pixmap.as_mut());
+    }
+    Some(())
 }
 
 /// Renders a square (`size`×`size`) rounded controller icon with straight RGBA8 pixels,
@@ -374,25 +396,7 @@ pub fn render_toast_square_icon(payload: &ToastPayload, size: u32) -> Option<(u3
     if let Ok(bg_tree) = resvg::usvg::Tree::from_str(&bg_svg, &resvg::usvg::Options::default()) {
         resvg::render(&bg_tree, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
     }
-    let led_for_svg = match payload.kind {
-        ToastKind::Connected => Some(payload.led_rgb),
-        ToastKind::Disconnected => None,
-        ToastKind::LowBattery => Some([239, 68, 68]),
-    };
-    let template = select_svg_template(payload.appearance, payload.is_edge);
-    let tinted = tint_controller_svg(template, led_for_svg);
-    let ctrl_tree = resvg::usvg::Tree::from_str(&tinted, &resvg::usvg::Options::default()).ok()?;
-    let pad = s * 0.14;
-    let box_s = (s - 2.0 * pad).max(1.0);
-    let ts = ctrl_tree.size();
-    let cs = (box_s / ts.width().max(1.0)).min(box_s / ts.height().max(1.0));
-    let tx = (s - ts.width() * cs) * 0.5;
-    let ty = (s - ts.height() * cs) * 0.5;
-    resvg::render(
-        &ctrl_tree,
-        tiny_skia::Transform::from_scale(cs, cs).post_translate(tx, ty),
-        &mut pixmap.as_mut(),
-    );
+    paint_controller(&mut pixmap, payload, s * 0.14, s * 0.14, s * 0.72, s * 0.72)?;
     let rgba = pixmap
         .pixels()
         .iter()
@@ -451,7 +455,7 @@ mod tests {
                     ToastKind::LowBattery => (Some(15), BatteryStatus::Discharging),
                 };
                 let payload = ToastPayload {
-                    is_edge: true,
+                    product_id: crate::protocol::DUALSENSE_EDGE_PID,
                     appearance,
                     kind,
                     transport: Transport::Bluetooth,
@@ -475,7 +479,7 @@ mod tests {
     #[test]
     fn low_battery_banner_svg_contains_warning_text_and_accent() {
         let edge_payload = ToastPayload {
-            is_edge: true,
+            product_id: crate::protocol::DUALSENSE_EDGE_PID,
             appearance: ControllerAppearance::AutoWhite,
             kind: ToastKind::LowBattery,
             transport: Transport::Bluetooth,
@@ -493,7 +497,7 @@ mod tests {
         assert!(edge_svg.contains("#f87171"));
 
         let std_payload = ToastPayload {
-            is_edge: false,
+            product_id: crate::protocol::DUALSENSE_PID,
             appearance: ControllerAppearance::AutoWhite,
             kind: ToastKind::LowBattery,
             transport: Transport::Bluetooth,
@@ -504,6 +508,12 @@ mod tests {
             sound_volume_percent: 100,
             scale_percent: 100,
         };
+        let ds4 = ToastPayload {
+            product_id: crate::protocol::constants::DS4_V2_PID,
+            ..std_payload.clone()
+        };
+        assert!(build_banner_svg(&ds4).contains("DualShock 4 Low Battery"));
+        assert!(render_toast_pixmap(&ds4, 1.0).is_some());
         let std_svg = build_banner_svg(&std_payload);
         assert!(std_svg.contains("DualSense Low Battery"));
         assert!(std_svg.contains("Connect USB to charge"));

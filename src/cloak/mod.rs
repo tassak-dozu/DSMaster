@@ -255,7 +255,6 @@ pub fn is_virtual_device_instance(instance_id: &str) -> bool {
     }
     let upper = instance_id.to_ascii_uppercase();
     upper.contains("VID_045E")
-        || upper.contains("PID_05C4")
         || crate::hid::enumerate::is_virtual_dualsense_instance(instance_id)
 }
 
@@ -429,7 +428,9 @@ mod tests {
         let phys_usb = r"USB\VID_054C&PID_0CE6\8&11403F6E&7&0000";
         let phys_bt = r"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0CE6\8&ABC";
         let vigem_x360 = r"USB\VID_045E&PID_028E\1&1A590E2C&0&01";
-        let vigem_ds4 = r"HID\VID_054C&PID_05C4\1&1A590E2C&0&02";
+        let vigem_ds4 = r"ROOT\ViGEmBus\0000";
+        assert!(!is_virtual_device_instance(r"HID\VID_054C&PID_05C4\PHYSICAL"));
+        assert!(!is_virtual_device_instance(r"HID\VID_054C&PID_09CC&MI_03\PHYSICAL"));
         let vds_serial = r"USB\VID_054C&PID_0CE6\DSMASTER-VDS-01";
         let vds_usbip = r"USBIP\VID_054C&PID_0CE6\0001";
         let vds_vhf = r"VHF\VID_054C&PID_0CE6\0001";

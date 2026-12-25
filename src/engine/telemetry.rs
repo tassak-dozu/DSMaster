@@ -55,6 +55,12 @@ pub struct TelemetrySnapshot {
     pub virtual_mic_active: bool,
 }
 
+impl TelemetrySnapshot {
+    pub fn is_ds4(&self) -> bool {
+        crate::protocol::constants::is_ds4(self.product_id)
+    }
+}
+
 impl Default for TelemetrySnapshot {
     fn default() -> Self {
         Self {

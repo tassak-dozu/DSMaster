@@ -96,6 +96,7 @@ pub enum Btn {
     Create,
     Options,
     Ps,
+    Touchpad,
     Mute,
 }
 

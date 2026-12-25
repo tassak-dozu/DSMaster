@@ -5,7 +5,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{self, NonNull};
 
-use crate::protocol::{DUALSENSE_EDGE_PID, DUALSENSE_PID, SONY_VID};
+use crate::protocol::{constants::SUPPORTED_PIDS, SONY_VID};
 
 pub type CFTypeRef = *const c_void;
 pub type CFAllocatorRef = *const c_void;
@@ -396,8 +396,8 @@ pub(crate) fn dualsense_matching_array() -> Option<CfRef> {
     let k_pid = cf_string("ProductID")?;
     let v_vid = cf_number_i32(i32::from(SONY_VID))?;
 
-    let mut dicts = Vec::with_capacity(2);
-    for pid in [DUALSENSE_PID, DUALSENSE_EDGE_PID] {
+    let mut dicts = Vec::with_capacity(SUPPORTED_PIDS.len());
+    for pid in SUPPORTED_PIDS {
         let dict_raw = unsafe {
             CFDictionaryCreateMutable(
                 kCFAllocatorDefault,

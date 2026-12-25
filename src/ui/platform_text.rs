@@ -64,14 +64,14 @@ platform_strings! {
         macos: "Could not hide the controller",
     }
     CLOAK_TOOLTIP_ON {
-        windows: "Physical DualSense hidden via HidHide — click to uncloak",
-        linux: "Physical DualSense hidden from games and apps — click to uncloak",
-        macos: "Physical DualSense hidden from games and apps — click to uncloak",
+        windows: "Controller cloaking enabled via HidHide — click to disable",
+        linux: "Controller cloaking enabled — click to disable",
+        macos: "Hiding the physical controller is not supported on macOS",
     }
     CLOAK_TOOLTIP_OFF {
-        windows: "Hide physical DualSense via HidHide to prevent double input",
-        linux: "Hide the physical DualSense from games to prevent double input",
-        macos: "Hiding the physical DualSense is not supported on macOS",
+        windows: "Hide the physical controller via HidHide to prevent double input",
+        linux: "Hide the physical controller from games to prevent double input",
+        macos: "Hiding the physical controller is not supported on macOS",
     }
 
     // ---- Audio page -----------------------------------------------------------------
@@ -205,12 +205,12 @@ platform_strings! {
     }
     HIDHIDE_ROW_DESC {
         windows: if cfg!(target_arch = "aarch64") {
-            "Cloaks the physical DualSense to prevent double input · manual ARM64 install (opens guide)"
+            "Cloaks the physical controller to prevent double input · manual ARM64 install (opens guide)"
         } else {
-            "Cloaks the physical DualSense to prevent double input"
+            "Cloaks the physical controller to prevent double input"
         },
-        linux: "Lets DSMaster read the DualSense and hide it from games to prevent double input",
-        macos: "Required to read DualSense input reports over USB and Bluetooth",
+        linux: "Lets DSMaster read the controller and hide it from games to prevent double input",
+        macos: "Required to read controller input reports over USB and Bluetooth",
     }
     VDS_ROW_TITLE {
         windows: "usbip-win2",

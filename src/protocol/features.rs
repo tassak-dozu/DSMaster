@@ -114,10 +114,9 @@ pub struct FirmwareInfo {
     pub update_version: u16,
 }
 
-/// Parses a 20-byte DualSense Pairing / MAC Address Feature Report (`0x09`).
-/// Returns `None` if the report ID mismatches, buffer is too short, or MAC is all zeros.
-pub fn parse_pairing_feature_09(buf: &[u8]) -> Option<[u8; 6]> {
-    if buf.len() < 7 || buf[0] != FEATURE_REPORT_PAIRING_ID {
+/// Both controllers report their Bluetooth address in little-endian order.
+pub fn parse_pairing_mac(buf: &[u8], id: u8) -> Option<[u8; 6]> {
+    if buf.len() < 7 || buf[0] != id {
         return None;
     }
     let mac = [buf[6], buf[5], buf[4], buf[3], buf[2], buf[1]];
@@ -248,8 +247,8 @@ mod tests {
     fn pairing_09_round_trip_and_zero_mac_rejection() {
         let mac = [0xE8, 0x47, 0x3A, 0x3F, 0x84, 0x3C];
         let rep = build_pairing_feature_09(mac);
-        assert_eq!(parse_pairing_feature_09(&rep), Some(mac));
+        assert_eq!(parse_pairing_mac(&rep, FEATURE_REPORT_PAIRING_ID), Some(mac));
         let zero_rep = build_pairing_feature_09([0; 6]);
-        assert_eq!(parse_pairing_feature_09(&zero_rep), None);
+        assert_eq!(parse_pairing_mac(&zero_rep, FEATURE_REPORT_PAIRING_ID), None);
     }
 }

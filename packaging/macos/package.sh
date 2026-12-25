@@ -36,7 +36,7 @@ app="$stage/DSMaster.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
 install -m 0755 "$bin" "$app/Contents/MacOS/dsmaster"
 sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
-install -m 0644 docs/README.md LICENSE "$stage/"
+install -m 0644 docs/README.md LICENSE ATTRIBUTIONS.md "$stage/"
 
 # Build DSMaster.icns from the embedded PNGs in assets/icon.ico when macOS tools are present.
 if [ -f assets/icon.ico ] && command -v iconutil >/dev/null 2>&1 && command -v sips >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then

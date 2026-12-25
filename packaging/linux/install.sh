@@ -133,7 +133,7 @@ install_system() {
             --subsystem-match=hidraw --subsystem-match=input
         as_root udevadm settle --timeout=10 2>/dev/null || true
     fi
-    echo "Controller permissions are set up. Reconnect your DualSense if it is plugged in."
+    echo "Controller permissions are set up. Reconnect your controller if it is plugged in."
 }
 
 uninstall_user() {

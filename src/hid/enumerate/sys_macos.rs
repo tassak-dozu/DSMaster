@@ -13,7 +13,8 @@ use crate::hid::macos_sys::{
     parse_entry_path,
 };
 use crate::hid::report_descriptor::{ReportDescriptorSummary, ReportKind};
-use crate::protocol::{DUALSENSE_EDGE_PID, DUALSENSE_PID, SONY_VID, Transport};
+use super::SUPPORTED_PIDS;
+use crate::protocol::{DUALSENSE_EDGE_PID, SONY_VID, Transport};
 
 const USAGE_PAGE_GENERIC_DESKTOP: i64 = 0x01;
 const USAGE_GAMEPAD: i64 = 0x05;
@@ -28,7 +29,7 @@ fn classify_transport(raw: Option<&str>) -> Transport {
 pub(crate) unsafe fn device_info_from_hid(dev: IOHIDDeviceRef) -> Option<DeviceInfo> {
     let vid = unsafe { device_prop_i64(dev, "VendorID") }? as u16;
     let pid = unsafe { device_prop_i64(dev, "ProductID") }? as u16;
-    if vid != SONY_VID || (pid != DUALSENSE_PID && pid != DUALSENSE_EDGE_PID) {
+    if vid != SONY_VID || !SUPPORTED_PIDS.contains(&pid) {
         return None;
     }
 
@@ -62,6 +63,8 @@ pub(crate) unsafe fn device_info_from_hid(dev: IOHIDDeviceRef) -> Option<DeviceI
     let mac_address = parse_mac_str(&serial).or_else(|| parse_mac_str(&addr));
 
     let (def_in, def_out, def_feat) = match transport {
+        Transport::Usb if crate::protocol::constants::is_ds4(pid) => (64, 32, 64),
+        Transport::Bluetooth if crate::protocol::constants::is_ds4(pid) => (78, 78, 64),
         Transport::Usb => (64usize, 48usize, 64usize),
         Transport::Bluetooth => (78usize, 547usize, 64usize),
     };

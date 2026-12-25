@@ -305,6 +305,8 @@ fn pose_from(snap: &TelemetrySnapshot, raw_sticks: bool) -> Pose {
         [r, g, bl] => Some([r as f32 / 255.0, g as f32 / 255.0, bl as f32 / 255.0]),
     };
     Pose {
+        ds4: snap.is_ds4(),
+        touch: snap.touch,
         orientation: Quat::from_array(snap.orientation).normalized(),
         left_stick: if raw_sticks {
             snap.raw_left_stick
@@ -522,7 +524,7 @@ pub fn orbit_stage(
                         .text_size(px(13.0))
                         .text_color(color(TEXT_MUTED))
                         .whitespace_nowrap()
-                        .child("Connect a DualSense over USB or Bluetooth"),
+                        .child("Connect a controller over USB or Bluetooth"),
                 ),
         );
     }

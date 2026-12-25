@@ -1024,12 +1024,7 @@ fn run_x11_toast(payload: &ToastPayload, generation: u64) -> XResult<()> {
 // ---------------------------------------------------------------------------
 
 fn fallback_text(payload: &ToastPayload) -> (String, String) {
-    let (use_edge, _) = payload.appearance.resolve(payload.is_edge);
-    let model = if use_edge {
-        "DualSense Edge"
-    } else {
-        "DualSense"
-    };
+    let model = crate::protocol::constants::model_name(payload.product_id);
     match payload.kind {
         ToastKind::Connected => {
             let body = match (payload.battery_status, payload.battery_percent) {
@@ -1103,7 +1098,7 @@ mod tests {
 
     fn payload(kind: ToastKind) -> ToastPayload {
         ToastPayload {
-            is_edge: false,
+            product_id: crate::protocol::DUALSENSE_PID,
             appearance: ControllerAppearance::AutoWhite,
             kind,
             transport: Transport::Usb,

@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 use parking_lot::Mutex;
 
 use crate::protocol::Transport;
+use crate::protocol::constants::{SUPPORTED_PIDS, is_ds4};
 
 // OS device enumeration (SetupAPI/CfgMgr32 on Windows, sysfs + hidraw on Linux, IOKit on macOS).
 #[cfg_attr(windows, path = "enumerate/sys_windows.rs")]
@@ -63,6 +64,7 @@ pub fn is_virtual_dualsense_str(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     lower.contains("dsmaster-vds")
         || lower.contains("dsmaster_vds")
+        || lower.contains("vigem")
         || lower.contains("usbip")
         || lower.contains("usbip2")
         || lower.contains("vhf\\")
@@ -87,6 +89,12 @@ pub struct DeviceInfo {
     pub input_report_len: usize,
     pub output_report_len: usize,
     pub feature_report_len: usize,
+}
+
+impl DeviceInfo {
+    pub fn is_ds4(&self) -> bool {
+        is_ds4(self.product_id)
+    }
 }
 
 /// Parses a 6-byte MSB-first MAC address from either 12 raw hex digits (`a1b2c3d4e5f6`)
@@ -165,6 +173,24 @@ mod tests {
 
     #[cfg(windows)]
     use super::sys::is_bluetooth_pnp_id;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "temporarily creates a virtual DS4 via ViGEmBus"]
+    fn live_ds4_vigem_is_excluded() {
+        use crate::emu::vigem::{VigemClient, ds4::DualShock4Target};
+        let physical = || {
+            enumerate_dualsense_devices().unwrap().into_iter()
+                .filter(DeviceInfo::is_ds4)
+                .map(|d| d.device_path)
+                .collect::<HashSet<_>>()
+        };
+        let before = physical();
+        let bus = VigemClient::connect().unwrap();
+        let _target = DualShock4Target::new(&bus).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(physical() == before, "ViGEm DS4 was enumerated as physical");
+    }
 
     #[test]
     #[cfg(windows)]

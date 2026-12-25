@@ -557,11 +557,7 @@ fn controller_row(
                 div()
                     .text_size(px(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(if snap.is_edge {
-                        "DualSense Edge"
-                    } else {
-                        "DualSense"
-                    }),
+                    .child(crate::protocol::constants::model_name(snap.product_id)),
             )
             .child(
                 div()

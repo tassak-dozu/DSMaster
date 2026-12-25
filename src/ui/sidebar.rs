@@ -205,11 +205,7 @@ impl DsMasterView {
 
         let mut device_box = match snap {
             Some(s) => {
-                let model_base = if s.is_edge {
-                    "DualSense Edge"
-                } else {
-                    "DualSense"
-                };
+                let model_base = crate::protocol::constants::model_name(s.product_id);
                 let model_title = if count > 1 {
                     format!("{model_base} ({count})")
                 } else {

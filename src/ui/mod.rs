@@ -181,6 +181,34 @@ enum ActivePage {
     Settings,
 }
 
+/// Hit rectangles as fractions of the flat stage (left, top, width, height).
+fn stage_zones(ds4: bool) -> &'static [(&'static str, ActivePage, [f32; 4])] {
+    use ActivePage::{Lighting, MotionRemap, Sticks, Triggers};
+    if ds4 {
+        // Measured in the face-on DS4 projection. The light strip and touch surface
+        // have separate destinations, and the PS button sits between the stick wells.
+        &[
+            ("zone-l2", Triggers, [0.241, 0.135, 0.100, 0.084]),
+            ("zone-r2", Triggers, [0.659, 0.135, 0.100, 0.084]),
+            ("zone-lightbar", Lighting, [0.379, 0.188, 0.242, 0.090]),
+            ("zone-touchpad", MotionRemap, [0.379, 0.278, 0.242, 0.161]),
+            ("zone-stick-l", Sticks, [0.327, 0.452, 0.126, 0.238]),
+            ("zone-stick-r", Sticks, [0.547, 0.452, 0.126, 0.238]),
+            ("zone-dpad", MotionRemap, [0.194, 0.227, 0.168, 0.317]),
+            ("zone-face", MotionRemap, [0.638, 0.227, 0.168, 0.317]),
+        ]
+    } else {
+        &[
+            ("zone-l2", Triggers, [0.225, 0.035, 0.110, 0.145]),
+            ("zone-r2", Triggers, [0.665, 0.035, 0.110, 0.145]),
+            ("zone-lightbar", Lighting, [0.340, 0.115, 0.320, 0.290]),
+            ("zone-sticks", Sticks, [0.328, 0.418, 0.344, 0.195]),
+            ("zone-dpad", MotionRemap, [0.218, 0.230, 0.112, 0.210]),
+            ("zone-face", MotionRemap, [0.650, 0.200, 0.148, 0.265]),
+        ]
+    }
+}
+
 impl ActivePage {
     fn highlight_zone(self) -> HighlightZone {
         match self {
@@ -373,7 +401,7 @@ const LOW_BATTERY_AFTER_CONNECT_DELAY: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Copy)]
 struct KnownSessionInfo {
-    is_edge: bool,
+    product_id: u16,
     transport: Transport,
     mac_address: [u8; 6],
     first_seen: Instant,
@@ -767,7 +795,7 @@ fn check_notifications_for(
     // reading from the HID input loop before firing the connect notification.
     for (&sid, snap) in &current {
         let info = known_sessions.entry(sid).or_insert(KnownSessionInfo {
-            is_edge: snap.is_edge,
+            product_id: snap.product_id,
             transport: snap.transport,
             mac_address: snap.mac_address,
             first_seen: now,
@@ -792,7 +820,7 @@ fn check_notifications_for(
                         Some(snap.battery_percent)
                     };
                     pending_popups.push(ToastPayload {
-                        is_edge: snap.is_edge,
+                        product_id: snap.product_id,
                         appearance,
                         kind: ToastKind::Connected,
                         transport: snap.transport,
@@ -804,11 +832,7 @@ fn check_notifications_for(
                         scale_percent,
                     });
                 } else if let Some(tray) = tray {
-                    let model = if snap.is_edge {
-                        "DualSense Edge"
-                    } else {
-                        "DualSense"
-                    };
+                    let model = crate::protocol::constants::model_name(snap.product_id);
                     let body = format_connected_notification_body(
                         snap.transport,
                         snap.battery_percent,
@@ -834,7 +858,7 @@ fn check_notifications_for(
         if notify_conn && info.connect_notified && !handed_off {
             if use_custom_popup {
                 pending_popups.push(ToastPayload {
-                    is_edge: info.is_edge,
+                    product_id: info.product_id,
                     appearance,
                     kind: ToastKind::Disconnected,
                     transport: info.transport,
@@ -846,11 +870,7 @@ fn check_notifications_for(
                     scale_percent,
                 });
             } else if let Some(tray) = tray {
-                let model = if info.is_edge {
-                    "DualSense Edge"
-                } else {
-                    "DualSense"
-                };
+                let model = crate::protocol::constants::model_name(info.product_id);
                 let tr = match info.transport {
                     Transport::Usb => "USB",
                     Transport::Bluetooth => "Bluetooth",
@@ -885,7 +905,7 @@ fn check_notifications_for(
             if notify_low {
                 if use_custom_popup {
                     pending_popups.push(ToastPayload {
-                        is_edge: snap.is_edge,
+                        product_id: snap.product_id,
                         appearance,
                         kind: ToastKind::LowBattery,
                         transport: snap.transport,
@@ -897,11 +917,7 @@ fn check_notifications_for(
                         scale_percent,
                     });
                 } else if let Some(tray) = tray {
-                    let model = if snap.is_edge {
-                        "DualSense Edge"
-                    } else {
-                        "DualSense"
-                    };
+                    let model = crate::protocol::constants::model_name(snap.product_id);
                     tray.show_notification(
                         format!("{model} Low Battery ({}%)", snap.battery_percent),
                         "Connect USB to charge your controller",
@@ -1032,7 +1048,7 @@ impl BackgroundStash {
                 self.known_sessions.insert(
                     snap.session_id,
                     KnownSessionInfo {
-                        is_edge: snap.is_edge,
+                        product_id: snap.product_id,
                         transport: snap.transport,
                         mac_address: snap.mac_address,
                         first_seen: now,
@@ -2069,7 +2085,7 @@ impl DsMasterView {
                 self.known_sessions.insert(
                     snap.session_id,
                     KnownSessionInfo {
-                        is_edge: snap.is_edge,
+                        product_id: snap.product_id,
                         transport: snap.transport,
                         mac_address: snap.mac_address,
                         first_seen: now,
@@ -2088,7 +2104,7 @@ impl DsMasterView {
     fn sample_toast_payload(&self, play_sound: bool) -> ToastPayload {
         let snap = self.selected_snapshot().copied();
         ToastPayload {
-            is_edge: snap.map(|s| s.is_edge).unwrap_or(true),
+            product_id: snap.map(|s| s.product_id).unwrap_or(crate::protocol::DUALSENSE_EDGE_PID),
             appearance: self.config.controller_appearance,
             kind: ToastKind::Connected,
             transport: snap.map(|s| s.transport).unwrap_or(Transport::Bluetooth),
@@ -2811,7 +2827,7 @@ impl DsMasterView {
             use crate::engine::mic_meter::{MicMeter, MicSource};
 
             let visible = self.page == ActivePage::Audio && !self.is_window_minimized_or_hidden();
-            let selected = self.selected_snapshot().filter(|s| visible && s.active);
+            let selected = self.selected_snapshot().filter(|s| visible && s.active && !s.is_ds4());
             let bluetooth_page = selected.is_some_and(|s| s.transport == Transport::Bluetooth);
             let wanted = selected
                 .filter(|s| {
@@ -3877,7 +3893,6 @@ impl DsMasterView {
             )
     }
 
-    /// Open Centerpiece Interactive Two-Tone DualSense Stage floating directly on `#171A1C`
     /// `page` picks the highlight zone (it is the outgoing page while morphing into the 3D
     /// stage); `stage_h` is the drawing height (animated during page transitions).
     fn render_controller_stage(
@@ -3928,109 +3943,30 @@ impl DsMasterView {
                     .text_color(color(gauge_lbl_col))
                     .child("R2"),
             )
-            // Aspect-locked interactive hit zones matching the 912×640 DualSense CAD geometry on 430×228 stage
-            .child(
+            .children(stage_zones(snap.is_ds4()).iter().map(|&(id, target, [x, y, w, h])| {
+                let (label, round) = match target {
+                    ActivePage::Triggers => ("Triggers & haptics", false),
+                    ActivePage::Sticks => ("Sticks & curves", true),
+                    ActivePage::Lighting => ("Lighting & LEDs", false),
+                    _ => ("Motion & remap", id != "zone-touchpad"),
+                };
                 div()
-                    .id("zone-l2")
+                    .id(id)
                     .absolute()
-                    .left(relative(0.225))
-                    .top(relative(0.035))
-                    .w(relative(0.110))
-                    .h(relative(0.145))
+                    .left(relative(x))
+                    .top(relative(y))
+                    .w(relative(w))
+                    .h(relative(h))
                     .rounded(px(8.0))
+                    .when(snap.is_ds4() && round, |d| d.rounded_full())
                     .cursor_pointer()
                     .hover(|s| s.bg(color_alpha(TEXT, 0x12)))
-                    .tooltip(text_tooltip("Triggers & haptics"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = ActivePage::Triggers;
+                    .tooltip(text_tooltip(label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.page = target;
                         cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("zone-r2")
-                    .absolute()
-                    .left(relative(0.665))
-                    .top(relative(0.035))
-                    .w(relative(0.110))
-                    .h(relative(0.145))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(color_alpha(TEXT, 0x12)))
-                    .tooltip(text_tooltip("Triggers & haptics"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = ActivePage::Triggers;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("zone-lightbar")
-                    .absolute()
-                    .left(relative(0.340))
-                    .top(relative(0.115))
-                    .w(relative(0.320))
-                    .h(relative(0.290))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(color_alpha(TEXT, 0x12)))
-                    .tooltip(text_tooltip("Lighting & LEDs"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = ActivePage::Lighting;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("zone-sticks")
-                    .absolute()
-                    .left(relative(0.328))
-                    .top(relative(0.418))
-                    .w(relative(0.344))
-                    .h(relative(0.195))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(color_alpha(TEXT, 0x12)))
-                    .tooltip(text_tooltip("Sticks & curves"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = ActivePage::Sticks;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("zone-dpad")
-                    .absolute()
-                    .left(relative(0.218))
-                    .top(relative(0.230))
-                    .w(relative(0.112))
-                    .h(relative(0.210))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(color_alpha(TEXT, 0x12)))
-                    .tooltip(text_tooltip("Motion & remap"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = ActivePage::MotionRemap;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("zone-face")
-                    .absolute()
-                    .left(relative(0.650))
-                    .top(relative(0.200))
-                    .w(relative(0.148))
-                    .h(relative(0.265))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(color_alpha(TEXT, 0x12)))
-                    .tooltip(text_tooltip("Motion & remap"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = ActivePage::MotionRemap;
-                        cx.notify();
-                    })),
-            );
+                    }))
+            }));
 
         let ls = if self.show_raw_sticks {
             snap.raw_left_stick
@@ -4056,7 +3992,13 @@ impl DsMasterView {
                     div()
                         .text_size(px(13.0))
                         .text_color(color(TEXT_MUTED))
-                        .child("Select a zone to configure"),
+                        .child(if snap.buttons.contains(DualSenseButtons::TOUCHPAD) {
+                            "Touchpad pressed"
+                        } else if snap.touch.iter().any(|p| p.active) {
+                            "Touch detected"
+                        } else {
+                            "Select a zone to configure"
+                        }),
                 )
                 .child(
                     div()
@@ -4076,7 +4018,7 @@ impl DsMasterView {
                     div()
                         .text_size(px(13.0))
                         .text_color(color(TEXT_MUTED))
-                        .child("Connect a DualSense over USB or Bluetooth"),
+                        .child("Connect a controller over USB or Bluetooth"),
                 )
         };
 
@@ -4284,7 +4226,8 @@ impl DsMasterView {
             .border_1()
             .border_color(color(BORDER))
             .rounded(px(12.0))
-            .child(
+            .when(s.is_ds4(), |d| d.child("Triggers & rumble"))
+            .when(!s.is_ds4(), |d| d.child(
                 div()
                     .flex()
                     .flex_col()
@@ -4331,7 +4274,7 @@ impl DsMasterView {
                             )
                             .child(trigger_dd_row),
                     ),
-            )
+            ))
             .child(
                 div()
                     .flex()
@@ -4759,6 +4702,8 @@ impl DsMasterView {
             } else {
                 "Jack in"
             }
+        } else if s.is_ds4() {
+            "No headset"
         } else if s.mic_muted_hw {
             "Mic muted"
         } else {
@@ -4953,11 +4898,7 @@ impl DsMasterView {
                                     ))
                                     .child(status_tile(
                                         "Cloak",
-                                        if cloak_on {
-                                            "Protected".to_owned()
-                                        } else {
-                                            "Off".to_owned()
-                                        },
+                                        if cloak_on { "On" } else { "Off" }.to_owned(),
                                         if cloak_on { SUCCESS } else { TEXT_MUTED },
                                     )),
                             )
@@ -5332,12 +5273,13 @@ impl DsMasterView {
         let profile = self.config.settings_for(self.edit_mac());
         let snap = self.selected_snapshot().copied().unwrap_or_default();
 
-        let l2_preset_lbl = if profile.override_triggers {
+        let adaptive = !snap.is_ds4() && profile.override_triggers;
+        let l2_preset_lbl = if adaptive {
             profile.left_trigger_preset.label()
         } else {
             "Native"
         };
-        let r2_preset_lbl = if profile.override_triggers {
+        let r2_preset_lbl = if adaptive {
             profile.right_trigger_preset.label()
         } else {
             "Native"
@@ -5358,7 +5300,7 @@ impl DsMasterView {
                     left_trig_tuning.deadzone,
                     left_trig_tuning.hair_trigger,
                     l2_preset_lbl,
-                    profile.override_triggers,
+                    adaptive,
                 ))
                 .child(div().w(px(1.0)).h(px(56.0)).bg(color(BORDER)))
                 .child(trigger_travel_gauge(
@@ -5367,7 +5309,7 @@ impl DsMasterView {
                     right_trig_tuning.deadzone,
                     right_trig_tuning.hair_trigger,
                     r2_preset_lbl,
-                    profile.override_triggers,
+                    adaptive,
                 )),
         );
 
@@ -5807,13 +5749,22 @@ impl DsMasterView {
                     .child(self.render_raw_output_toggle(cx)),
             )
             .child(travel_card)
-            .child(div().flex().gap_4().child(adaptive_card).child(tuning_card))
+            .child(div().flex().gap_4()
+                .when(!snap.is_ds4(), |d| d.child(adaptive_card))
+                .child(tuning_card))
     }
 
     /// Page: Audio & mic (Virtual Windows Audio Device + Bluetooth Speaker, Mic & HD Haptics)
     fn render_audio_page(&self, cx: &mut Context<Self>) -> Div {
         let profile = self.config.settings_for(self.edit_mac());
         let snap = self.selected_snapshot().copied().unwrap_or_default();
+
+        if snap.is_ds4() {
+            return section_card("DualShock 4 audio")
+                .child(status_inset_pill("Headset connected", snap.headphone_connected))
+                .child(status_inset_pill("Headset microphone", snap.mic_connected))
+                .child("Bluetooth audio streaming and HD haptics require a DualSense.");
+        }
 
         let mic_gain_row = self.render_slider_row_range(
             "Microphone gain",
@@ -6732,9 +6683,10 @@ impl DsMasterView {
             );
         }
 
-        let leds_card = section_card("Player, mute & power LEDs")
-            .w(px(360.0))
-            .flex_shrink_0()
+        let leds_card = if snap.is_ds4() {
+            section_card("Battery & power")
+        } else {
+            section_card("Player, mute & power LEDs")
             .child(
                 div()
                     .text_size(px(13.0))
@@ -6777,6 +6729,9 @@ impl DsMasterView {
                             .child(mute_led_pills),
                     ),
             )
+        }
+            .w(px(360.0))
+            .flex_shrink_0()
             .child(
                 div()
                     .flex()
@@ -6838,7 +6793,7 @@ impl DsMasterView {
                             .text_size(px(20.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(TEXT))
-                            .child("Lighting & player LEDs"),
+                            .child(if snap.is_ds4() { "Lighting" } else { "Lighting & player LEDs" }),
                     )
                     .child(self.render_raw_output_toggle(cx)),
             )
@@ -6850,8 +6805,18 @@ impl DsMasterView {
         let profile = self.config.settings_for(self.edit_mac());
         let snap = self.selected_snapshot().copied().unwrap_or_default();
 
+        let label = |button: RemappableButton| {
+            if snap.is_ds4() && button == RemappableButton::Create {
+                "Share"
+            } else {
+                button.label()
+            }
+        };
+        let supported = |src: RemappableButton| {
+            !snap.is_ds4() || (src != RemappableButton::MicMute && !src.is_edge_only())
+        };
         let mut source_grid = div().flex().flex_wrap().gap_2();
-        for src in RemappableButton::SOURCES {
+        for src in RemappableButton::SOURCES.into_iter().filter(|&b| supported(b)) {
             let win_mic_locked =
                 src == RemappableButton::MicMute && profile.mic_button_controls_windows_mic;
             let dst = profile.button_map.get(src);
@@ -6867,9 +6832,9 @@ impl DsMasterView {
             } else if has_act {
                 act.format_label()
             } else if dst != src {
-                format!("→ {}", dst.label())
+                format!("→ {}", label(dst))
             } else {
-                dst.label().to_owned()
+                label(dst).to_owned()
             };
             source_grid = source_grid.child(
                 div()
@@ -6915,7 +6880,7 @@ impl DsMasterView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(TEXT))
-                            .child(src.label()),
+                            .child(label(src)),
                     )
                     .child(
                         div()
@@ -7119,7 +7084,7 @@ impl DsMasterView {
                 ),
         )
         .flex_1()
-        .child(
+        .when(!snap.is_ds4(), |d| d.child(
             div()
                 .pb_2()
                 .border_b_1()
@@ -7148,16 +7113,16 @@ impl DsMasterView {
                         this.commit_config(cx);
                     })),
                 )),
-        )
+        ))
         .child(
             div()
                 .text_size(px(13.0))
                 .text_color(color(TEXT_MUTED))
-                .child("Click any button (e.g. Mic Mute) to remap or bind a keyboard hotkey, media key, or macro"),
+                .child("Click any button to remap or bind a keyboard hotkey, media key, or macro"),
         )
         .child(source_grid);
 
-        if let Some(src) = self.selected_remap_src {
+        if let Some(src) = self.selected_remap_src.filter(|&src| supported(src)) {
             if src == RemappableButton::MicMute && profile.mic_button_controls_windows_mic {
                 remap_card = remap_card.child(status_info_pill(platform_text::SYS_MIC_LOCKED_INFO));
             } else {
@@ -7181,7 +7146,7 @@ impl DsMasterView {
                 dst_pills = dst_pills.child(
                     pill_button(
                         SharedString::from(format!("mr-dst-{}", dst.label())),
-                        dst.label(),
+                        label(dst),
                         active,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -7201,7 +7166,7 @@ impl DsMasterView {
             );
             if cur_dst != src && cur_dst != RemappableButton::None {
                 tray_actions = tray_actions.child(
-                    subtle_button("mr-dst-swap", format!("Swap with {}", cur_dst.label()))
+                    subtle_button("mr-dst-swap", format!("Swap with {}", label(cur_dst)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let map = &mut this.config.settings_mut_for(this.edit_mac()).button_map;
                             map.set(src, src);
@@ -7443,7 +7408,7 @@ impl DsMasterView {
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(color(ACCENT))
-                                    .child(format!("Remap {} → {}", src.label(), cur_dst.label())),
+                                    .child(format!("Remap {} → {}", label(src), label(cur_dst))),
                             )
                             .child(tray_actions),
                     )
@@ -7838,7 +7803,7 @@ impl DsMasterView {
             .flex_1()
             .child(setting_row(
                 "Touchpad mouse",
-                "Use the DualSense touchpad as a desktop pointer",
+                "Use the touchpad as a desktop pointer",
                 toggle_switch("mr-tp-sw", profile.touchpad_mouse).on_click(cx.listener(
                     |this, _, _, cx| {
                         let s = this.config.settings_mut_for(this.edit_mac());
@@ -8025,10 +7990,8 @@ impl DsMasterView {
 
         let model_str = if !connected {
             "Disconnected".to_owned()
-        } else if snap.is_edge {
-            "DualSense Edge".to_owned()
         } else {
-            "DualSense".to_owned()
+            crate::protocol::constants::model_name(snap.product_id).to_owned()
         };
         let vid_pid_str = if connected && snap.product_id != 0 {
             format!("0x054C:0x{:04X}", snap.product_id)
@@ -8104,6 +8067,8 @@ impl DsMasterView {
                 "Mic Muted"
             } else if snap.mic_connected {
                 "Mic Ready"
+            } else if snap.is_ds4() {
+                "No Mic"
             } else {
                 "Internal Mic"
             };
@@ -8141,18 +8106,13 @@ impl DsMasterView {
                 .child(info_kv_tile("Audio / Mic", audio_str)),
         );
 
-        let caps = [
-            "Adaptive Triggers",
-            "Haptic Feedback",
-            "Lightbar RGB",
-            "Player Indicator LEDs",
-            "Mic Mute LED",
-            "Touchpad",
-            "Motion IMU",
-            "Dual Rumble Motors",
-        ];
         let mut caps_grid = div().flex().flex_wrap().gap_2();
-        for cap in caps {
+        if !snap.is_ds4() {
+            for cap in ["Adaptive Triggers", "Haptic Feedback", "Player Indicator LEDs", "Mic Mute LED"] {
+                caps_grid = caps_grid.child(status_inset_pill(cap, connected));
+            }
+        }
+        for cap in ["Lightbar RGB", "Touchpad", "Motion IMU", "Dual Rumble Motors"] {
             caps_grid = caps_grid.child(status_inset_pill(cap, connected));
         }
 
@@ -8232,7 +8192,7 @@ impl DsMasterView {
                         div()
                             .text_sm()
                             .text_color(color(TEXT_MUTED))
-                            .child("Live DualSense firmware, hardware identifiers, and capability status"),
+                            .child("Controller firmware, hardware identifiers, and supported features"),
                     ),
             )
             .child(info_card)
@@ -8257,11 +8217,7 @@ impl DsMasterView {
         let all_drivers_ok = vigem && hidhide && (cfg!(target_os = "macos") || self.vds_available);
 
         let hardware_summary = if let Some(s) = self.selected_snapshot() {
-            let model = if s.is_edge {
-                "DualSense Edge"
-            } else {
-                "DualSense"
-            };
+            let model = crate::protocol::constants::model_name(s.product_id);
             let tr = match s.transport {
                 Transport::Usb => "USB",
                 Transport::Bluetooth => "BT",
@@ -8893,11 +8849,7 @@ impl DsMasterView {
                         this.show_connection_popup(payload, cx);
                     } else if let Some(tray) = &this.tray {
                         let sample = this.sample_toast_payload(false);
-                        let model = if sample.is_edge {
-                            "DualSense Edge"
-                        } else {
-                            "DualSense"
-                        };
+                        let model = crate::protocol::constants::model_name(sample.product_id);
                         let body = format_connected_notification_body(
                             sample.transport,
                             sample.battery_percent.unwrap_or(85),
@@ -8991,7 +8943,7 @@ impl DsMasterView {
                                 div()
                                     .text_xs()
                                     .text_color(color(TEXT_MUTED))
-                                    .child("Auto detects DualSense vs Edge; pick White/Black or override manually"),
+                                    .child("Choose DualSense artwork. DualShock 4 uses its own model."),
                             )
                             .child(appearance_pills),
                     )
@@ -9031,7 +8983,7 @@ impl DsMasterView {
                             .border_color(color(BORDER))
                             .child(setting_row(
                                 "Connect & disconnect alerts",
-                                "Notify when a DualSense connects or disconnects",
+                                "Notify when a controller connects or disconnects",
                                 toggle_switch("set-notif-conn-sw", notif_on && notif_conn_on)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.config.notify_connect_disconnect =
@@ -9499,6 +9451,7 @@ impl Render for DsMasterView {
             .child(workspace_row);
 
         if self.page == ActivePage::QuickSettings
+            && !self.selected_snapshot().is_some_and(|s| s.is_ds4())
             && let Some(side) = self.open_trigger_dropdown
         {
             let slot = match side {

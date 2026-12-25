@@ -537,7 +537,7 @@ mod tests {
             gyro: [1, 2, 3],
             accel: [4, 5, 6],
             calibrated_gyro: [0; 3],
-            sensor_timestamp: 0x1234,
+            sensor_timestamp: 0x1234 << 4,
             touch: [TouchPoint::default(); 2],
             battery_percent: 100,
             battery_status: BatteryStatus::Full,
