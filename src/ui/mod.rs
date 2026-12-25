@@ -1,3 +1,4 @@
+mod auto_deadzone;
 mod controller_view;
 mod dualsense_paths;
 pub(crate) mod gyro_view;
@@ -34,10 +35,11 @@ use gpui::{
     WindowHandle, canvas, deferred, div, ease_out_quint, point, prelude::*, px, relative,
 };
 
+use self::auto_deadzone::{AutoDeadzoneState, AutoDeadzoneTarget};
 use self::controller_view::{ControllerPreviewState, HighlightZone, virtual_dualsense};
 use self::icons::{
-    check_icon, chevron_down_icon, close_x_icon, gamepad_icon, win_close_icon, win_max_icon,
-    win_min_icon,
+    check_icon, chevron_down_icon, close_x_icon, gamepad_icon, stick_icon, win_close_icon,
+    win_max_icon, win_min_icon,
 };
 use self::stage_transition::{
     FLAT_CAPTION_GAP, FLAT_CAPTION_H, FLAT_STAGE_COMPACT_H, FLAT_STAGE_H, StageFrame, StageKind,
@@ -1725,6 +1727,7 @@ pub struct DsMasterView {
     remap_dropdown_bounds: Rc<RefCell<[Bounds<Pixels>; 2]>>,
     capturing_turbo_button: Option<u16>,
     capturing_remap_button: Option<(RemapCaptureTarget, u32)>,
+    auto_deadzone: Option<AutoDeadzoneState>,
     picker_hsv: (f32, f32, f32),
     main_scroll: ScrollHandle,
     /// Root focus target; key-down events reach the hotkey recorder through it on platforms
@@ -1868,6 +1871,7 @@ impl DsMasterView {
             remap_dropdown_bounds: Rc::new(RefCell::new([Bounds::default(); 2])),
             capturing_turbo_button: None,
             capturing_remap_button: None,
+            auto_deadzone: None,
             picker_hsv: initial_hsv,
             main_scroll: ScrollHandle::new(),
             focus_handle,
@@ -1914,6 +1918,7 @@ impl DsMasterView {
                     }
                     let turbo_capture_changed = view.poll_turbo_button_capture(cx);
                     let remap_capture_changed = view.poll_remap_button_capture(cx);
+                    let auto_dz_changed = view.poll_auto_deadzone(cx);
                     let _ = view.sync_mic_meter();
                     view.check_notifications(cx);
                     let cur_tray_digest = tray_battery_digest(&view.snapshots);
@@ -1957,6 +1962,7 @@ impl DsMasterView {
                         && (hotkey_changed
                             || turbo_capture_changed
                             || remap_capture_changed
+                            || auto_dz_changed
                             || eng_changed
                             || install_changed
                             || update_check_changed
@@ -2021,7 +2027,10 @@ impl DsMasterView {
     }
 
     fn watch_poll_interval_ms(&self) -> u64 {
-        if self.capturing_turbo_button.is_some() || self.capturing_remap_button.is_some() {
+        if self.capturing_turbo_button.is_some()
+            || self.capturing_remap_button.is_some()
+            || self.auto_deadzone.is_some()
+        {
             16
         } else if self.recording_hotkey.is_some() {
             30
@@ -2224,12 +2233,16 @@ impl DsMasterView {
             return;
         }
         if ev.keystroke.key.eq_ignore_ascii_case("escape")
-            && (self.capturing_turbo_button.is_some()
+            && (self.auto_deadzone.is_some()
+                || self.capturing_turbo_button.is_some()
                 || self.capturing_remap_button.is_some()
                 || self.open_turbo_dropdown
                 || self.open_trigger_dropdown.is_some()
                 || (self.remap_panel.is_some() && self.recording_hotkey.is_none()))
         {
+            if self.auto_deadzone.take().is_some() {
+                self.set_status_notice("Auto deadzone cancelled", Some(NOTICE_TTL));
+            }
             if self.capturing_turbo_button.take().is_some()
                 || self.capturing_remap_button.take().is_some()
             {
@@ -5613,17 +5626,62 @@ impl DsMasterView {
                                     .child("Blue: deadzone · Silver: anti-deadzone"),
                             )
                             .child(
-                                pill_button("st-swap-sticks", "Swap L/R sticks", profile.swap_sticks)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let s = this.config.settings_mut_for(this.edit_mac());
-                                        s.swap_sticks = !s.swap_sticks;
-                                        this.commit_config(cx);
+                                div()
+                                    .id("st-auto-dz")
+                                    .h(px(32.0))
+                                    .px_3()
+                                    .rounded(px(8.0))
+                                    .bg(color(ACCENT_SOLID))
+                                    .border_1()
+                                    .border_color(color(ACCENT_SOLID))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_2()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(color(ACCENT_FG))
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(color(ACCENT_SOLID_HOVER))
+                                            .border_color(color(ACCENT_SOLID_HOVER))
+                                    })
+                                    .child(stick_icon(14.0, ACCENT_FG))
+                                    .child("Auto deadzone")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_auto_deadzone(
+                                            AutoDeadzoneTarget::Both,
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(self.render_raw_output_toggle(cx)),
                     ),
             )
             .child(div().flex().gap_4().child(left_card).child(right_card))
+            .child(
+                div()
+                    .px_5()
+                    .py_2()
+                    .bg(color(SURFACE))
+                    .border_1()
+                    .border_color(color(BORDER))
+                    .rounded(px(12.0))
+                    .child(setting_row(
+                        "Swap L/R sticks",
+                        "Exchange left and right thumbstick outputs after deadzone and curve processing",
+                        toggle_switch("st-swap-sticks", profile.swap_sticks).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let s = this.config.settings_mut_for(this.edit_mac());
+                                s.swap_sticks = !s.swap_sticks;
+                                this.commit_config(cx);
+                            }),
+                        ),
+                    )),
+            )
     }
 
     /// Page 3: Triggers & haptics
@@ -10150,6 +10208,7 @@ impl Render for DsMasterView {
             self.open_turbo_dropdown = false;
             self.capturing_turbo_button = None;
             self.capturing_remap_button = None;
+            self.auto_deadzone = None;
         }
         let transition = self.page_transition.and_then(|(from, at)| {
             let elapsed_ms = at.elapsed().as_secs_f32() * 1000.0;
@@ -10828,6 +10887,10 @@ impl Render for DsMasterView {
                         })),
                 )
                 .child(menu);
+        }
+
+        if let Some(modal) = self.render_auto_deadzone_modal(cx) {
+            root = root.child(modal);
         }
 
         window_chrome::decorate(root, frame, window)

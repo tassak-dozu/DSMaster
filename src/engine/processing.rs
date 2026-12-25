@@ -81,7 +81,7 @@ fn map_scalar_axis(val: f32, dz: f32, outer: f32, anti: f32, tuning: &StickTunin
 }
 
 #[inline]
-fn process_stick(raw_x: u8, raw_y: u8, tuning: &StickTuning) -> [u8; 2] {
+pub(crate) fn process_stick(raw_x: u8, raw_y: u8, tuning: &StickTuning) -> [u8; 2] {
     let mut nx = (raw_x as f32 - 128.0) / 127.5;
     let mut ny = (raw_y as f32 - 128.0) / 127.5;
     if tuning.invert_x {

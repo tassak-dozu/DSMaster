@@ -302,6 +302,7 @@ pub fn status_info_pill(label: impl Into<SharedString>) -> Div {
         .flex()
         .items_center()
         .gap_2()
+        .max_w_full()
         .px_3()
         .py_2()
         .rounded(px(8.0))
@@ -311,6 +312,7 @@ pub fn status_info_pill(label: impl Into<SharedString>) -> Div {
         .child(info_icon(16.0, TEXT_MUTED))
         .child(
             div()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(color(TEXT_SECONDARY))
